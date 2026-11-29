@@ -60,7 +60,11 @@ for SO in "$ROOT/app/src/main/jniLibs/arm64-v8a/libnanmen_core.so" "$ROOT/app/sr
     exit 1
   }
 done
-SRC_HASH="$(find "$ROOT/core/src" -type f -name '*.rs' -print | LC_ALL=C sort | xargs cat | sha256sum | cut -d' ' -f1)"
+# 编译输入摘要：core/src 与 core/vendor 的源码内容 + 相对路径，两端共用同一算法
+# （scripts/kernel_inputs.py 与 app/build.gradle.kts 的 verifyKernel 逐字一致）。
+# vendor 是参与编译的 path 依赖（rquickjs-sys / shaped-rustls），只哈希 core/src
+# 会让「改了 vendor 源码但 .so 没重编」通过校验。
+SRC_HASH="$(python3 "$ROOT/scripts/kernel_inputs.py" "$ROOT")"
 # Cargo 清单/锁定文件也纳入哈希，依赖或构建配置被改也必须重编。
 CARGO_HASH="$(for f in .cargo/config.toml Cargo.lock Cargo.toml; do
   [ -f "$f" ] || continue

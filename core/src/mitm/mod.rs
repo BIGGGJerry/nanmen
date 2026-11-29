@@ -46,8 +46,11 @@ pub const REWRITE_BUFFER_COPIES: usize = 3;
 pub const MAX_CONCURRENT_REWRITE_STREAMS: usize = 2;
 /// 脚本配额排队的额外余量：在单脚本超时之上再等这么久才判排队失败。
 const SCRIPT_SLOT_QUEUE_GRACE_MS: u64 = 250;
-/// 正文直通硬上限：超过 2 MiB 的响应绝不进改写缓冲，哪怕 body_limit 配得更大。
-pub const BODY_PASSTHROUGH_LIMIT: usize = 2 * 1024 * 1024;
+/// 正文直通硬上限：超过 8 MiB 的响应绝不进改写缓冲，哪怕 body_limit 配得更大。
+/// 2 MiB 旧值会把 B 站 splash/皮肤这类正常偏大的包整条直通漏广告；提到 8 MiB
+/// 后大部分超限直通消失。内存由 rewrite_permit 限流（2 条并发 × body_limit×3
+/// ≈ 48 MiB 虚拟口径，惰性零页物理随真实流量增长），可控。
+pub const BODY_PASSTHROUGH_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyBypass {
@@ -183,7 +186,8 @@ impl MitmState {
     pub fn can_reuse(&self, cfg: &MitmConfig, previous: &MitmConfig) -> bool {
         !self.ca_unavailable()
             && (self.ca.is_none()
-                || (self.ca_revision.is_some() && self.ca_revision == Self::ca_revision(&cfg.ca_file)))
+                || (self.ca_revision.is_some()
+                    && self.ca_revision == Self::ca_revision(&cfg.ca_file)))
             && serde_json::to_value(cfg).expect("MITM configuration is serializable")
                 == serde_json::to_value(previous).expect("MITM configuration is serializable")
     }
@@ -395,7 +399,9 @@ impl MitmState {
                 return ScriptBatchResult {
                     message: message.clone(),
                     matched: hits.len(),
-                    errors: vec![format!("脚本排队超时（{queue_timeout_ms}ms），本次改写未执行")],
+                    errors: vec![format!(
+                        "脚本排队超时（{queue_timeout_ms}ms），本次改写未执行"
+                    )],
                     ..Default::default()
                 };
             }
@@ -1528,8 +1534,14 @@ where
     }
     let has_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
     if has_body_rewrite && !websocket {
-        // 改写路径只要可解码的编码，避免 br
-        http1::set_header(&mut headers, "Accept-Encoding", "gzip, deflate, identity");
+        // 改写路径只要可解码的编码，但**不能替客户端协商**：空 Accept-Encoding
+        // 的语义是「不要压缩」，只列 br/zstd 的客户端也未必吃 gzip。按它原本
+        // 声明的列表剥离后协商，全剥光/为空时退回 identity。
+        let current = http1::get_header(&headers, "Accept-Encoding")
+            .unwrap_or("")
+            .to_string();
+        let negotiated = http1::strip_unsupported_accept_encoding(&current);
+        http1::set_header(&mut headers, "Accept-Encoding", &negotiated);
     }
     // 请求体流式转发：只保留原始组帧，不再把 8MB 以上上传读进内存。
     match req.body {
@@ -1875,11 +1887,32 @@ where
                     }
                 }
                 let changed = body_changed || script_changed;
+                let mut re_gzipped = false;
                 let mut h = headers_out;
                 for k in ["transfer-encoding", "content-encoding", "content-length"] {
                     http1::remove_header(&mut h, k);
                 }
                 if changed {
+                    // 改写后是明文正文：上游原本是 gzip/deflate 且客户端接受 gzip 时必须重压，
+                    // 否则这次改写会把响应从压缩态变成明文，大 JSON 白涨 30–60% 流量。
+                    // 压缩在 spawn_blocking 里做，不占主循环。
+                    let upstream_compressed =
+                        enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("deflate");
+                    let client_gzip = req
+                        .headers
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                        .any(|(_, v)| http1::accepts_gzip_value(v));
+                    if upstream_compressed && client_gzip && !body_out.is_empty() {
+                        let src = body_out.clone();
+                        let joined = tokio::task::spawn_blocking(move || http1::gzip_encode(&src))
+                            .await;
+                        if let Ok(Ok(z)) = joined {
+                            body_out = z;
+                            http1::set_header(&mut h, "Content-Encoding", "gzip");
+                            re_gzipped = true;
+                        }
+                    }
                     http1::set_header(&mut h, "Content-Length", &body_out.len().to_string());
                 } else {
                     // Keep the original encoding and wire framing on a no-op.
@@ -1888,8 +1921,12 @@ where
                         http1::set_header(&mut h, "Content-Encoding", enc);
                     }
                     match framing {
-                        Framing::Length(n) => http1::set_header(&mut h, "Content-Length", &n.to_string()),
-                        Framing::Chunked => http1::set_header(&mut h, "Transfer-Encoding", "chunked"),
+                        Framing::Length(n) => {
+                            http1::set_header(&mut h, "Content-Length", &n.to_string())
+                        }
+                        Framing::Chunked => {
+                            http1::set_header(&mut h, "Transfer-Encoding", "chunked")
+                        }
                         _ => {}
                     }
                 }
@@ -1920,11 +1957,12 @@ where
                     logging::info(
                         "mitm",
                         format!(
-                            "#{} MITM {} {} -> {} 改写 {}→{} 字节",
+                            "#{} MITM {} {} -> {} 改写 {} {}→{} 字节",
                             conn_id,
                             host,
                             http1::redact_path(&req.path),
                             status_out,
+                            if re_gzipped { "h1/gzip" } else { "h1" },
                             original_len,
                             body_out.len()
                         ),
@@ -1936,8 +1974,19 @@ where
                 return Ok(keep);
             }
             None => {
-                // br 等无法解码，或解压后超过上限：原样透传（完整收到的原始字节）
+                // br 等无法解码，或解压后超过上限：原样透传（完整收到的原始字节）。
+                // accept-encoding 已剥 br/zstd，这里多数是解压后超限；补归因日志。
                 ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
+                logging::info(
+                    "mitm",
+                    format!(
+                        "{} {} http1 正文直通（无法解码或解压后超限 encoding={} 字节={}）",
+                        host,
+                        http1::redact_path(&req.path),
+                        if enc.is_empty() { "identity" } else { enc },
+                        decoded.len()
+                    ),
+                );
                 let mut h = resp_headers.clone();
                 let keep = framing != Framing::Eof;
                 http1::set_header(
@@ -2105,11 +2154,25 @@ mod body_bypass_tests {
     }
     #[test]
     fn script_disable_table_matches_contract() {
-        assert_eq!(script_disable_flags(true, false, false, false), (true, true));
-        assert_eq!(script_disable_flags(false, true, false, false), (true, true));
-        assert_eq!(script_disable_flags(false, false, true, false), (true, false));
-        assert_eq!(script_disable_flags(false, false, false, true), (false, true));
-        assert_eq!(script_disable_flags(false, false, false, false), (false, false));
+        assert_eq!(
+            script_disable_flags(true, false, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            script_disable_flags(false, true, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            script_disable_flags(false, false, true, false),
+            (true, false)
+        );
+        assert_eq!(
+            script_disable_flags(false, false, false, true),
+            (false, true)
+        );
+        assert_eq!(
+            script_disable_flags(false, false, false, false),
+            (false, false)
+        );
     }
-
 }

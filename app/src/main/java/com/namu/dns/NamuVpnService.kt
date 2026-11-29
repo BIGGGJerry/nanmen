@@ -64,35 +64,6 @@ class NamuVpnService : VpnService() {
 
         fun isRunning(): Boolean = alive
 
-        private data class ProfileSwitch(val target: String, val oldName: String, val oldConfig: AppConfig)
-
-        @Volatile private var pendingProfileSwitch: ProfileSwitch? = null
-
-        fun profileSwitchPending(): Boolean = pendingProfileSwitch != null
-
-        internal fun reloadProfile(context: android.content.Context, target: String, oldName: String, oldConfig: AppConfig) {
-            val switching = ProfileSwitch(target, oldName, oldConfig)
-            pendingProfileSwitch = switching
-            try {
-                context.startService(Intent(context, NamuVpnService::class.java).setAction(ACTION_RELOAD))
-            } catch (_: Exception) {
-                restoreProfile(switching)
-            }
-        }
-
-        private fun restoreProfile(switching: ProfileSwitch) {
-            if (pendingProfileSwitch != switching) return
-            pendingProfileSwitch = null
-            val container = App.container
-            if (container.settings.activeConfigName() != switching.target) return
-            val current = container.settings.current()
-            val restored = com.namu.dns.core.config.ConfigFile.fromAppConfig(switching.oldConfig)
-                .toAppConfig(current.copy(nodes = switching.oldConfig.nodes, selected = switching.oldConfig.selected))
-            container.settings.applySavedProfile(switching.oldName, restored)
-            ConfigStore.rebuildModules(container.context, restored)
-            container.messages.show("配置应用失败，已恢复 ${switching.oldName}")
-        }
-
         fun reload(context: android.content.Context) {
             try {
                 context.startService(
@@ -390,16 +361,25 @@ class NamuVpnService : VpnService() {
                     pfd.close()
                     return@Thread
                 }
+                val tBuild0 = android.os.SystemClock.elapsedRealtime()
                 val json = try {
                     ConfigStore.buildNative(this, settings.current())
                 } catch (t: Throwable) {
                     pfd.close()
                     throw t
                 }
+                val tBuild1 = android.os.SystemClock.elapsedRealtime()
                 val ok = synchronized(nativeLock) {
                     if (stopping) false
                     else NativeCore.nativeStart(pfd.fd, json)
                 }
+                val tNative1 = android.os.SystemClock.elapsedRealtime()
+                android.util.Log.i(
+                    "NamuStart",
+                    "TUN=${tBuild0 - startedAt}ms buildNative=${tBuild1 - tBuild0}ms " +
+                        "json=${json.length / 1024}KB nativeStart=${tNative1 - tBuild1}ms " +
+                        "total=${tNative1 - startedAt}ms",
+                )
                 if (!ok) {
                     pfd.close()
                     App.container.logs.poll()
@@ -428,23 +408,6 @@ class NamuVpnService : VpnService() {
                 mainHandler.post { ServiceCompat.stopForeground(this@NamuVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE); stopSelf() }
             }
         }.start()
-    }
-
-    private fun finishProfileSwitch(name: String, success: Boolean): Boolean {
-        val switching = pendingProfileSwitch?.takeIf { it.target == name } ?: return false
-        mainHandler.post {
-            if (pendingProfileSwitch != switching) return@post
-            if (success) {
-                pendingProfileSwitch = null
-                messages.show("已切换到 $name")
-            } else {
-                restoreProfile(switching)
-                if (running && !stopping) {
-                    if (tun == null) rebuildTunnel() else reloadConfig()
-                }
-            }
-        }
-        return true
     }
 
     private fun reloadConfig() {
@@ -484,12 +447,11 @@ class NamuVpnService : VpnService() {
                 } else if (result == NativeCore.RELOAD_CA_UNAVAILABLE) {
                     val reason = "MITM 证书加载失败，仍在使用上一版配置"
                     ApplyCoordinator.onServiceResult(this, false, reason, null)
-                    if (!finishProfileSwitch(profileName, success = false)) messages.show(reason)
+                    messages.show(reason)
                 } else if (result == NativeCore.RELOAD_OK) {
                     lastGoodJson = json
                     UidTablePublisher.setServiceDemand(needsUidMap(cfg))
                     ApplyCoordinator.onServiceResult(this, true, "应用成功", json)
-                    finishProfileSwitch(profileName, success = true)
                     App.container.stats.resetSession()
                     runtime.markConnected(0L)
                     App.container.refreshRuntime()
@@ -497,7 +459,6 @@ class NamuVpnService : VpnService() {
                     // 新配置没有生效：尽量把上一版成功配置重新下发，避免内核停在半套规则。
                     val rolledBack = rollbackToLastGood(pfd, cfg.mode)
                     ApplyCoordinator.onServiceResult(this, false, if (rolledBack) "新设置未生效，已回滚到上一版配置" else "设置应用失败，且上一版配置回滚失败，请手动重连", null)
-                    if (finishProfileSwitch(profileName, success = false)) return@Thread
                     if (rolledBack) {
                         messages.show("新设置未生效，已回滚到上一版配置")
                     } else {
@@ -507,7 +468,6 @@ class NamuVpnService : VpnService() {
             } catch (t: Throwable) {
                 val rolledBack = rollbackToLastGood(pfd, cfg.mode)
                 ApplyCoordinator.onServiceResult(this, false, if (rolledBack) "配置生成失败，已回滚到上一版配置" else "配置生成失败，请手动重连", null)
-                if (finishProfileSwitch(profileName, success = false)) return@Thread
                 messages.show(
                     if (rolledBack) "配置生成失败，已回滚到上一版配置"
                     else "配置生成失败：${t.message ?: "未知错误"}，请手动重连",
@@ -716,7 +676,7 @@ class NamuVpnService : VpnService() {
         App.container.logs.poll()
         val reason = "新配置校验失败，仍在使用上一版配置"
         ApplyCoordinator.onServiceResult(this, false, reason, null)
-        if (!finishProfileSwitch(profileName, success = false)) messages.show(reason)
+        messages.show(reason)
     }
 
     /** Wi-Fi/蜂窝切换后重建 TUN，避免旧会话被内核挂死。 */
@@ -788,11 +748,10 @@ class NamuVpnService : VpnService() {
             if (configRejected && running && !stopping) {
                 rejectInvalidConfig(profileName)
             } else if (success) {
-                finishProfileSwitch(profileName, success = true)
                 rebuildRetried = false
                 runtime.markConnected(0L)
                 App.container.refreshRuntime()
-            } else if (running && !stopping && !finishProfileSwitch(profileName, success = false)) {
+            } else if (running && !stopping) {
                 if (!rebuildRetried) {
                     // 自动重试一次：切网瞬间 establish 偶发失败，第二次通常即成。
                     rebuildRetried = true
@@ -822,7 +781,6 @@ class NamuVpnService : VpnService() {
 
     private fun stopVpn() {
         if (stopping) return
-        pendingProfileSwitch?.let { restoreProfile(it) }
         stopping = true
         running = false
         reloading = false

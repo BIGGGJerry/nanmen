@@ -11,6 +11,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.SettingsBackupRestore
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,6 +53,8 @@ import org.json.JSONObject
 fun SettingsScreen(
     onOpenMitm: () -> Unit,
     onOpenAdvanced: () -> Unit,
+    onOpenData: () -> Unit = {},
+    onOpenConfig: () -> Unit = {},
 ) {
     val container = LocalAppContainer.current
     val vm: SettingsViewModel = viewModel(factory = SettingsViewModel.factory(container))
@@ -59,10 +67,36 @@ fun SettingsScreen(
     MainPageChrome(title = "设置") {
         Spacer(Modifier.height(6.dp))
         HttpsScopeSection(onOpenCertificate = onOpenMitm)
-        Spacer(Modifier.height(20.dp))
+        SectionHeader("应用")
+        GroupCard {
+            SettingsRow(
+                title = "数据统计",
+                subtitle = "DNS 与拦截、流量、MITM 运行数据",
+                leadingIcon = Icons.Rounded.BarChart,
+                chevron = true,
+                onClick = onOpenData,
+            )
+            SettingsRow(
+                title = "备份与恢复",
+                subtitle = "导出节点、订阅、策略组和全部 .conf",
+                leadingIcon = Icons.Rounded.SettingsBackupRestore,
+                chevron = true,
+                onClick = { showBackup = true },
+            )
+            SettingsRow(
+                title = "高级设置",
+                leadingIcon = Icons.Rounded.Build,
+                leadingTint = NamuColors.TextMain,
+                chevron = true,
+                showDivider = false,
+                onClick = onOpenAdvanced,
+            )
+        }
+        SectionHeader("偏好")
         GroupCard {
             SettingsRow(
                 title = "外观",
+                leadingIcon = Icons.Rounded.Contrast,
                 value = when (cfg.themeMode) {
                     "light" -> "浅色"
                     "dark" -> "深色"
@@ -74,25 +108,12 @@ fun SettingsScreen(
             SettingsRow(
                 title = "自动连接",
                 subtitle = "开机或默认网络恢复后自动连接",
+                leadingIcon = Icons.Rounded.Bolt,
+                leadingTint = NamuColors.Orange,
                 rightContent = {
                     IosSwitch(checked = cfg.autoConnect, onCheckedChange = { vm.setAutoConnect(it) })
                 },
                 showDivider = false,
-            )
-        }
-        Spacer(Modifier.height(20.dp))
-        GroupCard {
-            SettingsRow(
-                title = "备份与恢复",
-                subtitle = "导出节点、订阅、策略组和全部 .conf",
-                chevron = true,
-                onClick = { showBackup = true },
-            )
-            SettingsRow(
-                title = "高级设置",
-                chevron = true,
-                showDivider = false,
-                onClick = onOpenAdvanced,
             )
         }
         Spacer(Modifier.height(LocalDockClearance.current + 30.dp))

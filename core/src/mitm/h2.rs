@@ -42,7 +42,15 @@ pub fn is_grpc(headers: &HeaderMap) -> bool {
 
 /// h2 stream 错误是否只是客户端提前取消。`unexpected frame type` 来自 h2
 /// 状态机：stream 已被对端 RST/关闭后我们再发响应头就会报它，属于弃流而非协议错。
+/// 上游侧错误的统一前缀。上游连接重置/EOF 与我们往客户端送响应失败会产出
+/// 一样的底层错误串，只按字符串匹配会把「上游断连」误记成「客户端弃流」并
+/// 跳过 502 分支，所以这里给上游错误加显式来源标记。
+const UPSTREAM_ERROR: &str = "upstream/";
+
 fn is_client_cancel(msg: &str) -> bool {
+    if msg.starts_with(UPSTREAM_ERROR) {
+        return false;
+    }
     let m = msg.to_ascii_lowercase();
     const KEYS: [&str; 9] = [
         "unexpected frame type",
@@ -377,6 +385,12 @@ where
                 continue;
             }
         };
+        let path = req
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/")
+            .to_string();
         let host = host.clone();
         let ctx = ctx.clone();
         let state = state.clone();
@@ -404,8 +418,10 @@ where
                     logging::info(
                         "mitm",
                         format!(
-                            "#{} {} 客户端在响应送达前取消（弃流），改写未送达",
-                            conn_id, host
+                            "#{} {}{} 客户端在响应送达前取消（弃流），改写未送达",
+                            conn_id,
+                            host,
+                            http1_redact(&path)
                         ),
                     );
                     return;
@@ -596,6 +612,8 @@ async fn handle_stream(
     }
 
     // 复制请求头，剔除 HTTP/2 禁止的连接级头；Surge/Loon 头部规则已写入 rh.headers。
+    // 必须 append 而不是 insert：HTTP/2 允许把 Cookie 拆成多行（RFC 9113 §8.2.3），
+    // 同名多值用 insert 只剩最后一个，已登录的请求会被当成未登录。
     let mut headers = HeaderMap::new();
     for (name, value) in &rh.headers {
         let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
@@ -604,7 +622,7 @@ async fn handle_stream(
         let Ok(value) = HeaderValue::from_str(value) else {
             continue;
         };
-        headers.insert(name, value);
+        headers.append(name, value);
     }
     headers.remove(http::header::HOST);
     for name in [
@@ -708,7 +726,12 @@ async fn handle_stream(
             if batch.aborted {
                 logging::info(
                     "mitm",
-                    format!("#{} MITM {} {} 请求脚本 $done() 放弃请求，h2 流断开", conn_id, host, http1_redact(&path_for_log)),
+                    format!(
+                        "#{} MITM {} {} 请求脚本 $done() 放弃请求，h2 流断开",
+                        conn_id,
+                        host,
+                        http1_redact(&path_for_log)
+                    ),
                 );
                 ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
@@ -748,7 +771,8 @@ async fn handle_stream(
                             let Ok(value) = HeaderValue::from_str(value) else {
                                 continue;
                             };
-                            headers.insert(name, value);
+                            // 同 RFC 9113：Cookie 可拆多行，append 才能保留全部值。
+                            headers.append(name, value);
                         }
                         headers.remove(http::header::HOST);
                         for name in [
@@ -798,6 +822,14 @@ async fn handle_stream(
         .version(Version::HTTP_2);
     for (name, value) in headers.iter() {
         if is_hop_by_hop(name.as_str()) || name == http::header::HOST {
+            continue;
+        }
+        if name == http::header::ACCEPT_ENCODING {
+            // 剥掉解不了的 br/zstd，让上游回 gzip/deflate，正文可进改写。
+            let stripped = super::http1::strip_unsupported_accept_encoding(
+                value.to_str().unwrap_or(""),
+            );
+            builder = builder.header(name, stripped);
             continue;
         }
         builder = builder.header(name, value);
@@ -865,7 +897,7 @@ async fn handle_stream(
             send_chunked(&mut upstream_body, Bytes::from(body)).await?;
             upstream_body
                 .send_data(Bytes::new(), true)
-                .map_err(|e| format!("h2 请求体结束失败: {}", e))?;
+                .map_err(|e| format!("{}h2 请求体结束失败: {}", UPSTREAM_ERROR, e))?;
         }
         None
     } else if end {
@@ -883,8 +915,8 @@ async fn handle_stream(
             if upload_done {
                 break match tokio::time::timeout(H2_STREAM_TIMEOUT, &mut response_future).await {
                     Ok(Ok(response)) => response,
-                    Ok(Err(e)) => return Err(format!("h2 上游响应失败: {}", e)),
-                    Err(_) => return Err("h2 上游响应超时".to_string()),
+                    Ok(Err(e)) => return Err(format!("{}h2 上游响应失败: {}", UPSTREAM_ERROR, e)),
+                    Err(_) => return Err(format!("{}h2 上游响应超时", UPSTREAM_ERROR)),
                 };
             }
             let task = upload_task
@@ -898,7 +930,7 @@ async fn handle_stream(
                             if let Some(t) = upload_task.take() {
                                 t.abort();
                             }
-                            return Err(format!("h2 上游响应失败: {}", e));
+                            return Err(format!("{}h2 上游响应失败: {}", UPSTREAM_ERROR, e));
                         }
                     }
                 }
@@ -919,7 +951,7 @@ async fn handle_stream(
                         }
                         Err(e) => {
                             upstream_handle.invalidate(upstream_generation).await;
-                            return Err(format!("h2 请求体转发任务失败: {}", e));
+                            return Err(format!("{}h2 请求体转发任务失败: {}", UPSTREAM_ERROR, e));
                         }
                     }
                 }
@@ -983,7 +1015,7 @@ async fn forward_request_body(
             .map_err(|e| ForwardBodyError::Fatal(format!("h2 请求 trailers 发送失败: {}", e)))?;
     } else {
         send.send_data(Bytes::new(), true)
-            .map_err(|e| ForwardBodyError::Fatal(format!("h2 请求体结束失败: {}", e)))?;
+            .map_err(|e| ForwardBodyError::Fatal(format!("{}h2 请求体结束失败: {}", UPSTREAM_ERROR, e)))?;
     }
     Ok(())
 }
@@ -1073,7 +1105,13 @@ async fn copy_response(
         ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
         logging::info(
             "mitm",
-            format!("#{} {} {} h2 正文直通（{}）", conn_id, host, http1_redact(path), reason),
+            format!(
+                "#{} {} {} h2 正文直通（{}）",
+                conn_id,
+                host,
+                http1_redact(path),
+                reason
+            ),
         );
     };
     let rewrite_permit = if wants_rewrite {
@@ -1120,13 +1158,13 @@ async fn copy_response(
     let mut raw = Vec::new();
     let mut overflow = false;
     while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| format!("h2 响应体读取失败: {}", e))?;
+        let chunk = chunk.map_err(|e| format!("{}h2 响应体读取失败: {}", UPSTREAM_ERROR, e))?;
         let len = chunk.len();
         let next = raw.len().saturating_add(len);
         raw.extend_from_slice(&chunk);
         body.flow_control()
             .release_capacity(len)
-            .map_err(|e| format!("h2 响应体流控失败: {}", e))?;
+            .map_err(|e| format!("{}h2 响应体流控失败: {}", UPSTREAM_ERROR, e))?;
         if next > limit {
             overflow = true;
             break;
@@ -1146,7 +1184,7 @@ async fn copy_response(
     let trailers = body
         .trailers()
         .await
-        .map_err(|e| format!("h2 响应 trailers 读取失败: {}", e))?;
+        .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
     let (mut new_body, mut changed, grpc_rewrite) = if grpc_body {
         // gRPC：帧头 + protobuf wire format 递归改写字符串字段；压缩帧不碰。
         match super::grpc::rewrite_grpc_body(&raw, body_rules, limit) {
@@ -1161,15 +1199,44 @@ async fn copy_response(
             }
         }
     } else {
-        // 普通文本响应：解压 + 复用 rewrite 引擎。br/zstd 或解压超限时原样透传。
-        let Some(plain) = super::http1::decode_content_limited(&raw, &encoding, limit) else {
+        // 普通文本响应：真正解码失败才原样透传；成功解压但超限时保留前缀，
+        // 去掉/重建内容编码并写入实际 Content-Length，不再把完整原文直通。
+        let (plain, truncated) = match super::http1::decode_content_capped(&raw, &encoding, limit) {
+            Ok(super::http1::CappedContent::Complete(body)) => (body, false),
+            Ok(super::http1::CappedContent::Truncated(body)) => (body, true),
+            Err(()) => {
+                drop(rewrite_permit);
+                bypass(&format!(
+                    "无法解码正文 encoding={} 压缩字节={}",
+                    if encoding.is_empty() { "identity" } else { &encoding },
+                    raw.len()
+                ));
+                let head = response_head(parts.status, &parts.headers)?;
+                let mut send = responder.send(head, false)?;
+                send_buffered(&mut send, Bytes::from(raw), trailers).await?;
+                return Ok(());
+            }
+        };
+        if truncated {
+            // 解压后超限但压缩正文本身在上限内：截断会把 JSON/HTML 弄成语法不完整
+            // 的「成功响应」，客户端能解压却解析失败。这里跳过改写，把完整的原始
+            // 压缩字节按原头有界转发（raw 已受 limit 约束，不会无界缓存）。
             drop(rewrite_permit);
-            bypass("无法解码正文或解压后超限");
+            logging::info(
+                "mitm",
+                format!(
+                    "#{} {} {} h2 解压后正文超过 {} 字节，跳过改写并原样转发压缩正文",
+                    conn_id,
+                    host,
+                    http1_redact(path),
+                    limit
+                ),
+            );
             let head = response_head(parts.status, &parts.headers)?;
             let mut send = responder.send(head, false)?;
             send_buffered(&mut send, Bytes::from(raw), trailers).await?;
             return Ok(());
-        };
+        }
         let Some((new_body, changed)) =
             super::rewrite_response_body(plain, body_rules, &response_body_ops, limit)
         else {
@@ -1215,7 +1282,12 @@ async fn copy_response(
         if batch.aborted {
             logging::info(
                 "mitm",
-                format!("#{} MITM {} {} 响应脚本 $done() 放弃响应，h2 流断开", conn_id, host, http1_redact(path)),
+                format!(
+                    "#{} MITM {} {} 响应脚本 $done() 放弃响应，h2 流断开",
+                    conn_id,
+                    host,
+                    http1_redact(path)
+                ),
             );
             return Ok(());
         }
@@ -1267,9 +1339,14 @@ async fn copy_response(
     }
 
     let mut headers = script_headers;
-    let (new_body, gzip) =
-        encode_rewritten_response(&mut headers, new_body, &encoding, client_accepts_gzip, grpc_rewrite)
-            .await?;
+    let (new_body, gzip) = encode_rewritten_response(
+        &mut headers,
+        new_body,
+        &encoding,
+        client_accepts_gzip,
+        grpc_rewrite,
+    )
+    .await?;
     let rewritten_len = new_body.len();
     let head = response_head(status_out, &headers)?;
     let mut send = responder.send(head, false)?;
@@ -1284,7 +1361,13 @@ async fn copy_response(
             host,
             http1_redact(path),
             status_out.as_u16(),
-            if grpc_rewrite { "gRPC body" } else if gzip { "h2/gzip" } else { "h2" },
+            if grpc_rewrite {
+                "gRPC body"
+            } else if gzip {
+                "h2/gzip"
+            } else {
+                "h2"
+            },
             raw.len(),
             rewritten_len
         ),
@@ -1331,22 +1414,24 @@ async fn encode_rewritten_response(
     // gRPC 封包压缩已由 protobuf 路径处理，此处只更新整个 HTTP/2 正文长度。
     if !grpc {
         headers.remove(http::header::CONTENT_ENCODING);
-        let upstream_compressed =
-            upstream_encoding.eq_ignore_ascii_case("gzip") || upstream_encoding.eq_ignore_ascii_case("deflate");
+        let upstream_compressed = upstream_encoding.eq_ignore_ascii_case("gzip")
+            || upstream_encoding.eq_ignore_ascii_case("deflate");
         if client_accepts_gzip && upstream_compressed && !body.is_empty() {
-            let (encoded, compressed) = tokio::task::spawn_blocking(move || {
-                match super::http1::gzip_encode(&body) {
+            let (encoded, compressed) =
+                tokio::task::spawn_blocking(move || match super::http1::gzip_encode(&body) {
                     Ok(compressed) => (compressed, true),
                     Err(_) => (body, false),
-                }
-            })
-            .await
-            .map_err(|e| format!("h2 响应压缩任务失败: {e}"))?;
+                })
+                .await
+                .map_err(|e| format!("h2 响应压缩任务失败: {e}"))?;
             body = encoded;
             gzip = compressed;
         }
         if gzip {
-            headers.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            headers.insert(
+                http::header::CONTENT_ENCODING,
+                HeaderValue::from_static("gzip"),
+            );
         }
     }
     headers.insert(
@@ -1411,17 +1496,17 @@ async fn stream_response_body(
     send: &mut SendStream<Bytes>,
 ) -> Result<(), String> {
     while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| format!("h2 响应体读取失败: {}", e))?;
+        let chunk = chunk.map_err(|e| format!("{}h2 响应体读取失败: {}", UPSTREAM_ERROR, e))?;
         let len = chunk.len();
         send_chunked(send, chunk).await?;
         body.flow_control()
             .release_capacity(len)
-            .map_err(|e| format!("h2 响应体流控失败: {}", e))?;
+            .map_err(|e| format!("{}h2 响应体流控失败: {}", UPSTREAM_ERROR, e))?;
     }
     let trailers = body
         .trailers()
         .await
-        .map_err(|e| format!("h2 响应 trailers 读取失败: {}", e))?;
+        .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
     send_buffered(send, Bytes::new(), trailers).await
 }
 
@@ -1474,7 +1559,10 @@ fn send_terminal(
             }
             super::RejectKind::Mp4 => {
                 let mut h = HeaderMap::new();
-                h.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+                h.insert(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("video/mp4"),
+                );
                 (200, "", h, super::EMPTY_MP4.to_vec())
             }
         },
@@ -1713,11 +1801,20 @@ mod tests {
     fn gzip_accept_encoding_respects_explicit_refusal() {
         let mut headers = HeaderMap::new();
         assert!(!accepts_gzip(&headers));
-        headers.append(http::header::ACCEPT_ENCODING, HeaderValue::from_static("br, *;q=0.4"));
+        headers.append(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, *;q=0.4"),
+        );
         assert!(accepts_gzip(&headers));
-        headers.append(http::header::ACCEPT_ENCODING, HeaderValue::from_static("GZip; q=0"));
+        headers.append(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("GZip; q=0"),
+        );
         assert!(!accepts_gzip(&headers));
-        headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0.5"));
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0.5"),
+        );
         assert!(accepts_gzip(&headers));
     }
 
@@ -1725,20 +1822,36 @@ mod tests {
     async fn rewritten_compressed_http_body_matches_its_headers() {
         let original = b"rewritten JSON test".repeat(12000);
         let mut headers = HeaderMap::new();
-        headers.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("deflate"));
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static("deflate"),
+        );
         let (wire, gzip) =
-            encode_rewritten_response(&mut headers, original.clone(), "deflate", true, false).await.unwrap();
+            encode_rewritten_response(&mut headers, original.clone(), "deflate", true, false)
+                .await
+                .unwrap();
         assert!(gzip);
         assert_eq!(headers[http::header::CONTENT_ENCODING], "gzip");
-        assert_eq!(headers[http::header::CONTENT_LENGTH], wire.len().to_string());
+        assert_eq!(
+            headers[http::header::CONTENT_LENGTH],
+            wire.len().to_string()
+        );
         assert!(wire.len() < original.len());
-        assert_eq!(super::super::http1::decode_content(&wire, "gzip").unwrap(), original);
+        assert_eq!(
+            super::super::http1::decode_content(&wire, "gzip").unwrap(),
+            original
+        );
 
         let (plain, gzip) =
-            encode_rewritten_response(&mut headers, original.clone(), "gzip", false, false).await.unwrap();
+            encode_rewritten_response(&mut headers, original.clone(), "gzip", false, false)
+                .await
+                .unwrap();
         assert!(!gzip);
         assert!(!headers.contains_key(http::header::CONTENT_ENCODING));
-        assert_eq!(headers[http::header::CONTENT_LENGTH], plain.len().to_string());
+        assert_eq!(
+            headers[http::header::CONTENT_LENGTH],
+            plain.len().to_string()
+        );
         assert_eq!(plain, original);
     }
 
@@ -1747,13 +1860,42 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("grpc-encoding", HeaderValue::from_static("gzip"));
         let frame = vec![1, 0, 0, 0, 1, 5];
-        let (body, gzip) =
-            encode_rewritten_response(&mut headers, frame.clone(), "", true, true).await.unwrap();
+        let (body, gzip) = encode_rewritten_response(&mut headers, frame.clone(), "", true, true)
+            .await
+            .unwrap();
         assert_eq!(body, frame);
         assert!(!gzip);
         assert_eq!(headers["grpc-encoding"], "gzip");
         assert!(!headers.contains_key(http::header::CONTENT_ENCODING));
         assert_eq!(headers[http::header::CONTENT_LENGTH], "6");
+    }
+
+    #[tokio::test]
+    async fn truncated_compressed_body_gets_matching_headers() {
+        let body = b"splash payload".repeat(4096);
+        let compressed = super::super::http1::gzip_encode(&body).unwrap();
+        let plain =
+            match super::super::http1::decode_content_capped(&compressed, "gzip", 8192).unwrap() {
+                super::super::http1::CappedContent::Truncated(p) => p,
+                other => panic!("应识别为截断: {:?}", other),
+            };
+        assert_eq!(plain, body[..8192]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("999999"),
+        );
+        let (wire, _) =
+            encode_rewritten_response(&mut headers, plain.clone(), "gzip", false, false)
+                .await
+                .unwrap();
+        assert_eq!(wire, plain);
+        assert!(!headers.contains_key(http::header::CONTENT_ENCODING));
+        assert_eq!(headers[http::header::CONTENT_LENGTH], "8192");
     }
 
     #[test]
@@ -1768,6 +1910,12 @@ mod tests {
         for m in [
             "h2 上游连接失败（已重试 1 次）: 连接超时",
             "h2 响应体读取失败: invalid frame",
+            // 上游连接被重置：底层错误串和客户端弃流一模一样，必须靠来源标记区分。
+            "upstream/h2 响应体读取失败: connection reset by peer",
+            "upstream/h2 响应 trailers 读取失败: unexpected eof",
+            // 等响应头阶段的上游错误（R9）：不标来源会被误记成客户端弃流。
+            "upstream/h2 上游响应失败: unexpected eof",
+            "upstream/h2 上游响应超时",
         ] {
             assert!(!is_client_cancel(m), "不应判为取消: {}", m);
         }

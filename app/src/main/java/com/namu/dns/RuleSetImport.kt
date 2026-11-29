@@ -1,0 +1,133 @@
+package com.namu.dns
+
+import com.namu.dns.core.config.REMOTE_RULE_SOURCE
+
+/**
+ * 规则集导入的纯逻辑（3.8.9）：无 IO，便于单测。
+ *
+ * 约束：一个 URL 只对应一条 [RuleSource]。同一列表先按 REJECT 再按代理导入时，
+ * 复用已有条目并切换 routingOnly，而不是生成第二条同 id 的源（id 是 URL 哈希）。
+ */
+object RuleSetImport {
+    data class SourceUpdate(
+        val url: String,
+        val routingOnly: Boolean,
+        val updatedAt: Long,
+        val lines: Int,
+        val cacheBytes: Long,
+        val format: String,
+        /** 3.9.2：服务器正文 `# NAME: 中文名`；空表示沿用已有名或 URL 文件名。 */
+        val declaredName: String = "",
+    )
+
+    private val declaredNameRegex = Regex("^\\s*#\\s*NAME\\s*:\\s*(.*?)\\s*$", RegexOption.IGNORE_CASE)
+
+    /** 服务器文件常见 UTF-8 BOM：不去掉时首行会变成 "\uFEFF# NAME"，声明读不到。 */
+    internal fun stripBom(text: String): String =
+        if (text.startsWith("\uFEFF")) text.removePrefix("\uFEFF") else text
+
+    /** 读取服务器声明的显示名；只认注释行，不参与规则匹配。 */
+    fun declaredName(text: String): String =
+        stripBom(text).lineSequence().firstNotNullOfOrNull { line ->
+            declaredNameRegex.matchEntire(line)?.groupValues?.get(1)?.trim()?.take(80)?.ifBlank { null }
+        }.orEmpty()
+
+    /** 正文声明优先；没有声明时保留已有名称，首次导入回退到 URL 文件名。 */
+    fun resolvedName(text: String, currentName: String, url: String): String =
+        declaredName(text).ifBlank { currentName.trim().ifBlank { RuleSource.defaultName(url) } }
+
+    /**
+     * 把 [update] 合并进 [sources]：按 URL 命中则原位替换（保留 id / enabled / order / 条件请求元数据），
+     * 否则追加到末尾。[idOf] 由调用方提供（URL 哈希）。
+     */
+    fun mergeSource(
+        sources: List<RuleSource>,
+        update: SourceUpdate,
+        idOf: (String) -> String,
+    ): List<RuleSource> {
+        val index = sources.indexOfFirst { it.url == update.url }
+        val fresh = RuleSource(id = idOf(update.url), url = update.url)
+        val next = (if (index >= 0) sources[index] else fresh).copy(
+            name = update.declaredName.trim().ifBlank {
+                (if (index >= 0) sources[index].name else "").ifBlank { RuleSource.defaultName(update.url) }
+            },
+            updatedAt = update.updatedAt,
+            lines = update.lines,
+            error = "",
+            stale = false,
+            notModified = false,
+            cacheBytes = update.cacheBytes,
+            format = update.format,
+            routingOnly = update.routingOnly,
+        )
+        return if (index >= 0) {
+            sources.toMutableList().apply { set(index, next) }
+        } else {
+            sources + next
+        }
+    }
+
+    /**
+     * 存量去重：3.8.8 及之前可能把同一 URL 以「DNS 过滤」和「分流」各导一次，得到两条同 id 的源。
+     * 读取时按 URL 合并为一条——优先保留分流源（引用行依赖它），顺序取首次出现的位置。
+     */
+    fun dedupeByUrl(sources: List<RuleSource>): List<RuleSource> {
+        if (sources.size < 2) return sources
+        val order = LinkedHashMap<String, Int>()
+        sources.forEachIndexed { i, s -> order.putIfAbsent(s.url, i) }
+        if (order.size == sources.size) return sources
+        return order.map { (url, index) ->
+            val same = sources.filter { it.url == url }
+            same.firstOrNull { it.routingOnly } ?: same.first()
+        }.sortedBy { order[it.url]!! }
+    }
+
+    private fun isFinal(rule: RuleItem) = rule.type == "FINAL" || rule.type == "MATCH"
+
+    private fun isRefOf(rule: RuleItem, url: String) =
+        rule.source == REMOTE_RULE_SOURCE &&
+            (rule.type == "RULE-SET" || rule.type == "DOMAIN-SET") &&
+            rule.value == url
+
+    /**
+     * 引用行与源保持一致：
+     * - [routingOnly] = true：同 URL 已有引用行则按本次导入更新类型与策略（换策略再导入必须生效），
+     *   否则插在 FINAL 之前（没有 FINAL 则追加）。
+     * - [routingOnly] = false：源改为 DNS 过滤，删掉该 URL 的引用行，避免留下指向非分流源的悬空引用。
+     */
+    fun syncReference(
+        rules: List<RuleItem>,
+        kind: String,
+        url: String,
+        action: String,
+        routingOnly: Boolean,
+    ): List<RuleItem> {
+        if (!routingOnly) {
+            val kept = rules.filterNot { isRefOf(it, url) }
+            return if (kept.size == rules.size) rules else kept
+        }
+        val index = rules.indexOfFirst { isRefOf(it, url) }
+        if (index >= 0) {
+            val old = rules[index]
+            if (old.type == kind && old.action == action) return rules
+            return rules.toMutableList().apply { set(index, old.copy(type = kind, action = action)) }
+        }
+        val ref = RuleItem(kind, url, action, REMOTE_RULE_SOURCE)
+        val at = rules.indexOfFirst(::isFinal)
+        return if (at >= 0) {
+            rules.toMutableList().apply { add(at, ref) }
+        } else {
+            rules + ref
+        }
+    }
+
+    /** 换源：把指向 [oldUrl] 或 [oldId] 的引用行改指向 [newUrl]。 */
+    fun rewireReference(rules: List<RuleItem>, oldUrl: String, oldId: String, newUrl: String): List<RuleItem> =
+        rules.map { rule ->
+            if (rule.source == REMOTE_RULE_SOURCE && (rule.value == oldUrl || rule.value == oldId)) {
+                rule.copy(value = newUrl)
+            } else {
+                rule
+            }
+        }
+}

@@ -71,12 +71,7 @@ pub async fn run_cron_loop(
             }
             next.insert(schedule_key, following);
             let jitter = 5 + (now % 26);
-            spawn_trigger(
-                rule,
-                shutdown.clone(),
-                jitter as u64,
-                mitm.clone(),
-            );
+            spawn_trigger(rule, shutdown.clone(), jitter as u64, mitm.clone());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -116,12 +111,7 @@ pub fn trigger_scripts(
             .unwrap_or_else(|p| p.into_inner())
             .insert(rule.key.clone())
         {
-            spawn_trigger_inner(
-                rule,
-                shutdown.clone(),
-                debounce_secs,
-                mitm.clone(),
-            );
+            spawn_trigger_inner(rule, shutdown.clone(), debounce_secs, mitm.clone());
             started += 1;
         }
     }

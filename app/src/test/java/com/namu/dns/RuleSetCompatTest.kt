@@ -76,4 +76,40 @@ class RuleSetCompatTest {
         assertEquals("*.wild.example.com", rules[2].value)
         assertTrue(rules.all { it.action == "block" })
     }
+
+    /** ⑩ 规则源里的 URL-REGEX/USER-AGENT 提取下沉 MITM，且不混进连接级路由展开。 */
+    @Test
+    fun ruleSetHttpSinksExtractedWithoutPollutingRouting() {
+        val content = """
+            # ads-mitm 形态
+            DOMAIN-KEYWORD,adservice,REJECT
+            URL-REGEX,^https?://ads\.example\.com/banner,REJECT
+            URL-REGEX,^https?://track\.example\.com/pixel,REJECT-TINYGIF
+            URL-REGEX,^https?://ok\.example\.com/,DIRECT
+            USER-AGENT,*BadBot*,REJECT
+            USER-AGENT,GoodApp,DIRECT
+            IP-CIDR,10.0.0.0/8,REJECT
+        """.trimIndent()
+        val sinks = RuleSetExpander.expandHttpSinks("RULE-SET", content, "规则集 ads-mitm")
+        assertEquals(3, sinks.size)
+        assertEquals("URL-REGEX", sinks[0].type)
+        assertEquals("^https?://ads\\.example\\.com/banner", sinks[0].value)
+        assertEquals("URL-REGEX", sinks[1].type)
+        assertEquals("USER-AGENT", sinks[2].type)
+        assertEquals("*BadBot*", sinks[2].value)
+        // 路由展开保持原口径：HTTP 两类仍跳过，计数与内核加载数一致。
+        val routing = RuleSetExpander.expand("RULE-SET", content, "block", "s")
+        assertEquals(2, routing.size)
+        assertTrue(routing.none { it.type == "URL-REGEX" || it.type == "USER-AGENT" })
+        // DOMAIN-SET / sing-box / 空内容不产 sink。
+        assertTrue(RuleSetExpander.expandHttpSinks("DOMAIN-SET", "a.com\n", "s").isEmpty())
+        assertTrue(RuleSetExpander.expandHttpSinks("RULE-SET", "", "s").isEmpty())
+        assertTrue(
+            RuleSetExpander.expandHttpSinks(
+                "RULE-SET",
+                """{"rules":[{"domain_regex":["^ads\\."]}]}""",
+                "s",
+            ).isEmpty(),
+        )
+    }
 }

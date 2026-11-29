@@ -231,7 +231,7 @@ pub async fn connect(
             }
             let mut ordered: Vec<&Node> = Vec::new();
             if let Some(name) = selected {
-                if let Some(n) = nodes.iter().find(|n| n.name == name) {
+                if let Some(n) = nodes.iter().find(|n| n.node_id == name || n.name == name) {
                     ordered.push(n);
                 }
             }
@@ -283,6 +283,9 @@ async fn proxy(node: &Node, target: Target) -> io::Result<BoxStream> {
             "trojan" => crate::proto::trojan::connect(node, target).await,
             "vless" => crate::proto::vless::connect(node, target).await,
             "vmess" => crate::proto::vmess::connect(node, target).await,
+            "anytls" => crate::proto::anytls::connect(node, target).await,
+            "hysteria2" => crate::proto::hysteria2::connect(node, target).await,
+            "tuic" => crate::proto::tuic::connect(node, target).await,
             "socks5" => crate::proto::socks::connect_socks5(node, target).await,
             "http" => crate::proto::socks::connect_http(node, target).await,
             other => Err(io_err(format!("不支持的节点类型: {}", other))),
@@ -555,10 +558,11 @@ pub async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
 /// 首选族全被污染/不可达时，明明可用的另一族只能干等失败。
 /// 交错后前两名必然覆盖两族（只要两族都有地址）。prefer-ipv6 反转领先族。
 pub fn order_candidates(addrs: &[SocketAddr], prefer_v6: bool) -> Vec<SocketAddr> {
-    let (pref, rest): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs
-        .iter()
-        .copied()
-        .partition(|a| if prefer_v6 { a.is_ipv6() } else { a.is_ipv4() });
+    let (pref, rest): (Vec<SocketAddr>, Vec<SocketAddr>) =
+        addrs
+            .iter()
+            .copied()
+            .partition(|a| if prefer_v6 { a.is_ipv6() } else { a.is_ipv4() });
     let mut out = Vec::with_capacity(addrs.len());
     let (mut i, mut j) = (0, 0);
     while i < pref.len() || j < rest.len() {
@@ -630,17 +634,84 @@ pub fn io_err(msg: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::Other, msg.to_string())
 }
 
+/// 测速失败分桶：UI/诊断据此区分「节点真挂 / 80 口被墙 / 预算不够」，不再只剩「失败」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeFail {
+    Timeout,
+    Connect,
+    Tls,
+    Http4xx,
+    Proxy,
+    Parse,
+}
+
+impl ProbeFail {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProbeFail::Timeout => "timeout",
+            ProbeFail::Connect => "connect",
+            ProbeFail::Tls => "tls",
+            ProbeFail::Http4xx => "http4xx",
+            ProbeFail::Proxy => "proxy",
+            ProbeFail::Parse => "parse",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeError {
+    pub kind: ProbeFail,
+    pub msg: String,
+}
+
+impl ProbeError {
+    pub fn new(kind: ProbeFail, msg: impl std::fmt::Display) -> Self {
+        Self {
+            kind,
+            msg: msg.to_string(),
+        }
+    }
+    /// 只有连接层错误（超时/拒连/EOF/隧道失败）才值得换 https 再试；
+    /// HTTP 4xx、响应解析失败直接出结果，不白跑第二轮。
+    pub fn connect_layer(&self) -> bool {
+        matches!(
+            self.kind,
+            ProbeFail::Timeout | ProbeFail::Connect | ProbeFail::Proxy
+        )
+    }
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.msg)
+    }
+}
+
+/// 把代理/拨号层的 io::Error 归类：超时→timeout，节点/策略配置→proxy，其余→connect。
+fn classify_proxy_err(e: io::Error) -> ProbeError {
+    let m = e.to_string();
+    let kind = if m.contains("超时") {
+        ProbeFail::Timeout
+    } else if m.contains("节点") || m.contains("策略") || m.contains("订阅") {
+        ProbeFail::Proxy
+    } else {
+        ProbeFail::Connect
+    };
+    ProbeError::new(kind, m)
+}
+
 /// 通过真实节点探测一个测速 URL。只测 TCP/HTTP 路径；调用方必须把结果写入 TCP 健康状态，
 /// 不能据此宣称同一节点的 UDP 可用。
-pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> io::Result<u16> {
-    let parsed = url::Url::parse(url).map_err(|e| io_err(format!("测速 URL 无效: {}", e)))?;
+pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16, ProbeError> {
+    let parsed =
+        url::Url::parse(url).map_err(|e| ProbeError::new(ProbeFail::Parse, format!("测速 URL 无效: {}", e)))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| io_err("测速 URL 缺少主机"))?
+        .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 缺少主机"))?
         .to_string();
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| io_err("测速 URL 缺少端口"))?;
+        .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 缺少端口"))?;
     let https = parsed.scheme() == "https";
     let path = if parsed.query().is_some() {
         format!("{}?{}", parsed.path(), parsed.query().unwrap_or(""))
@@ -656,9 +727,11 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> io::Result
         domain: Some(host.clone()),
     };
     let fut = async move {
-        let stream = proxy(node, target).await?;
+        let stream = proxy(node, target).await.map_err(classify_proxy_err)?;
         let mut stream: BoxStream = if https {
-            wrap_tls(stream, &host, false).await?
+            wrap_tls(stream, &host, false)
+                .await
+                .map_err(|e| ProbeError::new(ProbeFail::Tls, e))?
         } else {
             stream
         };
@@ -666,11 +739,17 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> io::Result
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NamuDNS-HealthCheck/1\r\nConnection: close\r\n\r\n",
             path, host
         );
-        stream.write_all(req.as_bytes()).await?;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| ProbeError::new(ProbeFail::Connect, e))?;
         let mut buf = [0u8; 64];
         let mut read = 0usize;
         loop {
-            let n = stream.read(&mut buf[read..]).await?;
+            let n = stream
+                .read(&mut buf[read..])
+                .await
+                .map_err(|e| ProbeError::new(ProbeFail::Connect, e))?;
             if n == 0 {
                 break;
             }
@@ -680,23 +759,26 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> io::Result
             }
         }
         if read == 0 {
-            return Err(io_err("测速 URL 未返回数据"));
+            return Err(ProbeError::new(ProbeFail::Connect, "测速 URL 未返回数据"));
         }
         let first = String::from_utf8_lossy(&buf[..read]);
         let code: u16 = first
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
-            .ok_or_else(|| io_err("测速 URL 返回非 HTTP 响应"))?;
+            .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 返回非 HTTP 响应"))?;
         if (200..400).contains(&code) {
             Ok(code)
         } else {
-            Err(io_err(format!("测速 URL 返回 HTTP {}", code)))
+            Err(ProbeError::new(
+                ProbeFail::Http4xx,
+                format!("测速 URL 返回 HTTP {}", code),
+            ))
         }
     };
     tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| io_err("健康检查超时"))?
+        .map_err(|_| ProbeError::new(ProbeFail::Timeout, "健康检查超时"))?
 }
 
 async fn wrap_tls(stream: BoxStream, sni: &str, insecure: bool) -> io::Result<BoxStream> {
@@ -782,6 +864,17 @@ static TLS_INSECURE: once_cell::sync::Lazy<Arc<rustls::ClientConfig>> =
                 .with_no_client_auth(),
         )
     });
+
+/// QUIC 需要把 ALPN 固定成 h3；其余证书策略与 TCP TLS 共用同一套配置。
+pub fn tls_config_for_quic(insecure: bool, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
+    let mut config = if insecure {
+        (**TLS_INSECURE).clone()
+    } else {
+        (**TLS_SECURE).clone()
+    };
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Arc::new(config)
+}
 
 pub async fn tls_connect(
     host: &str,
@@ -1115,7 +1208,11 @@ mod tests {
         let v6: SocketAddr = "[2606:4700::1111]:443".parse().unwrap();
         let addrs = [v6, v4];
         assert_eq!(order_candidates(&addrs, false)[0], v4, "默认 v4 优先");
-        assert_eq!(order_candidates(&addrs, true)[0], v6, "prefer-ipv6 时 v6 优先");
+        assert_eq!(
+            order_candidates(&addrs, true)[0],
+            v6,
+            "prefer-ipv6 时 v6 优先"
+        );
         let same = [v4, "8.8.8.8:443".parse().unwrap()];
         assert_eq!(order_candidates(&same, true), same.to_vec(), "同族保持原序");
     }

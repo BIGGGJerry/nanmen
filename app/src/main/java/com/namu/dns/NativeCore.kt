@@ -15,6 +15,8 @@ object NativeCore {
     @JvmStatic external fun nativeProbeNodes(payloadJson: String): String
     @JvmStatic external fun nativeValidateConfig(configJson: String): Boolean
     @JvmStatic external fun nativeReloadRules(configJson: String): Int
+    /** 仅替换一个策略组的运行出口；不重载规则、不重建 TUN。 */
+    @JvmStatic external fun nativeSelectNode(group: String, nodeId: String): Boolean
     /** 运行期修改脚本参数（只换 $argument 注入值，不重编译脚本）。 */
     @JvmStatic external fun nativeSetScriptArguments(payloadJson: String): Boolean
     /** 手动/网络事件触发：network-changed / generic；返回启动的脚本条数。 */

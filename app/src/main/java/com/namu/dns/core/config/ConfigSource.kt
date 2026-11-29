@@ -1,9 +1,12 @@
 package com.namu.dns.core.config
 
 import com.namu.dns.AppConfig
+import com.namu.dns.ModuleFetchPolicy
 import com.namu.dns.NodeInfo
 import com.namu.dns.ProxyGroup
 import com.namu.dns.RuleItem
+import com.namu.dns.RuleSource
+import com.namu.dns.subscriptionSourceId
 import com.namu.dns.ruleLogicValueOk
 import com.namu.dns.ruleLogicKinds
 import kotlinx.serialization.json.JsonObject
@@ -14,9 +17,7 @@ import org.json.JSONObject
 /**
  * M2 配置来源抽象：识别 -> 诊断 -> 预览 -> 可选导入。
  *
- * 只有 NativeJsonParser 会把文本文档转换成 ConfigFile 并允许落入配置仓库；
- * Clash/Loon/小火箭解析器先提供识别、计数、错误引用定位和未知段保留，
- * 避免“只要 YAML/段落能解析就立刻启用”。
+ * 各格式先提供兼容性预览，再将可导入部分转换为 ConfigFile。
  */
 enum class ConfigFormat(val label: String) {
     NATIVE("南门DNS 原生 JSON"),
@@ -52,6 +53,7 @@ data class ConfigSourcePreview(
     val mitmRules: Int = 0,
     val rawBytes: Int = 0,
     val reason: String = "",
+    val routingRuleSets: Int = 0,
 ) {
     val errors: List<ConfigIssue> get() = issues.filter { it.level == ConfigIssueLevel.ERROR }
     val warnings: List<ConfigIssue> get() = issues.filter { it.level == ConfigIssueLevel.WARNING }
@@ -63,7 +65,12 @@ data class ConfigSourceResult(
     val config: ConfigFile? = null,
     /** 配置内联节点；M4 起 Loon/小火箭会把节点导入设备节点列表。 */
     val nodes: List<NodeInfo> = emptyList(),
+    val plugins: List<ConfigPlugin> = emptyList(),
 )
+
+data class ConfigPlugin(val url: String, val name: String, val enabled: Boolean)
+
+internal const val REMOTE_RULE_SOURCE = "[Remote Rule]"
 
 interface ConfigSourceParser {
     val format: ConfigFormat
@@ -178,6 +185,10 @@ private object NativeJsonParser : ConfigSourceParser {
         cfg.ruleSources.forEachIndexed { i, src ->
             if (src.id.isBlank()) issues += ConfigIssue(ConfigIssueLevel.ERROR, "ruleSources[$i].id", "规则源 id 为空")
             if (src.url.isBlank()) issues += ConfigIssue(ConfigIssueLevel.ERROR, "ruleSources[$i].url", "规则源 URL 为空")
+            if (src.routingOnly && (ModuleFetchPolicy.urlError(src.url) != null ||
+                    runCatching { java.net.URI(src.url).host }.getOrNull().isNullOrBlank())) {
+                issues += ConfigIssue(ConfigIssueLevel.ERROR, "ruleSources[$i].url", "分流规则集需要有效的 HTTPS 地址")
+            }
         }
         duplicates(cfg.ruleSources.map { it.id }).forEach {
             issues += ConfigIssue(ConfigIssueLevel.ERROR, "ruleSources", "重复规则源 id：$it")
@@ -207,6 +218,7 @@ private object NativeJsonParser : ConfigSourceParser {
                 issues = issues,
                 rules = cfg.rules.size,
                 modules = cfg.modules.size,
+                routingRuleSets = cfg.ruleSources.count { it.routingOnly },
                 mitmRules = cfg.mitm.hostnames.size + cfg.mitm.urlRewrites.size + cfg.mitm.headerRewrites.size,
                 rawBytes = text.length,
                 reason = "可导入；未知根字段会随配置保存",
@@ -370,7 +382,7 @@ private object ClashConfigParser : ConfigSourceParser {
             val value = if (kind in ruleLogicKinds) parts.drop(1).dropLast(1).joinToString(",").trim() else parts.getOrNull(1)?.trim().orEmpty()
             val type = when (kind) {
                 "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
-                "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "AND", "OR", "NOT", "SCRIPT" -> kind
+                "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT", "PROTOCOL", "AND", "OR", "NOT", "SCRIPT" -> kind
                 else -> null
             }
             if (type == null || value.isBlank() || (type in ruleLogicKinds && !ruleLogicValueOk(type, value)) || (type == "SCRIPT" && value.any { it.isWhitespace() })) {
@@ -404,7 +416,7 @@ private object ClashConfigParser : ConfigSourceParser {
             ConfigFile(
                 modelVersion = ConfigFile.CURRENT_VERSION,
                 general = GeneralConfig(mode = mode, finalPolicy = finalPolicy),
-                rules = nativeRules.distinctBy { "${it.type}|${it.value}|${it.action}" },
+                rules = nativeRules.distinct(),
                 proxyGroups = groupDefs,
                 sourceFormat = ConfigFile.SOURCE_CLASH,
             )
@@ -476,10 +488,13 @@ private fun parseSectionConfig(
     val nodes = mutableListOf<NodeInfo>()
     val groupBuilders = linkedMapOf<String, ProxyGroupBuilder>()
     val rawRules = mutableListOf<Pair<Int, String>>()
+    val rawRemoteRules = mutableListOf<Pair<Int, String>>()
+    val plugins = linkedMapOf<String, ConfigPlugin>()
     val hostMappings = linkedMapOf<String, String>()
     var section = ""
     var lineNo = 0
     var dnsUpstream = ""
+    var hasDnsServer = false
     var dnsFallback = ""
     var blockAaaa = false
     var dnsHijack: Boolean? = null
@@ -512,8 +527,9 @@ private fun parseSectionConfig(
             val value = line.substring(i + 1).trim().trim('"', '\'')
             when (key) {
                 "dns-server", "doh-server", "dns-over-https" -> {
-                    if (dnsUpstream.isBlank() && value.isNotBlank()) {
+                    if (!hasDnsServer && value.isNotBlank()) {
                         dnsUpstream = normalizeDnsUpstream(value.substringBefore(',').trim())
+                        hasDnsServer = true
                     }
                     if (value.contains(',')) {
                         issues += ConfigIssue(ConfigIssueLevel.INFO, "[General] line $lineNo", "仅使用第一个 DNS 上游；后备请用 dns-fallback")
@@ -595,6 +611,28 @@ private fun parseSectionConfig(
         if (lower == "rule") {
             rawRules += lineNo to line
         }
+        if (loon && lower == "remote rule") {
+            rawRemoteRules += lineNo to line
+        }
+        if (loon && lower == "plugin") {
+            val parts = splitCsv(line)
+            val url = parts.first()
+            val uri = runCatching { java.net.URI(url) }.getOrNull()
+            val params = options(parts.drop(1))
+            val enabled = when (params["enabled"]?.lowercase()) {
+                null, "true", "1" -> true
+                "false", "0" -> false
+                else -> null
+            }
+            val path = "[Plugin] line $lineNo"
+            when {
+                ModuleFetchPolicy.urlError(url) != null || uri?.host.isNullOrBlank() ->
+                    issues += ConfigIssue(ConfigIssueLevel.WARNING, path, "插件需要有效的 HTTPS 地址")
+                enabled == null -> issues += ConfigIssue(ConfigIssueLevel.WARNING, path, "插件 enabled 值无效")
+                plugins.containsKey(url) -> issues += ConfigIssue(ConfigIssueLevel.WARNING, path, "重复插件已跳过")
+                else -> plugins[url] = ConfigPlugin(url, params["tag"].orEmpty(), enabled)
+            }
+        }
     }
 
     val nodeNames = nodes.map { it.name }.toSet()
@@ -604,7 +642,11 @@ private fun parseSectionConfig(
     var skippedRules = 0
     var appRules = 0
     rawRules.forEach { (line, raw) ->
-        val parts = splitCsv(raw)
+        val chunks = splitCsv(raw)
+        val options = chunks.asReversed().takeWhile {
+            it.equals("no-resolve", true) || it.equals("extended-matching", true) || it.equals("pre-matching", true)
+        }
+        val parts = chunks.dropLast(options.size)
         if (parts.size < 2) {
             issues += ConfigIssue(ConfigIssueLevel.ERROR, "[Rule] line $line", "规则格式无效：$raw")
             return@forEach
@@ -647,7 +689,7 @@ private fun parseSectionConfig(
         }
         val type = when (kind) {
             "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
-            "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "AND", "OR", "NOT", "SCRIPT" -> kind
+            "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT", "PROTOCOL", "AND", "OR", "NOT", "SCRIPT" -> kind
             else -> null
         }
         if (type == null) {
@@ -668,37 +710,95 @@ private fun parseSectionConfig(
         }
         val target = parts.last().trim()
         val action = targetAction(target, nodeNames, groupNames, issues, "[Rule] line $line")
-        nativeRules += RuleItem(type = type, value = joinedValue, action = action, source = "[Rule]")
+        nativeRules += RuleItem(
+            type = type,
+            value = joinedValue,
+            action = action,
+            source = "[Rule]",
+            noResolve = options.any { it.equals("no-resolve", true) },
+            extendedMatch = options.any { it.equals("extended-matching", true) },
+            preMatch = options.any { it.equals("pre-matching", true) },
+        )
+    }
+
+    val remoteSources = linkedMapOf<String, RuleSource>()
+    rawRemoteRules.forEach { (line, raw) ->
+        val parts = splitCsv(raw)
+        val url = parts.first()
+        val params = options(parts.drop(1))
+        val location = "$REMOTE_RULE_SOURCE line $line"
+        val host = runCatching { java.net.URI(url).host }.getOrNull()
+        val policy = params["policy"].orEmpty()
+        val enabled = when (params["enabled"]?.lowercase()) {
+            null, "true", "1" -> true
+            "false", "0" -> false
+            else -> null
+        }
+        val error = when {
+            ModuleFetchPolicy.urlError(url) != null || host.isNullOrBlank() -> "规则集需要有效的 HTTPS 地址"
+            enabled == null -> "规则集 enabled 值无效"
+            policy !in nodeNames && policy !in groupNames &&
+                policy.uppercase() !in setOf("DIRECT", "PROXY", "REJECT", "REJECT-DROP") -> "规则集策略未定义：$policy"
+            else -> null
+        }
+        if (error != null) {
+            issues += ConfigIssue(ConfigIssueLevel.WARNING, location, error)
+            return@forEach
+        }
+        val existing = remoteSources[url]
+        if (existing != null && existing.enabled != enabled) {
+            issues += ConfigIssue(ConfigIssueLevel.WARNING, location, "同一规则集的启用状态冲突，沿用首条状态")
+        }
+        remoteSources.putIfAbsent(url, RuleSource(
+            id = "route:${subscriptionSourceId(url).removePrefix("sub:")}",
+            url = url,
+            format = "clash-rules",
+            enabled = enabled == true,
+            name = params["tag"].orEmpty(),
+            routingOnly = true,
+        ))
+        nativeRules += RuleItem(
+            type = "RULE-SET",
+            value = url,
+            action = targetAction(policy, nodeNames, groupNames, issues, location),
+            source = REMOTE_RULE_SOURCE,
+            noResolve = parts.any { it.equals("no-resolve", true) },
+        )
     }
 
     val knownSections = if (loon) {
-        setOf("General", "Proxy", "Proxy Group", "Rule", "MITM", "Rewrite", "URL Rewrite", "Header Rewrite", "Host", "DNS")
+        setOf("General", "Proxy", "Proxy Group", "Rule", "Remote Rule", "MITM", "Rewrite", "URL Rewrite", "Header Rewrite", "Host", "DNS", "Plugin")
     } else {
         setOf("General", "Proxy", "Proxy Group", "Rule", "MITM", "URL Rewrite", "Header Rewrite", "Host", "DNS")
     }
-    sections.distinct().forEach { if (it !in knownSections) unknownSections += it }
+    sections.distinct().forEach { section ->
+        if (knownSections.none { it.equals(section, ignoreCase = true) }) unknownSections += section
+    }
     val supported = mutableListOf<String>()
     if (nodes.isNotEmpty()) supported += "Proxy(${nodes.size})"
     if (groupDefs.isNotEmpty()) supported += "Proxy Group(${groupDefs.size})"
     if (nativeRules.isNotEmpty()) supported += "Rule(${nativeRules.size})"
-    if (dnsUpstream.isNotBlank() || dnsFallback.isNotBlank()) supported += "DNS"
+    if (hasDnsServer || dnsFallback.isNotBlank()) supported += "DNS"
+    if (plugins.isNotEmpty()) supported += "Plugin(${plugins.size})"
+    if (remoteSources.isNotEmpty()) supported += "Remote Rule(${remoteSources.size})"
     if (dnsPolicies.isNotEmpty()) supported += "DNS策略(${dnsPolicies.size})"
     val partial = mutableListOf<String>()
     val skipped = mutableListOf<String>()
     sections.distinct().forEach {
-        when (it) {
-            "Proxy", "Proxy Group", "Rule" -> Unit
-            "General" -> if (dnsUpstream.isBlank() && dnsFallback.isBlank()) partial += "[General] 未找到 dns-server/doh-server"
-            "MITM" -> partial += "[MITM] 配置已识别，MITM 需在 MITM 页面单独启用"
-            "URL Rewrite", "Header Rewrite" -> partial += "[$it] 仅识别，未自动启用"
-            "Host" -> if (hostMappings.isNotEmpty()) supported += "Host(${hostMappings.size})" else partial += "[Host] 未找到映射"
-            "Rewrite", "Script" -> skipped += "[$it]"
+        when (it.lowercase()) {
+            "general" -> if (!hasDnsServer && dnsFallback.isBlank()) partial += "[General] 未找到 dns-server/doh-server"
+            "mitm" -> partial += "[MITM] 配置已识别，MITM 需在 MITM 页面单独启用"
+            "url rewrite", "header rewrite" -> partial += "[$it] 仅识别，未自动启用"
+            "host" -> if (hostMappings.isNotEmpty()) supported += "Host(${hostMappings.size})" else partial += "[Host] 未找到映射"
+            "rewrite", "script" -> skipped += "[$it]"
         }
     }
     if (appRules > 0) supported += "按 App 规则($appRules 条)"
     if (skippedRules > 0) skipped += "未实现规则 $skippedRules 条"
     val errors = issues.any { it.level == ConfigIssueLevel.ERROR }
-    val canImport = !errors && (nodes.isNotEmpty() || groupDefs.isNotEmpty() || nativeRules.isNotEmpty())
+    val directOnly = loon && finalPolicy == "direct"
+    if (directOnly) supported += "FINAL,DIRECT"
+    val canImport = !errors && (nodes.isNotEmpty() || groupDefs.isNotEmpty() || nativeRules.isNotEmpty() || directOnly)
     val config = if (canImport) {
         ConfigFile(
             modelVersion = ConfigFile.CURRENT_VERSION,
@@ -714,8 +814,9 @@ private fun parseSectionConfig(
                 alwaysRealIp = alwaysRealIp.toList(),
                 finalPolicy = finalPolicy,
             ),
-            rules = nativeRules.distinctBy { "${it.type}|${it.value}|${it.action}" },
+            rules = nativeRules.distinct(),
             proxyGroups = groupDefs,
+            ruleSources = remoteSources.values.toList(),
             mitm = MitmConfig(hostMappings = hostMappings),
             sourceFormat = if (loon) ConfigFile.SOURCE_LOON else ConfigFile.SOURCE_SHADOWROCKET,
             unknownRoot = buildJsonObject {
@@ -737,6 +838,8 @@ private fun parseSectionConfig(
             nodes = nodes.size,
             groups = groupDefs.size,
             rules = nativeRules.size,
+            modules = plugins.size,
+            routingRuleSets = remoteSources.size,
             rawBytes = text.length,
             reason = if (canImport) {
                 "可导入节点/策略组/规则/DNS；未知段落保留在 sourceUnknownSections"
@@ -746,6 +849,7 @@ private fun parseSectionConfig(
         ),
         config = config,
         nodes = nodes,
+        plugins = plugins.values.toList(),
     )
 }
 
@@ -838,13 +942,16 @@ private fun parseLoonNode(
         "trojan" -> "trojan"
         "vless" -> "vless"
         "vmess" -> "vmess"
+        "hysteria2", "hy2" -> "hysteria2"
+        "tuic" -> "tuic"
+        "anytls" -> "anytls"
         "socks5", "socks" -> "socks5"
         "http", "https" -> "http"
         else -> {
             issues += ConfigIssue(
                 ConfigIssueLevel.WARNING,
                 "[Proxy] line $line",
-                "$typeRaw 协议未实现，已跳过（Reality/Hysteria2/TUIC 需单独排期）",
+                "$typeRaw 协议未实现，已跳过（Reality 需单独排期）",
             )
             return null
         }
@@ -853,12 +960,39 @@ private fun parseLoonNode(
         issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "SS SIP003 plugin 未实现，已跳过 $name")
         return null
     }
-    if (opts["security"].equals("reality", true) || opts["reality"].orEmpty().isNotBlank()) {
-        issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "VLESS/Trojan Reality 未实现，已跳过 $name")
-        return null
+    val reality = opts["security"].equals("reality", true) ||
+        opts["reality"].equals("true", true) || opts["reality"].equals("1", true)
+    val realityPublicKey = opts["public-key"] ?: opts["pbk"] ?: opts["reality-public-key"]
+    val realityShortId = opts["short-id"] ?: opts["sid"]
+    val clientFingerprint = opts["client-fingerprint"] ?: opts["fingerprint"] ?: opts["fp"]
+    if (reality) {
+        if (type !in setOf("vless", "trojan")) {
+            issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "Reality 仅支持 VLESS/Trojan，已跳过 $name")
+            return null
+        }
+        if (realityPublicKey.isNullOrBlank()) {
+            issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "Reality 缺少 public-key，已跳过 $name")
+            return null
+        }
     }
+    val hysteria2Obfs = if (type == "hysteria2") {
+        val kind = opts["obfs"].orEmpty()
+        val psk = opts["obfs-password"].orEmpty()
+        when {
+            kind.isBlank() && psk.isBlank() -> null
+            (kind.equals("salamander", true) || kind.equals("gecko", true)) && psk.isNotBlank() -> psk
+            else -> {
+                issues += ConfigIssue(
+                    ConfigIssueLevel.WARNING,
+                    "[Proxy] line $line",
+                    "Hysteria2 混淆 ${if (kind.isBlank()) "未指定算法" else kind} 未实现（仅支持 Salamander/Gecko），已跳过 $name",
+                )
+                return null
+            }
+        }
+    } else null
     val flow = opts["flow"].orEmpty()
-    if (flow.isNotBlank()) {
+    if (flow.isNotBlank() && !(type == "vless" && flow.equals("xtls-rprx-vision", true))) {
         issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "XTLS flow=$flow 未实现，已跳过 $name")
         return null
     }
@@ -868,12 +1002,17 @@ private fun parseLoonNode(
         issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "$type 传输 $transport 未实现，已跳过 $name")
         return null
     }
+    if (reality && ws) {
+        issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "Reality 只支持 TCP，已跳过 $name")
+        return null
+    }
     val tls = when (type) {
         "trojan" -> opts["tls"]?.let { it != "false" && it != "0" } ?: true
-        "vless" -> opts["security"]?.let { it.equals("tls", true) || it.equals("xtls", true) }
-            ?: opts["tls"]?.let { it != "false" && it != "0" } ?: false
+        "vless" -> reality || (opts["security"]?.let { it.equals("tls", true) || it.equals("xtls", true) }
+            ?: opts["tls"]?.let { it != "false" && it != "0" } ?: false)
         "vmess" -> opts["security"]?.let { it.equals("tls", true) }
             ?: opts["tls"]?.let { it != "false" && it != "0" } ?: false
+        "hysteria2", "tuic", "anytls" -> true
         "http" -> typeRaw == "https" || opts["tls"]?.let { it != "false" } == true
         else -> false
     }
@@ -890,6 +1029,9 @@ private fun parseLoonNode(
             sni = opts["sni"] ?: opts["peer"], insecure = opts["skip-cert-verify"] == "true",
             tls = true, wsPath = if (ws) opts["path"] ?: "/" else null,
             wsHost = if (ws) opts["host"] else null,
+            realityPublicKey = realityPublicKey?.takeIf { reality },
+            realityShortId = realityShortId?.takeIf { reality },
+            clientFingerprint = clientFingerprint?.takeIf { reality },
         )
         "vless" -> {
             val uuid = parts.getOrNull(3)?.takeIf { it.isNotBlank() } ?: opts["uuid"]
@@ -902,6 +1044,56 @@ private fun parseLoonNode(
                 sni = opts["sni"] ?: opts["servername"], insecure = opts["allowinsecure"] == "1" || opts["skip-cert-verify"] == "true",
                 tls = tls, wsPath = if (ws) opts["path"] ?: "/" else null,
                 wsHost = if (ws) opts["host"] else null,
+                flow = if (flow.equals("xtls-rprx-vision", true)) "xtls-rprx-vision" else null,
+                realityPublicKey = realityPublicKey?.takeIf { reality },
+                realityShortId = realityShortId?.takeIf { reality },
+                clientFingerprint = clientFingerprint?.takeIf { reality },
+            )
+        }
+        "tuic" -> {
+            val uuid = parts.getOrNull(3)?.takeIf { it.isNotBlank() && !it.contains('=') } ?: opts["uuid"]
+            val password = parts.getOrNull(4)?.takeIf { it.isNotBlank() && !it.contains('=') } ?: opts["password"]
+            if (uuid.isNullOrBlank()) {
+                issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "TUIC 缺少 UUID，已跳过 $name")
+                return null
+            }
+            if (password.isNullOrBlank()) {
+                issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "TUIC 缺少密码，已跳过 $name")
+                return null
+            }
+            NodeInfo(
+                name = name, type = "tuic", server = server, port = port,
+                uuid = uuid, password = password,
+                sni = opts["sni"] ?: opts["servername"],
+                insecure = opts["allowinsecure"] == "1" || opts["skip-cert-verify"] == "true",
+                tls = true, udp = true,
+            )
+        }
+        "hysteria2" -> {
+            val password = parts.getOrNull(3)?.takeIf { it.isNotBlank() && !it.contains('=') } ?: opts["password"]
+            if (password.isNullOrBlank()) {
+                issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "Hysteria2 缺少认证密码，已跳过 $name")
+                return null
+            }
+            NodeInfo(
+                name = name, type = "hysteria2", server = server, port = port,
+                method = if (hysteria2Obfs != null) opts["obfs"].orEmpty().lowercase() else null,
+                password = password, sni = opts["sni"] ?: opts["servername"],
+                insecure = opts["allowinsecure"] == "1" || opts["skip-cert-verify"] == "true",
+                tls = true, flow = hysteria2Obfs,
+            )
+        }
+        "anytls" -> {
+            val password = parts.getOrNull(3)?.takeIf { it.isNotBlank() && !it.contains('=') } ?: opts["password"]
+            if (password.isNullOrBlank()) {
+                issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "AnyTLS 缺少认证密码，已跳过 $name")
+                return null
+            }
+            NodeInfo(
+                name = name, type = "anytls", server = server, port = port,
+                password = password, sni = opts["sni"] ?: opts["servername"],
+                insecure = opts["allowinsecure"] == "1" || opts["skip-cert-verify"] == "true",
+                tls = true,
             )
         }
         "vmess" -> {

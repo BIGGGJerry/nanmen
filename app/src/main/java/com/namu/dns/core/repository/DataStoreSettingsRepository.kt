@@ -41,6 +41,7 @@ private object Keys {
 }
 
 class DataStoreSettingsRepository(private val context: Context) : SettingsRepository {
+    private val nodeStore = GlobalNodeStore(context)
     private val dataStore = context.namuSettingsDataStore
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeLock = Mutex()
@@ -93,10 +94,10 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
                 activeProfile?.general?.restoreLegacyDevicePreferences(stored) ?: stored
             }
             val loaded = activeProfile?.toAppConfig(base) ?: base
-            _config.value = loaded.copy(nodes = Actions.nameSubscriptionNodes(loaded.nodes))
+            _config.value = nodeStore.initialize(loaded.copy(nodes = Actions.nameSubscriptionNodes(loaded.nodes)))
             if (p[Keys.PROFILE_DEVICE_PREFS] != true) {
                 dataStore.edit {
-                    it[Keys.CONFIG] = base.toJson().toString()
+                    it[Keys.CONFIG] = nodeStore.persistentConfig(base).toJson().toString()
                     it[Keys.PROFILE_DEVICE_PREFS] = true
                 }
             }
@@ -106,8 +107,9 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     override fun applySavedProfile(name: String, config: AppConfig) {
         synchronized(stateLock) {
             activeConfigCache = name
-            _config.value = config
-            val json = config.toJson().toString()
+            val normalized = nodeStore.synchronize(config)
+            _config.value = normalized
+            val json = nodeStore.persistentConfig(normalized).toJson().toString()
             scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 writeLock.withLock {
                     dataStore.edit {
@@ -123,14 +125,16 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
 
     override fun set(config: AppConfig) {
         synchronized(stateLock) {
-            _config.value = config
-            persist(config)
+            val normalized = nodeStore.synchronize(config)
+            _config.value = normalized
+            persist(normalized)
         }
     }
 
     override fun update(transform: (AppConfig) -> AppConfig): AppConfig = synchronized(stateLock) {
-        val next = transform(_config.value)
-        if (next == _config.value) return@synchronized next
+        val candidate = transform(_config.value)
+        if (candidate == _config.value) return@synchronized candidate
+        val next = nodeStore.synchronize(candidate)
         _config.value = next
         persist(next)
         next
@@ -139,19 +143,20 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     override fun save() = synchronized(stateLock) { persist(_config.value) }
 
     override fun restoreSilent(cfg: AppConfig) = synchronized(stateLock) {
-        _config.value = cfg
-        persist(cfg)
+        val normalized = nodeStore.synchronize(cfg)
+        _config.value = normalized
+        persist(normalized)
     }
 
     private fun persist(cfg: AppConfig) {
-        val json = cfg.toJson().toString()
+        val json = nodeStore.persistentConfig(cfg).toJson().toString()
         scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             writeLock.withLock {
                 dataStore.edit { it[Keys.CONFIG] = json }
             }
         }
         // 2.5：配置改动只写当前 active .conf，不再刷新全局 default.json。
-        // DataStore 里的 CONFIG 仍保存含 nodes 的设备快照，用于启动时兜底合并。
+        // DataStore 只保存设备侧兜底快照；节点/订阅/选择由 GlobalNodeStore 独立持久化。
         //
         // 入队时必须同时冻结文件名和配置快照：用户改完 A 立刻切到 B 时，
         // activeConfigCache 已经变成 B；若任务执行时才读 active，会把 A 的内容

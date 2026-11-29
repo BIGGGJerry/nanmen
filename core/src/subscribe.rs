@@ -53,6 +53,9 @@ pub struct DiagnosticCounts {
     pub unsupported_protocol: usize,
     pub unsupported_param: usize,
     pub invalid: usize,
+    /// 伪装成节点的订阅信息行（「剩余流量」「套餐到期」等），已跳过且逐条可见。
+    #[serde(default)]
+    pub info_line: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,6 +112,7 @@ fn count_diagnostics(diags: &[NodeDiagnostic]) -> DiagnosticCounts {
             "unknown_scheme" => c.unknown_scheme += 1,
             "unsupported_protocol" => c.unsupported_protocol += 1,
             "unsupported_param" => c.unsupported_param += 1,
+            "info_line" => c.info_line += 1,
             _ => c.invalid += 1,
         }
     }
@@ -191,18 +195,24 @@ fn diagnose_uri(raw: &str, line: usize) -> NodeDiagnostic {
     let scheme = lower.split("://").next().unwrap_or("").to_string();
     let known_uri = matches!(
         scheme.as_str(),
-        "ss" | "trojan" | "vless" | "vmess" | "socks5" | "socks" | "http" | "https"
+        "ss" | "trojan"
+            | "vless"
+            | "vmess"
+            | "socks5"
+            | "socks"
+            | "http"
+            | "https"
+            | "hysteria2"
+            | "hy2"
+            | "tuic"
+            | "anytls"
     );
     let known_unsupported = matches!(
         scheme.as_str(),
         "hysteria"
-            | "hysteria2"
-            | "hy2"
-            | "tuic"
             | "ssr"
             | "wireguard"
             | "wg"
-            | "anytls"
             | "snell"
             | "shadowtls"
             | "juicity"
@@ -240,20 +250,91 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
     if scheme == "vmess" {
         return classify_vmess_failure(raw);
     }
+    if scheme == "tuic" {
+        let Ok(u) = Url::parse(raw.trim()) else {
+            return ("invalid", "URI 格式无效".into());
+        };
+        if u.host_str().is_none() {
+            return ("invalid", "TUIC 缺少有效主机".into());
+        }
+        let uuid = percent_encoding::percent_decode_str(u.username())
+            .decode_utf8_lossy()
+            .to_string();
+        let pw = u.password().map(|p| {
+            percent_encoding::percent_decode_str(p)
+                .decode_utf8_lossy()
+                .to_string()
+        });
+        let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+        let pw = pw
+            .filter(|p| !p.is_empty())
+            .or_else(|| q.get("password").cloned());
+        if crate::proto::tuic::parse_uuid(&uuid).is_none() {
+            return ("invalid", "TUIC UUID 格式无效".into());
+        }
+        if pw.filter(|p| !p.is_empty()).is_none() {
+            return ("invalid", "TUIC 缺少密码".into());
+        }
+        return ("invalid", "TUIC 节点字段无效".into());
+    }
+    if scheme == "hysteria2" || scheme == "hy2" {
+        let Ok(u) = Url::parse(raw.trim()) else {
+            return ("invalid", "URI 格式无效".into());
+        };
+        let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+        let obfs = q.get("obfs").map(|v| v.trim()).unwrap_or("");
+        let psk = q
+            .get("obfs-password")
+            .or_else(|| q.get("obfs_password"))
+            .map(|v| v.trim())
+            .unwrap_or("");
+        if !obfs.is_empty()
+            && !obfs.eq_ignore_ascii_case("salamander")
+            && !obfs.eq_ignore_ascii_case("gecko")
+        {
+            return (
+                "unsupported_param",
+                format!(
+                    "Hysteria2 仅支持 Salamander/Gecko 混淆，{} 暂不支持，已跳过",
+                    obfs
+                ),
+            );
+        }
+        if obfs.is_empty() && !psk.is_empty() {
+            return (
+                "invalid",
+                "Hysteria2 指定了 obfs-password 但缺少 obfs=salamander".into(),
+            );
+        }
+        if (obfs.eq_ignore_ascii_case("salamander") || obfs.eq_ignore_ascii_case("gecko"))
+            && psk.is_empty()
+        {
+            return ("invalid", "Hysteria2 混淆缺少 obfs-password".into());
+        }
+        if u.username().is_empty() {
+            return ("invalid", "Hysteria2 缺少认证密码".into());
+        }
+    }
     let Ok(u) = Url::parse(raw.trim()) else {
         return ("invalid", "URI 格式无效".into());
     };
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
     match scheme {
         "vless" => {
-            if q.get("security")
+            let reality = q
+                .get("security")
                 .map(|s| s.eq_ignore_ascii_case("reality"))
-                .unwrap_or(false)
-            {
-                return ("unsupported_param", "不支持 security=Reality".into());
+                .unwrap_or(false);
+            if reality && q.get("pbk").map(|s| s.trim().is_empty()).unwrap_or(true) {
+                return ("invalid", "VLESS Reality 缺少 pbk 公钥".into());
             }
-            if q.get("flow").map(|f| !f.is_empty()).unwrap_or(false) {
-                return ("unsupported_param", "不支持非空 flow（XTLS Vision）".into());
+            if let Some(f) = q.get("flow").filter(|f| !f.is_empty()) {
+                if f != "xtls-rprx-vision" {
+                    return (
+                        "unsupported_param",
+                        format!("不支持 flow={}（仅 xtls-rprx-vision）", f),
+                    );
+                }
             }
             if let Some(net) = q.get("type").or_else(|| q.get("network")) {
                 if net != "tcp" && net != "ws" {
@@ -262,18 +343,22 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
                         format!("不支持传输类型 {}（仅 tcp/ws）", net),
                     );
                 }
+                if reality && net == "ws" {
+                    return ("unsupported_param", "Reality 不支持 WebSocket 传输".into());
+                }
             }
             ("invalid", "VLESS 缺少 UUID 或主机/端口无效".into())
         }
         "trojan" => {
-            if q.get("security")
+            let reality = q
+                .get("security")
                 .map(|s| s.eq_ignore_ascii_case("reality"))
-                .unwrap_or(false)
-            {
-                return ("unsupported_param", "不支持 security=Reality".into());
+                .unwrap_or(false);
+            if reality && q.get("pbk").map(|s| s.trim().is_empty()).unwrap_or(true) {
+                return ("invalid", "Trojan Reality 缺少 pbk 公钥".into());
             }
             if q.get("flow").map(|f| !f.is_empty()).unwrap_or(false) {
-                return ("unsupported_param", "不支持非空 flow".into());
+                return ("unsupported_param", "Trojan 不支持 flow".into());
             }
             if let Some(net) = q.get("type").or_else(|| q.get("network")) {
                 if net != "tcp" && net != "ws" {
@@ -281,6 +366,9 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
                         "unsupported_param",
                         format!("不支持传输类型 {}（仅 tcp/ws）", net),
                     );
+                }
+                if reality && net == "ws" {
+                    return ("unsupported_param", "Reality 不支持 WebSocket 传输".into());
                 }
             }
             ("invalid", "Trojan 缺少密码或主机/端口无效".into())
@@ -384,12 +472,19 @@ fn diagnostic_summary(c: &DiagnosticCounts) -> String {
     if c.invalid > 0 {
         parts.push(format!("无效条目 {}", c.invalid));
     }
+    if c.info_line > 0 {
+        parts.push(format!("订阅信息行 {}", c.info_line));
+    }
     if parts.is_empty() {
         return String::new();
     }
     format!(
         "跳过 {} 个节点：{}",
-        c.unknown_scheme + c.unsupported_protocol + c.unsupported_param + c.invalid,
+        c.unknown_scheme
+            + c.unsupported_protocol
+            + c.unsupported_param
+            + c.invalid
+            + c.info_line,
         parts.join("，")
     )
 }
@@ -451,6 +546,16 @@ fn clash_diagnostic(v: &serde_yaml::Value, line: usize) -> NodeDiagnostic {
             )
         } else {
             ("invalid", "VMess 节点字段无效".into())
+        }
+    } else if kind == "tuic" {
+        let uuid = yaml_str(v, "uuid").unwrap_or_default();
+        let password = yaml_str(v, "password").unwrap_or_default();
+        if crate::proto::tuic::parse_uuid(&uuid).is_none() {
+            ("invalid", "TUIC UUID 格式无效".into())
+        } else if password.is_empty() {
+            ("invalid", "TUIC 缺少密码".into())
+        } else {
+            ("invalid", "TUIC 节点字段无效".into())
         }
     } else if kind == "trojan" {
         let reality = v.get("reality-opts").is_some();
@@ -748,6 +853,10 @@ fn supported_clash_rule(kind: &str) -> bool {
             | "IP-CIDR6"
             | "GEOIP"
             | "PORT"
+            | "DST-PORT"
+            | "DEST-PORT"
+            | "SRC-PORT"
+            | "PROTOCOL"
     )
 }
 
@@ -803,6 +912,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             ws_host: None,
             flow: None,
             udp: yaml_bool(v, "udp"),
+            ..Default::default()
         }),
         "vmess" => {
             if v.get("alterId").and_then(|x| x.as_u64()).unwrap_or(0) > 0 {
@@ -850,60 +960,27 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 },
                 flow: None,
                 udp: Some(false),
+                ..Default::default()
             })
         }
-        "trojan" => Some(Node {
-            name,
-            kind: "trojan".into(),
-            server,
-            port,
-            method: None,
-            password: yaml_str(v, "password"),
-            uuid: None,
-            sni: yaml_str(v, "sni").or_else(|| yaml_str(v, "servername")),
-            insecure: yaml_bool(v, "skip-cert-verify"),
-            tls: Some(true),
-            ws_path: v
-                .get("ws-opts")
-                .and_then(|w| yaml_str(w, "path"))
-                .or_else(|| yaml_str(v, "path")),
-            ws_host: v
-                .get("ws-opts")
-                .and_then(|w| w.get("headers"))
-                .and_then(|h| yaml_str(h, "Host"))
-                .or_else(|| yaml_str(v, "host")),
-            flow: None,
-            udp: yaml_bool(v, "udp"),
-        }),
-        "vless" => {
-            // Reality / XTLS Vision 未实现：计入不支持，而不是静默导入必连不上的节点。
-            if v.get("reality-opts").is_some()
-                || yaml_str(v, "flow").map(|f| !f.is_empty()).unwrap_or(false)
-            {
+        "trojan" => {
+            let reality = v.get("reality-opts");
+            let reality_public_key = reality.and_then(|r| yaml_str(r, "public-key"));
+            let reality_short_id = reality.and_then(|r| yaml_str(r, "short-id"));
+            if reality.is_some() && reality_public_key.is_none() {
                 return None;
-            }
-            // grpc/h2 等未实现的网络类型同样拒绝。
-            if let Some(net) = yaml_str(v, "network") {
-                if net != "tcp" && net != "ws" {
-                    return None;
-                }
             }
             Some(Node {
                 name,
-                kind: "vless".into(),
+                kind: "trojan".into(),
                 server,
                 port,
                 method: None,
-                password: None,
-                uuid: yaml_str(v, "uuid"),
-                sni: yaml_str(v, "servername").or_else(|| yaml_str(v, "sni")),
+                password: yaml_str(v, "password"),
+                uuid: None,
+                sni: yaml_str(v, "sni").or_else(|| yaml_str(v, "servername")),
                 insecure: yaml_bool(v, "skip-cert-verify"),
-                // Clash 的 tls 是布尔字段：先按布尔读，再兼容字符串写法；缺省按明文。
-                tls: Some(
-                    yaml_bool(v, "tls")
-                        .or_else(|| yaml_str(v, "tls").map(|t| t == "tls"))
-                        .unwrap_or(false),
-                ),
+                tls: Some(true),
                 ws_path: v
                     .get("ws-opts")
                     .and_then(|w| yaml_str(w, "path"))
@@ -914,7 +991,133 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                     .and_then(|h| yaml_str(h, "Host"))
                     .or_else(|| yaml_str(v, "host")),
                 flow: yaml_str(v, "flow"),
+                reality_public_key,
+                reality_short_id,
+                client_fingerprint: yaml_str(v, "client-fingerprint"),
                 udp: yaml_bool(v, "udp"),
+                ..Default::default()
+            })
+        }
+        "vless" => {
+            // grpc/h2 等未实现的网络类型拒绝；Reality 只支持 TCP。
+            if let Some(net) = yaml_str(v, "network") {
+                if net != "tcp" && net != "ws" {
+                    return None;
+                }
+            }
+            let reality = v.get("reality-opts");
+            let reality_public_key = reality.and_then(|r| yaml_str(r, "public-key"));
+            let reality_short_id = reality.and_then(|r| yaml_str(r, "short-id"));
+            if reality.is_some() && reality_public_key.is_none() {
+                return None;
+            }
+            let flow = yaml_str(v, "flow").filter(|f| !f.is_empty());
+            if let Some(f) = flow.as_deref() {
+                if f != "xtls-rprx-vision" {
+                    return None;
+                }
+            }
+            if reality.is_some() && yaml_str(v, "network").as_deref() == Some("ws") {
+                return None;
+            }
+            let tls_on = reality.is_some()
+                || yaml_bool(v, "tls")
+                    .or_else(|| yaml_str(v, "tls").map(|t| t == "tls"))
+                    .unwrap_or(false);
+            Some(Node {
+                name,
+                kind: "vless".into(),
+                server,
+                port,
+                method: None,
+                password: None,
+                uuid: yaml_str(v, "uuid"),
+                sni: yaml_str(v, "servername").or_else(|| yaml_str(v, "sni")),
+                insecure: yaml_bool(v, "skip-cert-verify"),
+                tls: Some(tls_on),
+                ws_path: v
+                    .get("ws-opts")
+                    .and_then(|w| yaml_str(w, "path"))
+                    .or_else(|| yaml_str(v, "path")),
+                ws_host: v
+                    .get("ws-opts")
+                    .and_then(|w| w.get("headers"))
+                    .and_then(|h| yaml_str(h, "Host"))
+                    .or_else(|| yaml_str(v, "host")),
+                flow,
+                reality_public_key,
+                reality_short_id,
+                client_fingerprint: yaml_str(v, "client-fingerprint"),
+                udp: yaml_bool(v, "udp"),
+                ..Default::default()
+            })
+        }
+        "hysteria2" | "hy2" => {
+            let password = yaml_str(v, "password").filter(|p| !p.is_empty())?;
+            let (method, flow) = hysteria2_obfs(
+                yaml_str(v, "obfs").as_deref(),
+                yaml_str(v, "obfs-password").as_deref(),
+            )?;
+            Some(Node {
+                name,
+                kind: "hysteria2".into(),
+                server,
+                port,
+                method,
+                password: Some(password),
+                uuid: None,
+                sni: yaml_str(v, "sni").or_else(|| yaml_str(v, "servername")),
+                insecure: yaml_bool(v, "skip-cert-verify"),
+                tls: Some(true),
+                ws_path: None,
+                ws_host: None,
+                flow,
+                udp: Some(yaml_bool(v, "udp").unwrap_or(true)),
+                ..Default::default()
+            })
+        }
+        "anytls" => {
+            let password = yaml_str(v, "password").filter(|p| !p.is_empty())?;
+            Some(Node {
+                name,
+                kind: "anytls".into(),
+                server,
+                port,
+                method: None,
+                password: Some(password),
+                uuid: None,
+                sni: yaml_str(v, "sni").or_else(|| yaml_str(v, "servername")),
+                insecure: yaml_bool(v, "skip-cert-verify"),
+                tls: Some(true),
+                ws_path: None,
+                ws_host: None,
+                flow: None,
+                udp: Some(false),
+                ..Default::default()
+            })
+        }
+        "tuic" => {
+            let uuid = yaml_str(v, "uuid").filter(|u| !u.is_empty())?;
+            if crate::proto::tuic::parse_uuid(&uuid).is_none() {
+                return None;
+            }
+            let password = yaml_str(v, "password").filter(|p| !p.is_empty())?;
+            Some(Node {
+                name,
+                kind: "tuic".into(),
+                server,
+                port,
+                method: None,
+                password: Some(password),
+                uuid: Some(uuid),
+                sni: yaml_str(v, "sni").or_else(|| yaml_str(v, "servername")),
+                insecure: yaml_bool(v, "skip-cert-verify"),
+                tls: Some(true),
+                ws_path: None,
+                ws_host: None,
+                flow: None,
+                udp: Some(yaml_bool(v, "udp").unwrap_or(true)),
+                ..Default::default()
             })
         }
         "socks5" | "socks" => Some(Node {
@@ -932,6 +1135,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             ws_host: None,
             flow: None,
             udp: yaml_bool(v, "udp"),
+            ..Default::default()
         }),
         "http" | "https" => Some(Node {
             name,
@@ -948,8 +1152,38 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             ws_host: None,
             flow: None,
             udp: yaml_bool(v, "udp"),
+            ..Default::default()
         }),
         _ => None,
+    }
+}
+
+/// 机场把「剩余流量」「套餐到期」这类订阅信息伪装成合法分享链接（vmess json 的 ps
+/// 字段就是这行字），解析能过、连不上也没意义。只按节点名判定，并明确写进诊断，
+/// 让用户能查「被丢了哪条」，不静默丢弃、不做「连不上再删」。
+fn info_line_name(name: &str) -> bool {
+    const KEYS: [&str; 9] = [
+        "套餐",
+        "剩余流量",
+        "到期",
+        "过期",
+        "有效期",
+        "续费",
+        "官网",
+        "过滤掉",
+        "重置流量",
+    ];
+    let n = name.trim();
+    !n.is_empty() && KEYS.iter().any(|k| n.contains(k))
+}
+
+fn info_line_diagnostic(raw: &str, line: usize, scheme: &str, name: &str) -> NodeDiagnostic {
+    NodeDiagnostic {
+        line,
+        scheme: scheme.to_string(),
+        category: "info_line".into(),
+        reason: format!("订阅信息行（「{}」），已跳过，不计入节点", name.trim()),
+        raw: redact_uri(raw),
     }
 }
 
@@ -964,7 +1198,18 @@ fn parse_uri_list(text: &str) -> ParseResult {
         }
         total_lines += 1;
         match parse_uri(line) {
-            Some(n) => nodes.push(n),
+            Some(n) => {
+                if info_line_name(&n.name) {
+                    diagnostics.push(info_line_diagnostic(
+                        line,
+                        line_no + 1,
+                        line.split("://").next().unwrap_or(""),
+                        &n.name,
+                    ));
+                } else {
+                    nodes.push(n)
+                }
+            }
             None => diagnostics.push(diagnose_uri(line, line_no + 1)),
         }
     }
@@ -996,6 +1241,9 @@ fn parse_uri(line: &str) -> Option<Node> {
         "trojan" => parse_trojan(line),
         "vless" => parse_vless(line),
         "vmess" => parse_vmess(line),
+        "hysteria2" | "hy2" => parse_hysteria2(line),
+        "tuic" => parse_tuic(line),
+        "anytls" => parse_anytls(line),
         "socks5" | "socks" => parse_socks(line),
         "http" | "https" => parse_http(line),
         _ => None,
@@ -1023,6 +1271,138 @@ fn uri_udp(q: &HashMap<String, String>) -> Option<bool> {
             "true" | "1" => Some(true),
             _ => None,
         })
+}
+
+/// Hysteria2 的 `obfs`/`obfs-password` 映射。
+/// 接受 Salamander（每包 8B salt + BLAKE2b-256）与 Gecko（Salamander 上的握手分片）；
+/// 其他算法明确拒绝。
+fn hysteria2_obfs(
+    obfs: Option<&str>,
+    password: Option<&str>,
+) -> Option<(Option<String>, Option<String>)> {
+    let obfs = obfs.map(str::trim).filter(|v| !v.is_empty());
+    let password = password.map(str::trim).filter(|v| !v.is_empty());
+    match (obfs, password) {
+        (None, None) => Some((None, None)),
+        (Some(kind), Some(psk))
+            if kind.eq_ignore_ascii_case("salamander") || kind.eq_ignore_ascii_case("gecko") =>
+        {
+            Some((Some(kind.to_ascii_lowercase()), Some(psk.into())))
+        }
+        _ => None,
+    }
+}
+
+/// Hysteria2 分享链接：`hysteria2://password@host:port?sni=...&obfs=salamander&obfs-password=...`。
+fn parse_hysteria2(line: &str) -> Option<Node> {
+    let u = Url::parse(line).ok()?;
+    let host = host_of(&u)?;
+    let port = u.port().unwrap_or(443);
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+    let (method, flow) = hysteria2_obfs(
+        q.get("obfs").map(String::as_str),
+        q.get("obfs-password")
+            .or_else(|| q.get("obfs_password"))
+            .map(String::as_str),
+    )?;
+    let raw_user = u.username();
+    let password = percent_encoding::percent_decode_str(raw_user)
+        .decode_utf8_lossy()
+        .to_string();
+    if password.is_empty() {
+        return None;
+    }
+    let insecure = q
+        .get("insecure")
+        .or_else(|| q.get("allowInsecure"))
+        .or_else(|| q.get("skip-cert-verify"))
+        .map(|v| matches!(v.as_str(), "1" | "true" | "True" | "TRUE"));
+    let udp = uri_udp(&q).unwrap_or(true);
+    Some(Node {
+        node_id: String::new(),
+        name: {
+            let n = decode_name(&u);
+            if n.is_empty() {
+                format!("{}:{}", host, port)
+            } else {
+                n
+            }
+        },
+        kind: "hysteria2".into(),
+        server: host,
+        port,
+        method,
+        password: Some(password),
+        uuid: None,
+        sni: q.get("sni").cloned().or_else(|| q.get("peer").cloned()),
+        insecure,
+        // Hysteria2 固定跑在 QUIC/TLS 上，没有明文模式。
+        tls: Some(true),
+        ws_path: None,
+        ws_host: None,
+        flow,
+        // Hysteria2 UDP relay 已接入 QUIC DATAGRAM；允许 `udp=false` 查询参数关闭。
+        udp: Some(udp),
+        ..Default::default()
+    })
+}
+
+/// TUIC 分享链接：`tuic://uuid:password@host:port?sni=...&insecure=1#name`。
+/// 兼容 `tuic://uuid@host:port?password=...` 的旧写法；UUID 必须能被内核解析成
+/// 16 字节认证 label，密码缺一不可。
+fn parse_tuic(line: &str) -> Option<Node> {
+    let u = Url::parse(line).ok()?;
+    let host = host_of(&u)?;
+    let port = u.port().unwrap_or(443);
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+    let uuid = percent_encoding::percent_decode_str(u.username())
+        .decode_utf8_lossy()
+        .to_string();
+    if crate::proto::tuic::parse_uuid(&uuid).is_none() {
+        return None;
+    }
+    let password = u
+        .password()
+        .map(|p| {
+            percent_encoding::percent_decode_str(p)
+                .decode_utf8_lossy()
+                .to_string()
+        })
+        .filter(|p| !p.is_empty())
+        .or_else(|| q.get("password").cloned().filter(|p| !p.is_empty()))?;
+    let insecure = q
+        .get("insecure")
+        .or_else(|| q.get("allowInsecure"))
+        .or_else(|| q.get("skip-cert-verify"))
+        .map(|v| matches!(v.as_str(), "1" | "true" | "True" | "TRUE"));
+    let udp = uri_udp(&q).unwrap_or(true);
+    Some(Node {
+        node_id: String::new(),
+        name: {
+            let n = decode_name(&u);
+            if n.is_empty() {
+                format!("{}:{}", host, port)
+            } else {
+                n
+            }
+        },
+        kind: "tuic".into(),
+        server: host,
+        port,
+        method: None,
+        password: Some(password),
+        uuid: Some(uuid),
+        sni: q.get("sni").cloned().or_else(|| q.get("peer").cloned()),
+        insecure,
+        // TUIC 固定跑在 QUIC/TLS 上，没有明文模式。
+        tls: Some(true),
+        ws_path: None,
+        ws_host: None,
+        flow: None,
+        // TUIC UDP relay 已接入；仍允许 `udp=false` 查询参数显式关闭。
+        udp: Some(udp),
+        ..Default::default()
+    })
 }
 
 fn parse_ss(line: &str) -> Option<Node> {
@@ -1076,6 +1456,7 @@ fn parse_ss(line: &str) -> Option<Node> {
             ws_host: None,
             flow: None,
             udp: None,
+            ..Default::default()
         });
     }
     // 全 base64 旧格式
@@ -1103,6 +1484,7 @@ fn parse_ss(line: &str) -> Option<Node> {
         ws_host: None,
         flow: None,
         udp: None,
+        ..Default::default()
     })
 }
 
@@ -1123,6 +1505,51 @@ fn split_host_port(s: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
+/// AnyTLS 分享链接：`anytls://password@host:port?sni=...&insecure=1`。
+/// AnyTLS 认证密码放在 userinfo；TLS 固定开启，协议本身不做 UDP。
+fn parse_anytls(line: &str) -> Option<Node> {
+    let u = Url::parse(line).ok()?;
+    let host = host_of(&u)?;
+    let port = u.port().unwrap_or(443);
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+    let password = percent_encoding::percent_decode_str(u.username())
+        .decode_utf8_lossy()
+        .to_string();
+    if password.is_empty() {
+        return None;
+    }
+    let insecure = q
+        .get("insecure")
+        .or_else(|| q.get("allowInsecure"))
+        .or_else(|| q.get("skip-cert-verify"))
+        .map(|v| matches!(v.as_str(), "1" | "true" | "True" | "TRUE"));
+    Some(Node {
+        node_id: String::new(),
+        name: {
+            let n = decode_name(&u);
+            if n.is_empty() {
+                format!("{}:{}", host, port)
+            } else {
+                n
+            }
+        },
+        kind: "anytls".into(),
+        server: host,
+        port,
+        method: None,
+        password: Some(password),
+        uuid: None,
+        sni: q.get("sni").cloned().or_else(|| q.get("peer").cloned()),
+        insecure,
+        tls: Some(true),
+        ws_path: None,
+        ws_host: None,
+        flow: None,
+        udp: Some(false),
+        ..Default::default()
+    })
+}
+
 fn parse_trojan(line: &str) -> Option<Node> {
     let u = Url::parse(line).ok()?;
     let host = host_of(&u)?;
@@ -1131,12 +1558,18 @@ fn parse_trojan(line: &str) -> Option<Node> {
         .decode_utf8_lossy()
         .to_string();
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
-    // 只支持 TCP/WS；Reality/flow/grpc 等未实现参数必须拒绝并给出诊断。
-    if q.get("security")
-        .map(|s| s.eq_ignore_ascii_case("reality"))
-        .unwrap_or(false)
-        || q.get("flow").map(|f| !f.is_empty()).unwrap_or(false)
-    {
+    // Trojan 只支持 TCP/WS；Reality 只接 TCP。flow 是 VLESS Vision 的参数，
+    // Trojan 节点带 flow 仍然拒绝。
+    if q.get("flow").map(|f| !f.is_empty()).unwrap_or(false) {
+        return None;
+    }
+    let security = q
+        .get("security")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let reality = security == "reality";
+    let reality_public_key = q.get("pbk").cloned();
+    if reality && reality_public_key.is_none() {
         return None;
     }
     let network = q
@@ -1147,8 +1580,12 @@ fn parse_trojan(line: &str) -> Option<Node> {
     if network != "tcp" && network != "ws" {
         return None;
     }
+    if reality && network == "ws" {
+        return None;
+    }
     let insecure = q.get("allowInsecure").map(|v| v == "1" || v == "true");
     Some(Node {
+        node_id: String::new(),
         name: {
             let n = decode_name(&u);
             if n.is_empty() {
@@ -1169,6 +1606,9 @@ fn parse_trojan(line: &str) -> Option<Node> {
         ws_path: q.get("path").cloned(),
         ws_host: q.get("host").cloned(),
         flow: None,
+        reality_public_key,
+        reality_short_id: q.get("sid").cloned(),
+        client_fingerprint: q.get("fp").cloned(),
         udp: uri_udp(&q),
     })
 }
@@ -1182,25 +1622,33 @@ fn parse_vless(line: &str) -> Option<Node> {
         return None;
     }
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
-    // Reality / XTLS Vision 未实现：拒绝导入（调用方计入 unsupported 并给出警告）。
-    if q.get("security")
-        .map(|s| s.eq_ignore_ascii_case("reality"))
-        .unwrap_or(false)
-        || q.get("flow").map(|f| !f.is_empty()).unwrap_or(false)
-    {
-        return None;
-    }
-    // grpc/h2 等未实现的网络类型同样拒绝。
+    // grpc/h2 等未实现的网络类型拒绝；Reality 只接 TCP。
     let network = q.get("type").cloned().unwrap_or_else(|| "tcp".into());
     if network != "tcp" && network != "ws" {
         return None;
     }
-    // VLESS 分享链接规范：security 缺省为 none（明文 TCP），不能默认按 TLS 处理。
-    let tls = q
+    let security = q
         .get("security")
-        .map(|s| s.eq_ignore_ascii_case("tls"))
-        .unwrap_or(false);
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let reality = security == "reality";
+    let reality_public_key = q.get("pbk").cloned();
+    if reality && reality_public_key.is_none() {
+        return None;
+    }
+    if reality && network == "ws" {
+        return None;
+    }
+    let flow = q.get("flow").cloned().filter(|f| !f.is_empty());
+    if let Some(f) = flow.as_deref() {
+        if f != "xtls-rprx-vision" {
+            return None;
+        }
+    }
+    // VLESS 分享链接规范：security 缺省为 none（明文 TCP），不能默认按 TLS 处理。
+    let tls = reality || security == "tls";
     Some(Node {
+        node_id: String::new(),
         name: {
             let n = decode_name(&u);
             if n.is_empty() {
@@ -1220,7 +1668,10 @@ fn parse_vless(line: &str) -> Option<Node> {
         tls: Some(tls),
         ws_path: q.get("path").cloned(),
         ws_host: q.get("host").cloned(),
-        flow: q.get("flow").cloned(),
+        flow,
+        reality_public_key,
+        reality_short_id: q.get("sid").cloned(),
+        client_fingerprint: q.get("fp").cloned(),
         udp: uri_udp(&q),
     })
 }
@@ -1366,6 +1817,7 @@ fn parse_vmess(line: &str) -> Option<Node> {
         },
         flow: None,
         udp: Some(false),
+        ..Default::default()
     })
 }
 
@@ -1403,6 +1855,7 @@ fn parse_socks(line: &str) -> Option<Node> {
     let host = host_of(&u)?;
     let port = u.port().unwrap_or(1080);
     Some(Node {
+        node_id: String::new(),
         name: {
             let n = decode_name(&u);
             if n.is_empty() {
@@ -1432,6 +1885,7 @@ fn parse_socks(line: &str) -> Option<Node> {
         ws_host: None,
         flow: None,
         udp: None,
+        ..Default::default()
     })
 }
 
@@ -1453,6 +1907,7 @@ fn parse_http(line: &str) -> Option<Node> {
         return None;
     }
     Some(Node {
+        node_id: String::new(),
         name: {
             let n = decode_name(&u);
             if n.is_empty() {
@@ -1474,6 +1929,7 @@ fn parse_http(line: &str) -> Option<Node> {
         ws_host: None,
         flow: None,
         udp: None,
+        ..Default::default()
     })
 }
 
@@ -1493,6 +1949,167 @@ mod tests {
     fn first(text: &str) -> Value {
         let v: Value = serde_json::from_str(&parse_to_json(text)).unwrap();
         v["nodes"][0].clone()
+    }
+
+    #[test]
+    fn hysteria2_uri_is_parsed_as_real_node() {
+        let n =
+            first("hysteria2://secret@hy.example.com:8443?sni=cdn.example.com&insecure=1#hy2-node");
+        assert_eq!(n["type"], "hysteria2");
+        assert_eq!(n["server"], "hy.example.com");
+        assert_eq!(n["port"], 8443);
+        assert_eq!(n["password"], "secret");
+        assert_eq!(n["sni"], "cdn.example.com");
+        assert_eq!(n["insecure"], true);
+        assert_eq!(n["tls"], true);
+        assert_eq!(n["udp"], true);
+        assert_eq!(n["name"], "hy2-node");
+    }
+
+    #[test]
+    fn hysteria2_salamander_obfs_is_parsed() {
+        let n = first(
+            "hysteria2://secret@hy.example.com:8443?obfs=salamander&obfs-password=obfs-pass#o",
+        );
+        assert_eq!(n["type"], "hysteria2");
+        assert_eq!(n["method"], "salamander");
+        assert_eq!(n["flow"], "obfs-pass");
+    }
+
+    #[test]
+    fn hysteria2_gecko_obfs_is_parsed() {
+        let n =
+            first("hysteria2://secret@hy.example.com:8443?obfs=gecko&obfs-password=obfs-pass#o");
+        assert_eq!(n["type"], "hysteria2");
+        assert_eq!(n["method"], "gecko");
+        assert_eq!(n["flow"], "obfs-pass");
+    }
+
+    #[test]
+    fn hysteria2_non_salamander_obfs_is_rejected_with_precise_diagnostic() {
+        let v: Value = serde_json::from_str(&parse_to_json(
+            "hysteria2://secret@hy.example.com:8443?obfs=shadow&obfs-password=x#o",
+        ))
+        .unwrap();
+        assert!(v["nodes"].as_array().unwrap().is_empty());
+        assert_eq!(v["diagnostics"][0]["category"], "unsupported_param");
+        let reason = v["diagnostics"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("Salamander/Gecko"), "{reason}");
+        assert!(reason.contains("shadow"), "{reason}");
+    }
+
+    #[test]
+    fn clash_hysteria2_node_is_parsed() {
+        let yaml = "proxies:\n  - {name: hy, type: hysteria2, server: hy.example.com, port: 8443, password: pw, sni: cdn.example.com, skip-cert-verify: true, obfs: salamander, obfs-password: obfs-pass}\n";
+        let v: Value = serde_json::from_str(&parse_to_json(yaml)).unwrap();
+        assert_eq!(v["nodes"][0]["type"], "hysteria2");
+        assert_eq!(v["nodes"][0]["password"], "pw");
+        assert_eq!(v["nodes"][0]["sni"], "cdn.example.com");
+        assert_eq!(v["nodes"][0]["insecure"], true);
+        assert_eq!(v["nodes"][0]["udp"], true);
+        assert_eq!(v["nodes"][0]["method"], "salamander");
+        assert_eq!(v["nodes"][0]["flow"], "obfs-pass");
+    }
+
+    #[test]
+    fn clash_hysteria2_gecko_node_is_parsed() {
+        let yaml = "proxies:\n  - {name: hy, type: hysteria2, server: hy.example.com, port: 8443, password: pw, obfs: gecko, obfs-password: obfs-pass}\n";
+        let v: Value = serde_json::from_str(&parse_to_json(yaml)).unwrap();
+        assert_eq!(v["nodes"][0]["type"], "hysteria2");
+        assert_eq!(v["nodes"][0]["method"], "gecko");
+        assert_eq!(v["nodes"][0]["flow"], "obfs-pass");
+    }
+
+    #[test]
+    fn hysteria2_udp_can_be_disabled_by_query() {
+        let n = first("hysteria2://secret@hy.example.com:8443?udp=false#no-udp");
+        assert_eq!(n["type"], "hysteria2");
+        assert_eq!(n["udp"], false);
+    }
+
+    #[test]
+    fn tuic_uri_is_parsed_as_real_node() {
+        let n = first(
+            "tuic://11111111-1111-4111-8111-111111111111:demo-pass@tuic.example.com:443?sni=cdn.example.com&insecure=1#tuic-node",
+        );
+        assert_eq!(n["type"], "tuic");
+        assert_eq!(n["uuid"], "11111111-1111-4111-8111-111111111111");
+        assert_eq!(n["password"], "demo-pass");
+        assert_eq!(n["sni"], "cdn.example.com");
+        assert_eq!(n["insecure"], true);
+        assert_eq!(n["tls"], true);
+        assert_eq!(n["udp"], true);
+        assert_eq!(n["name"], "tuic-node");
+    }
+
+    #[test]
+    fn tuic_legacy_query_password_is_accepted() {
+        let n = first(
+            "tuic://11111111-1111-4111-8111-111111111111@tuic.example.com:443?password=legacy#t",
+        );
+        assert_eq!(n["type"], "tuic");
+        assert_eq!(n["password"], "legacy");
+    }
+
+    #[test]
+    fn tuic_udp_can_be_disabled_by_query() {
+        let n = first("tuic://11111111-1111-4111-8111-111111111111:demo-pass@tuic.example.com:443?udp=false#no-udp");
+        assert_eq!(n["type"], "tuic");
+        assert_eq!(n["udp"], false);
+    }
+
+    #[test]
+    fn tuic_invalid_uuid_is_rejected() {
+        let v: Value = serde_json::from_str(&parse_to_json(
+            "tuic://not-a-uuid:pass@tuic.example.com:443#bad",
+        ))
+        .unwrap();
+        assert!(v["nodes"].as_array().unwrap().is_empty());
+        assert_eq!(v["diagnostics"][0]["category"], "invalid");
+        let reason = v["diagnostics"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("UUID"), "{reason}");
+    }
+
+    #[test]
+    fn clash_anytls_node_is_parsed() {
+        let yaml = "proxies:\n  - {name: at, type: anytls, server: anytls.example.com, port: 443, password: pw, sni: cdn.example.com, skip-cert-verify: true}\n";
+        let v: Value = serde_json::from_str(&parse_to_json(yaml)).unwrap();
+        assert_eq!(v["nodes"][0]["type"], "anytls");
+        assert_eq!(v["nodes"][0]["password"], "pw");
+        assert_eq!(v["nodes"][0]["sni"], "cdn.example.com");
+        assert_eq!(v["nodes"][0]["insecure"], true);
+        assert_eq!(v["nodes"][0]["udp"], false);
+    }
+
+    #[test]
+    fn clash_tuic_node_is_parsed() {
+        let yaml = "proxies:\n  - {name: tu, type: tuic, server: tuic.example.com, port: 443, uuid: 11111111-1111-4111-8111-111111111111, password: pw, sni: cdn.example.com, skip-cert-verify: true}\n";
+        let v: Value = serde_json::from_str(&parse_to_json(yaml)).unwrap();
+        assert_eq!(v["nodes"][0]["type"], "tuic");
+        assert_eq!(
+            v["nodes"][0]["uuid"],
+            "11111111-1111-4111-8111-111111111111"
+        );
+        assert_eq!(v["nodes"][0]["password"], "pw");
+        assert_eq!(v["nodes"][0]["sni"], "cdn.example.com");
+        assert_eq!(v["nodes"][0]["insecure"], true);
+        assert_eq!(v["nodes"][0]["udp"], true);
+    }
+
+    #[test]
+    fn clash_tuic_without_password_is_rejected() {
+        let yaml = "proxies:\n  - {name: tu, type: tuic, server: tuic.example.com, port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n";
+        let v: Value = serde_json::from_str(&parse_to_json(yaml)).unwrap();
+        assert!(v["nodes"].as_array().unwrap().is_empty());
+        assert_eq!(v["diagnostics"][0]["category"], "invalid");
+    }
+
+    #[test]
+    fn clash_hysteria2_without_password_is_rejected() {
+        let yaml =
+            "proxies:\n  - {name: hy, type: hysteria2, server: hy.example.com, port: 8443}\n";
+        let v: Value = serde_json::from_str(&parse_to_json(yaml)).unwrap();
+        assert!(v["nodes"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -1699,7 +2316,11 @@ rules:
 "#;
         let parsed: Value = serde_json::from_str(&parse_to_json(yaml)).unwrap();
         let warnings = parsed["warnings"].as_array().unwrap();
-        let text = warnings.iter().filter_map(|w| w.as_str()).collect::<Vec<_>>().join("\n");
+        let text = warnings
+            .iter()
+            .filter_map(|w| w.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("规则集 ads"), "warning={text}");
         assert!(text.contains("proxy"), "warning={text}");
     }

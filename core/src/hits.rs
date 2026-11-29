@@ -43,10 +43,10 @@ pub struct RuleMeta {
 impl RuleMeta {
     pub fn identity(&self) -> RuleIdentity {
         RuleIdentity {
-            rule_id: self.rule_id.clone(),
-            source_type: self.source_type.clone(),
-            source_id: self.source_id.clone(),
-            source_name: self.source_name.clone(),
+            rule_id: std::sync::Arc::from(self.rule_id.as_str()),
+            source_type: std::sync::Arc::from(self.source_type.as_str()),
+            source_id: std::sync::Arc::from(self.source_id.as_str()),
+            source_name: std::sync::Arc::from(self.source_name.as_str()),
             order: self.order,
         }
     }
@@ -69,13 +69,13 @@ impl RuleMeta {
 #[serde(rename_all = "camelCase")]
 pub struct RuleIdentity {
     #[serde(default)]
-    pub rule_id: String,
+    pub rule_id: std::sync::Arc<str>,
     #[serde(default)]
-    pub source_type: String,
+    pub source_type: std::sync::Arc<str>,
     #[serde(default)]
-    pub source_id: String,
+    pub source_id: std::sync::Arc<str>,
     #[serde(default)]
-    pub source_name: String,
+    pub source_name: std::sync::Arc<str>,
     #[serde(default)]
     pub order: i64,
 }
@@ -83,10 +83,10 @@ pub struct RuleIdentity {
 impl RuleIdentity {
     pub fn unknown(order: i64) -> Self {
         Self {
-            rule_id: "unknown".into(),
-            source_type: "unknown".into(),
-            source_id: "unknown".into(),
-            source_name: "未归因".into(),
+            rule_id: std::sync::Arc::from("unknown"),
+            source_type: std::sync::Arc::from("unknown"),
+            source_id: std::sync::Arc::from("unknown"),
+            source_name: std::sync::Arc::from("未归因"),
             order,
         }
     }
@@ -95,6 +95,22 @@ impl RuleIdentity {
         self.source_type.trim().is_empty()
             || self.source_type.eq_ignore_ascii_case("unknown")
             || self.source_id.trim().is_empty()
+    }
+
+    /// 编译产物本身就是 identity：命中时只 clone 引用计数，不再 malloc 字符串。
+    pub fn identity(&self) -> RuleIdentity {
+        self.clone()
+    }
+
+    /// 与 RuleMeta::config_fallback 同口径的兜底身份（编译期临时用）。
+    pub fn config_fallback(section: &str, key: &str, order: i64) -> Self {
+        Self {
+            rule_id: std::sync::Arc::from(short_rule_id("config", section, key).as_str()),
+            source_type: std::sync::Arc::from(section),
+            source_id: std::sync::Arc::from("config"),
+            source_name: std::sync::Arc::from("当前配置"),
+            order,
+        }
     }
 
     fn source_key(&self) -> String {
@@ -214,7 +230,9 @@ impl HitStore {
     }
 
     pub fn set_history_path(&self, path: Option<String>) {
-        let p = path.map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+        let p = path
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
         *self.history_path.lock().unwrap_or_else(|p| p.into_inner()) = p.clone();
         if let Some(p) = p {
             self.load_history(&p);
@@ -274,10 +292,7 @@ impl HitStore {
                 *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
                     format!("历史文件损坏，已重建：{e}");
                 *self.history.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
-                self.ring
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clear();
+                self.ring.lock().unwrap_or_else(|p| p.into_inner()).clear();
                 // 立即用空历史覆盖坏文件，避免每次启动都报同一个错。
                 let _ = self.persist();
             }
@@ -299,7 +314,11 @@ impl HitStore {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let Some(path) = path else { return false };
-        let buckets = self.history.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let buckets = self
+            .history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let ring = self
             .ring
             .lock()
@@ -353,7 +372,10 @@ impl HitStore {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
-        self.history.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.ring.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.persist()
     }
@@ -365,7 +387,10 @@ impl HitStore {
         inner.day = local_day_key();
         drop(inner);
         self.ring.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        self.history.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.total_hits.store(0, Ordering::Relaxed);
         self.seq.store(0, Ordering::Relaxed);
         self.history_error.store(false, Ordering::Relaxed);
@@ -397,17 +422,20 @@ impl HitStore {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::ensure_day(&mut inner);
         let order = identity.order.max(-1);
-        let entry = inner.sources.entry(key.clone()).or_insert_with(|| SourceCounter {
-            order,
-            ..Default::default()
-        });
+        let entry = inner
+            .sources
+            .entry(key.clone())
+            .or_insert_with(|| SourceCounter {
+                order,
+                ..Default::default()
+            });
         entry.hits_today = entry.hits_today.saturating_add(1);
         entry.hits_total = entry.hits_total.saturating_add(1);
         if entry.source_name.is_empty() || identity.is_unknown() {
             entry.source_name = if identity.is_unknown() {
                 "未归因".into()
             } else {
-                identity.source_name.clone()
+                identity.source_name.to_string()
             };
         }
         if entry.order < 0 || (order >= 0 && order < entry.order) {
@@ -416,7 +444,7 @@ impl HitStore {
         inner
             .rules
             .entry(key.clone())
-            .or_insert_with(|| identity.rule_id.clone());
+            .or_insert_with(|| identity.rule_id.to_string());
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         self.total_hits.fetch_add(1, Ordering::Relaxed);
         drop(inner);
@@ -426,21 +454,21 @@ impl HitStore {
             ts: now_ms(),
             domain,
             action: action.to_string(),
-            rule_id: identity.rule_id.clone(),
+            rule_id: identity.rule_id.to_string(),
             source_type: if identity.is_unknown() {
                 "unknown".into()
             } else {
-                identity.source_type.clone()
+                identity.source_type.to_string()
             },
             source_id: if identity.is_unknown() {
                 "unknown".into()
             } else {
-                identity.source_id.clone()
+                identity.source_id.to_string()
             },
             source_name: if identity.is_unknown() {
                 "未归因".into()
             } else {
-                identity.source_name.clone()
+                identity.source_name.to_string()
             },
             order,
         };
@@ -531,9 +559,17 @@ impl HitStore {
             .filter(|e| since_seq < 0 || e.seq > since_seq as u64)
             .cloned()
             .collect::<Vec<_>>();
-        let buckets = self.history.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let buckets = self
+            .history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let err = self.history_error.load(Ordering::Relaxed);
-        let msg = self.last_error.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let msg = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         json!({
             "available": true,
             "seq": self.seq.load(Ordering::Relaxed),
@@ -582,7 +618,10 @@ pub fn short_rule_id(source_id: &str, section: &str, key: &str) -> String {
     h.update(b"|");
     h.update(key.as_bytes());
     let d = h.finalize();
-    d[..6].iter().map(|b| format!("{:02x}", b)).collect::<String>()
+    d[..6]
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>()
 }
 
 pub fn now_ms() -> u64 {
@@ -639,10 +678,10 @@ mod tests {
 
     fn identity(id: &str, order: i64, name: &str) -> RuleIdentity {
         RuleIdentity {
-            rule_id: format!("r{id}"),
-            source_type: "dns".into(),
-            source_id: id.into(),
-            source_name: name.into(),
+            rule_id: std::sync::Arc::from(format!("r{id}").as_str()),
+            source_type: std::sync::Arc::from("dns"),
+            source_id: std::sync::Arc::from(id),
+            source_name: std::sync::Arc::from(name),
             order,
         }
     }
@@ -660,7 +699,11 @@ mod tests {
     fn counts_per_source_and_ring_cap() {
         let s = HitStore::default();
         for i in 0..(RING_CAP + 5) {
-            s.record_hit(&identity(if i % 2 == 0 { "a" } else { "b" }, i as i64, "模块"), "x.test", "block");
+            s.record_hit(
+                &identity(if i % 2 == 0 { "a" } else { "b" }, i as i64, "模块"),
+                "x.test",
+                "block",
+            );
         }
         let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
         assert_eq!(v["ring"].as_array().unwrap().len(), RING_CAP);
@@ -728,12 +771,18 @@ mod tests {
         s.set_history_path(Some(path.to_string_lossy().into_owned()));
         let rewritten: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(rewritten["version"], 3);
-        assert_eq!(rewritten["buckets"][0]["hourTs"], local_hour - utc_offset_secs());
+        assert_eq!(
+            rewritten["buckets"][0]["hourTs"],
+            local_hour - utc_offset_secs()
+        );
         // 再加载一次不能再减偏移。
         let again = HitStore::default();
         again.set_history_path(Some(path.to_string_lossy().into_owned()));
         let v: Value = serde_json::from_str(&again.snapshot_json(-1)).unwrap();
-        assert_eq!(v["history"]["buckets"][0]["hourTs"], local_hour - utc_offset_secs());
+        assert_eq!(
+            v["history"]["buckets"][0]["hourTs"],
+            local_hour - utc_offset_secs()
+        );
     }
 
     #[test]
@@ -762,7 +811,10 @@ mod tests {
         s.set_history_path(Some(path.to_string_lossy().into_owned()));
         let rewritten: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(rewritten["version"], 3);
-        assert_eq!(rewritten["buckets"][0]["hourTs"], local_hour - utc_offset_secs());
+        assert_eq!(
+            rewritten["buckets"][0]["hourTs"],
+            local_hour - utc_offset_secs()
+        );
     }
 
     #[test]

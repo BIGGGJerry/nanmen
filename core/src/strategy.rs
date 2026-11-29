@@ -201,6 +201,8 @@ pub struct StrategySet {
     groups: Vec<GroupDef>,
     by_name: HashMap<String, usize>,
     node_types: HashMap<String, String>,
+    /// nodeId → 运行协议仍使用的成员名；选择槽只保存前者。
+    node_names_by_id: HashMap<String, String>,
     /// 节点是否真的能转发 UDP（协议能力 + 节点级 udp 开关）。
     /// 策略组按 UDP 解析时只认这张表，不能拿 TCP 探测成功来背书。
     node_udp: HashMap<String, bool>,
@@ -217,6 +219,7 @@ impl Default for StrategySet {
             groups: Vec::new(),
             by_name: HashMap::new(),
             node_types: HashMap::new(),
+            node_names_by_id: HashMap::new(),
             node_udp: HashMap::new(),
             selections: BTreeMap::new(),
             issues: Vec::new(),
@@ -248,6 +251,7 @@ impl StrategySet {
     pub fn from_config_with_clock(cfg: &Config, clock: Clock) -> Self {
         let mut issues = Vec::new();
         let mut node_types = HashMap::new();
+        let mut node_names_by_id = HashMap::new();
         let mut node_udp = HashMap::new();
         let mut node_counts: HashMap<String, usize> = HashMap::new();
         for node in &cfg.nodes {
@@ -257,6 +261,9 @@ impl StrategySet {
             }
             *node_counts.entry(name.to_string()).or_insert(0) += 1;
             node_types.insert(name.to_string(), node.kind.clone());
+            if !node.node_id.trim().is_empty() {
+                node_names_by_id.insert(node.node_id.trim().to_string(), name.to_string());
+            }
             node_udp.insert(name.to_string(), node.udp_supported());
         }
         let duplicate_nodes: Vec<String> = node_counts
@@ -457,7 +464,11 @@ impl StrategySet {
             };
             let g = &groups[*idx];
             let trimmed = selected.trim();
-            if !g.members.iter().any(|m| m == trimmed) {
+            let member = node_names_by_id
+                .get(trimmed)
+                .map(String::as_str)
+                .unwrap_or(trimmed);
+            if !g.members.iter().any(|m| m == member) {
                 issues.push(GroupIssue::new(
                     group,
                     "stale_selection",
@@ -520,6 +531,7 @@ impl StrategySet {
             groups,
             by_name,
             node_types,
+            node_names_by_id,
             node_udp,
             selections: cfg.group_selections.clone(),
             issues,
@@ -560,6 +572,31 @@ impl StrategySet {
     pub fn set_selection(&mut self, group: &str, member: &str) {
         self.selections
             .insert(group.to_string(), member.to_string());
+    }
+
+    fn member_for_selection<'a>(&'a self, group: &'a GroupDef, raw: &str) -> Option<&'a str> {
+        let member = self
+            .node_names_by_id
+            .get(raw)
+            .map(String::as_str)
+            .unwrap_or(raw);
+        group
+            .members
+            .iter()
+            .find(|m| m.as_str() == member)
+            .map(String::as_str)
+    }
+
+    /// 供原生热切换校验并生成新快照，不改变规则或健康状态。
+    pub fn with_node_selection(&self, group: &str, node_id: &str) -> Option<Self> {
+        let idx = self.by_name.get(group).copied()?;
+        let def = self.groups.get(idx)?;
+        if def.kind != GroupType::Select || self.member_for_selection(def, node_id).is_none() {
+            return None;
+        }
+        let mut next = self.clone();
+        next.set_selection(group, node_id);
+        Some(next)
     }
 
     /// 解析一个组到最终节点。chain 从顶层组到叶子节点，供规则测试和日志展示。
@@ -668,8 +705,8 @@ impl StrategySet {
         let chosen = self
             .selections
             .get(&group.name)
-            .map(|s| s.trim().to_string())
-            .filter(|s| group.members.iter().any(|m| m == s))
+            .and_then(|s| self.member_for_selection(group, s.trim()))
+            .map(str::to_string)
             .or_else(|| group.members.first().cloned());
         let Some(member) = chosen else {
             return Err(self.no_member(group, "空组", chain));

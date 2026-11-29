@@ -1,15 +1,21 @@
 package com.namu.dns
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import com.namu.dns.core.config.MitmConfig
 import com.namu.dns.core.config.ModuleOrder
 import com.namu.dns.core.config.ConfigIssueLevel
+import com.namu.dns.core.config.ConfigPlugin
+import com.namu.dns.core.config.REMOTE_RULE_SOURCE
+import com.namu.dns.ui.applyRouting
 import com.namu.dns.core.config.RoutingValidation
 import org.json.JSONArray
 import org.json.JSONObject
@@ -382,7 +388,15 @@ object Actions {
             "手动导入"
         }
         val source = if (isUrl) subscriptionSourceId(input) else "local://manual"
-        val imported = nodes.map { it.copy(group = groupName, source = source) }
+        // 该来源上一次保存的筛选/重命名只作用于本来源节点，不污染其他订阅与手动节点。
+        val sourceRules = settings.current().subscriptionSources.firstOrNull { it.id == source }
+        val filteredNodes = SubscriptionNodeRules.apply(
+            nodes,
+            sourceRules?.nodeFilter.orEmpty(),
+            sourceRules?.nodeRename.orEmpty(),
+        )
+        val droppedNames = nodes.mapTo(HashSet()) { it.name } - filteredNodes.mapTo(HashSet()) { it.name }
+        val imported = filteredNodes.map { it.copy(group = groupName, source = source) }
         val importedCount = imported.size
         val rulesArr = obj.optJSONArray("rules")
         val rules = mutableListOf<RuleItem>()
@@ -399,6 +413,22 @@ object Actions {
             }
         }
         val warnings = mutableListOf<String>()
+        // 信息行被默认剔除时把名称写进诊断，误杀用户自起的节点名也有处可查。
+        val infoDropped = droppedNames.filter { SubscriptionNodeRules.isInfoLine(it) }
+        if (infoDropped.isNotEmpty()) {
+            warnings += "订阅信息行 ${infoDropped.size} 个已跳过：" + infoDropped.joinToString("、")
+        }
+        // 筛选排除的节点若仍被策略组/规则引用，会把整次刷新卡在校验错误上；
+        // 这里先把成员与 node: 动作改到安全值，并在结果里明确告知。
+        val emptiedGroups = mutableSetOf<String>()
+        if (droppedNames.isNotEmpty() && groups.isNotEmpty()) {
+            groups.replaceAll { g -> g.copy(members = g.members.filterNot { it in droppedNames }) }
+            val empty = groups.filter { it.members.isEmpty() }.mapTo(mutableSetOf()) { it.name }
+            emptiedGroups.addAll(empty)
+            groups.removeAll { it.name in empty }
+            warnings += "筛选排除了 ${droppedNames.size} 个节点"
+            if (empty.isNotEmpty()) warnings += "策略组 ${empty.joinToString("、")} 因成员被筛掉而移除"
+        }
         obj.optJSONArray("warnings")?.let { arr ->
             for (i in 0 until arr.length()) warnings.add(arr.optString(i))
         }
@@ -469,11 +499,28 @@ object Actions {
         }
         rules.clear()
         rules.addAll(expansion.rules)
+        if (droppedNames.isNotEmpty() || emptiedGroups.isNotEmpty()) {
+            var rewritten = 0
+            rules.forEachIndexed { index, rule ->
+                val target = rule.action.trim()
+                val nodeName = target.removePrefix("node:").trim()
+                val dead = (target.startsWith("node:") && nodeName in droppedNames) ||
+                    (!target.startsWith("node:") && target in emptiedGroups)
+                if (dead) {
+                    rules[index] = rule.copy(action = "direct")
+                    rewritten++
+                }
+            }
+            if (rewritten > 0) warnings += "$rewritten 条规则引用了被筛掉的节点/空组，已改为 DIRECT"
+        }
         warnings.addAll(expansion.warnings)
-        // GEOIP 目前只有内置 CN 库；其他地区不能静默当作「已生效」，否则规则会直接落到后续规则/FINAL。
-        val nonCnGeo = rules.count { it.type.equals("GEOIP", true) && !it.value.equals("CN", true) }
-        if (nonCnGeo > 0) {
-            warnings += "GEOIP：$nonCnGeo 条非 CN 地区规则当前不会命中（仅内置 CN 库），将按后续规则或 FINAL 处理"
+        // GEOIP 已内置国家/ASN 段表（IPv4）；只提示值写错的规则，避免静默落空。
+        val badGeo = rules.count {
+            it.type.equals("GEOIP", true) &&
+                !Regex("^(?:[A-Za-z0-9]{2}|AS\\d{1,10})$").matches(it.value.trim())
+        }
+        if (badGeo > 0) {
+            warnings += "GEOIP：$badGeo 条值非法（应为两位国家码或 AS+数字），不会命中"
         }
 
         withContext(Dispatchers.Main) {
@@ -723,6 +770,21 @@ object Actions {
         }
     }
 
+    /** 保存单个来源的节点筛选/重命名；下一次刷新该来源时生效。 */
+    fun setSubscriptionSourceRules(sourceId: String, nodeFilter: String, nodeRename: String) {
+        settings.update { current ->
+            current.copy(
+                subscriptionSources = subscriptionSourceRows(current).map {
+                    if (it.id == sourceId) {
+                        it.copy(nodeFilter = nodeFilter.trim(), nodeRename = nodeRename.trim())
+                    } else {
+                        it
+                    }
+                },
+            )
+        }
+    }
+
     /** 移除一个来源的节点/规则/策略组与 FINAL 归属；其他来源与手动组不受影响。 */
     fun removeSubscriptionSource(sourceId: String): Int {
         var removedNodes = 0
@@ -854,6 +916,27 @@ object Actions {
         return mapOf(cfg.dnsHeaderName.trim() to cfg.dnsHeaderValue)
     }
 
+    /** 304/失败回退时按缓存内容重算有效条数，口径与下载分支一致。 */
+    private fun cachedEffectiveLines(file: File, src: RuleSource): Int {
+        val text = runCatching { file.readText() }.getOrDefault("")
+        if (text.isEmpty()) return 0
+        val fmt = detectRuleSourceFormat(text, src.format)
+        return if (src.routingOnly) {
+            val kind = if (fmt == "domain") "DOMAIN-SET" else "RULE-SET"
+            RuleSetExpander.expandDetailed(
+                kind,
+                text,
+                "direct",
+                src.name,
+                RuleSetExpandCache.directory(App.context),
+            ).items.size
+        } else {
+            text.lineSequence().count {
+                it.isNotBlank() && !it.trimStart().startsWith("#") && !it.trimStart().startsWith("!")
+            }
+        }
+    }
+
     private fun detectRuleSourceFormat(text: String, fallback: String): String {
         val heads = text.lineSequence()
             .map { it.trim() }
@@ -870,16 +953,24 @@ object Actions {
     }
 
     /** 下载并原子替换所有规则源；单个源失败时保留它的上一份文件。 */
+    @Suppress("UNUSED_PARAMETER")
     suspend fun syncRuleSources(
         sources: List<RuleSource>? = null,
         profileName: String = App.container.config.activeName(),
-    ): RuleSyncResult = withContext(Dispatchers.IO) {
+    ): RuleSyncResult = withContext(Dispatchers.IO) { ruleSyncLock.withLock { syncSelectedRuleSources(sources) } }
+
+    private val ruleSyncLock = Mutex()
+
+    private suspend fun syncSelectedRuleSources(sources: List<RuleSource>?): RuleSyncResult {
         val selected = sources ?: GlobalRuleStore.state.ruleSets
+        val currentRoutingSources = GlobalRuleStore.state.ruleSets.filter { it.routingOnly }.associateBy { it.id }
         var updated = 0
         var totalLines = 0
         val errors = mutableListOf<String>()
         val results = mutableMapOf<String, RuleSource>()
-        selected.filter { it.enabled }.forEach { src ->
+        selected.mapNotNull { source ->
+            if (source.routingOnly) currentRoutingSources[source.id]?.takeIf { it.url == source.url } else source
+        }.filter { it.enabled }.forEach { src ->
             val file = ConfigStore.globalRuleSetFile(App.context, src.url)
             val now = System.currentTimeMillis()
             try {
@@ -890,8 +981,14 @@ object Actions {
                 val headers = headerMapFor(settings.current(), src.url) + conditional
                 val fetched = fetchTextResult(src.url, maxBytes = 8 * 1024 * 1024, headers = headers)
                 if (fetched.status == 304) {
-                    val cachedLines = if (file.exists() && file.length() > 0) file.useLines { it.count() } else 0
+                    check(file.length() > 0L) { "304 但没有本地规则缓存" }
+                    val cachedLines = cachedEffectiveLines(file, src)
                     results[src.id] = src.copy(
+                        name = RuleSetImport.resolvedName(
+                            runCatching { file.readText() }.getOrDefault(""),
+                            src.name,
+                            src.url,
+                        ),
                         updatedAt = now,
                         lastAttemptAt = now,
                         lines = cachedLines,
@@ -907,11 +1004,40 @@ object Actions {
                     return@forEach
                 }
                 val text = fetched.text
-                validateRules(text)
+                val fmt = detectRuleSourceFormat(text, src.format)
+                // 条数绑实际展开数：分流源=expander 有效条数（与 apply 同一路径），
+                // 广告源先给非注释行数 provisional，运行期再由内核 per-file 计数覆盖。
+                val lines = if (src.routingOnly) {
+                    val kind = if (fmt == "domain") "DOMAIN-SET" else "RULE-SET"
+                    // 分流源：先按内核口径判真伪，再展开（错误页/坏 JSON 连 1 条都认不出）。
+                    val guarded = RuleContentGuard.count(text, kind)
+                    check(guarded > 0) { "规则集解析不出任何分流规则（可能是错误页或不受支持的格式）" }
+                    val parsed = RuleSetExpander.expandDetailed(
+                        kind,
+                        text,
+                        "direct",
+                        src.name,
+                        RuleSetExpandCache.directory(App.context),
+                    )
+                    check(parsed.items.isNotEmpty()) { parsed.note ?: "规则集没有可用的分流规则" }
+                    parsed.items.size
+                } else {
+                    // 广告/DNS 过滤源同样按内核口径解析后再替换缓存：内核 load_file 只认
+                    // 纯文本规则或 sing-box source JSON，服务器回 HTTP 200 的错误 JSON
+                    // （只有 error 字段）能过「非空 + 行数」校验却一条规则都读不出来，
+                    // 会把当前有效的 DNS 规则整表覆盖掉。解析不出规则就保留旧缓存。
+                    // 广告/DNS 过滤源必须按**内核 DNS 过滤器**的解析结果判定，不能用分流
+                    // 展开器：`0.0.0.0 ads.example` 这类纯 hosts 规则集能过下载校验，
+                    // 却被分流解析器跳过、报零条，导致本来可用的 DNS 规则同步失败。
+                    validateRules(text)
+                    val dnsLines = DnsRuleContent.count(text)
+                    check(dnsLines > 0) { "规则集解析不出任何 DNS 规则（可能是错误页或不受支持的格式）" }
+                    dnsLines
+                }
                 ConfigStore.writeAtomicPublic(file, text)
                 check(file.readText() == text) { "规则缓存写入失败" }
-                val lines = text.lines().count()
                 results[src.id] = src.copy(
+                    name = RuleSetImport.resolvedName(text, src.name, src.url),
                     updatedAt = now,
                     lastAttemptAt = now,
                     lines = lines,
@@ -921,12 +1047,14 @@ object Actions {
                     etag = fetched.headers["etag"] ?: "",
                     lastModified = fetched.headers["last-modified"] ?: "",
                     cacheBytes = file.length(),
-                    format = detectRuleSourceFormat(text, src.format),
+                    format = fmt,
                 )
                 updated += 1
                 totalLines += lines
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                val msg = "${src.id}: ${e.message ?: "下载失败"}"
+                val msg = "${src.displayName}: ${e.message ?: "下载失败"}"
                 errors.add(msg)
                 val cached = file.exists() && file.length() > 0
                 results[src.id] = src.copy(
@@ -934,7 +1062,7 @@ object Actions {
                     error = e.message ?: "下载失败",
                     stale = cached,
                     cacheBytes = if (cached) file.length() else 0,
-                    lines = if (cached) runCatching { file.useLines { it.count() } }.getOrDefault(src.lines) else src.lines,
+                    lines = if (cached) cachedEffectiveLines(file, src) else src.lines,
                 )
                 if (cached) {
                     totalLines += results[src.id]?.lines ?: 0
@@ -944,12 +1072,58 @@ object Actions {
         withContext(Dispatchers.Main) {
             GlobalRuleStore.update(App.context) { st ->
                 st.copy(ruleSets = st.ruleSets.map { source ->
+                    // 同步期间用户可能把同一 URL 从「DNS 过滤」改成「分流」：用途以
+                    // 当前状态为准，不能拿同步开始时的快照把 routingOnly 写回旧值。
                     results[source.id]?.takeIf { it.url == source.url }
-                        ?.copy(enabled = source.enabled, origin = source.origin, order = source.order) ?: source
+                        ?.copy(
+                            enabled = source.enabled,
+                            origin = source.origin,
+                            order = source.order,
+                            routingOnly = source.routingOnly,
+                        ) ?: source
                 })
             }
+            // 分流页（P2）读 cfg.ruleSources：同步结果元数据一并回写，避免页面停留在导入期旧值。
+            settings.update { cur ->
+                var cfgChanged = false
+                val rs = cur.ruleSources.map { s ->
+                    val r = results[s.id]?.takeIf { it.url == s.url } ?: return@map s
+                    val n = s.copy(
+                        lines = r.lines,
+                        error = r.error,
+                        stale = r.stale,
+                        notModified = r.notModified,
+                        updatedAt = r.updatedAt,
+                        lastAttemptAt = r.lastAttemptAt,
+                        cacheBytes = r.cacheBytes,
+                        format = r.format,
+                        etag = r.etag,
+                        lastModified = r.lastModified,
+                    )
+                    if (n != s) cfgChanged = true
+                    n
+                }
+                if (cfgChanged) cur.copy(ruleSources = rs) else cur
+            }
+            // 规则内容真的变了（200 且校验通过）就要热重载：分流规则集影响路由，
+            // DNS 过滤源影响拦截，只认分流会让「同步成功但内核还用旧规则」。
+            val contentUpdates = results.values.filter { it.error.isBlank() && !it.notModified }
+            if (contentUpdates.isEmpty()) return@withContext
+            val routingUpdates = contentUpdates.filter { it.routingOnly }.flatMap { listOf(it.url, it.id) }
+            val adsUpdates = contentUpdates.filterNot { it.routingOnly }.map { it.url }
+            val cfg = settings.current()
+            val referencedRouting = cfg.rules.any {
+                it.source == REMOTE_RULE_SOURCE && it.value in routingUpdates
+            }
+            // DNS 过滤源的文件路径就是 ads_files 列表项，内容变了同样要重载。
+            val liveAds = GlobalRuleStore.state.ruleSets
+                .filterNot { it.routingOnly }
+                .any { it.url in adsUpdates }
+            if (runtime.current().connected && (referencedRouting || (adsUpdates.isNotEmpty() && liveAds))) {
+                ApplyCoordinator.requestApply(App.context, "规则集已更新")
+            }
         }
-        RuleSyncResult(updated, totalLines, errors)
+        return RuleSyncResult(updated, totalLines, errors)
     }
 
     data class ModuleResult(
@@ -985,9 +1159,12 @@ object Actions {
             parsed.scripts.take(64).forEach { rule ->
                 var source = ""
                 val cache = ConfigStore.scriptCacheFile(App.context, rule.scriptPath)
-                if (!refresh && cache.exists() && cache.length() > 0) {
-                    source = runCatching { cache.readText() }.getOrDefault("")
-                }
+                // 旧正文先读出来当兜底：刷新失败时继续用上一份 good 脚本，
+                // 不能因为一次网络抖动把模块里的脚本整条丢掉。
+                val cached = if (cache.exists() && cache.length() > 0) {
+                    runCatching { cache.readText() }.getOrDefault("")
+                } else ""
+                if (!refresh) source = cached
                 if (source.isBlank()) {
                     try {
                         source = fetchText(
@@ -1006,7 +1183,12 @@ object Actions {
                             tmp.delete()
                         }
                     } catch (e: Exception) {
-                        issues.add("${rule.name}: 脚本下载失败 ${e.message ?: ""}".trim())
+                        if (cached.isNotBlank()) {
+                            source = cached
+                            issues.add("${rule.name}: 脚本更新失败，沿用旧正文 ${e.message ?: ""}".trim())
+                        } else {
+                            issues.add("${rule.name}: 脚本下载失败 ${e.message ?: ""}".trim())
+                        }
                     }
                 }
                 if (source.isNotBlank()) {
@@ -1026,18 +1208,40 @@ object Actions {
         return "mod_${digest.take(10)}"
     }
 
-    /** 拉取模块引用的规则集内容并缓存；失败保留旧缓存，rebuildModules 继续用旧内容。 */
-    private suspend fun fetchRuleSets(parsed: ParsedModule) {
+    private data class RuleSetFetchResult(val updated: Int = 0, val errors: List<String> = emptyList())
+
+    /**
+     * 拉取模块引用的远程规则集并原子替换缓存。
+     * 单个规则集失败时保留旧缓存，并把失败原因交给「同步全部」汇总；
+     * 不能因为一个依赖失败就丢掉整份模块。
+     */
+    private suspend fun fetchRuleSets(parsed: ParsedModule, sourceName: String = ""): RuleSetFetchResult {
+        var updated = 0
+        val errors = mutableListOf<String>()
         parsed.ruleSets.forEach { rs ->
-            runCatching {
+            val label = rs.url.substringAfterLast('/').ifBlank { rs.url }.take(48)
+            val file = ConfigStore.ruleSetFile(App.context, rs.url)
+            val cached = file.exists() && file.length() > 0
+            try {
                 val text = fetchText(
                     rs.url,
                     maxBytes = 8 * 1024 * 1024,
                     headers = headerMapFor(settings.current(), rs.url),
+                ).removePrefix("\uFEFF")
+                if (text.isBlank()) throw RuntimeException("内容为空")
+                ConfigStore.writeAtomicPublic(file, text)
+                if (!file.exists() || file.readText() != text) throw RuntimeException("缓存写入失败")
+                updated++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errors.add(
+                    "${sourceName.ifBlank { "模块" }}｜规则集 $label：${e.message ?: "下载失败"}，" +
+                        if (cached) "继续用旧缓存" else "无旧缓存"
                 )
-                if (text.isNotBlank()) ConfigStore.ruleSetFile(App.context, rs.url).writeText(text)
             }
         }
+        return RuleSetFetchResult(updated, errors)
     }
 
     private fun saveModuleFile(id: String, text: String) {
@@ -1204,6 +1408,46 @@ object Actions {
 
     data class ModuleSyncResult(val updated: Int, val errors: List<String>)
 
+    private val moduleSyncLock = Mutex()
+
+    private fun pluginName(url: String): String =
+        url.substringBefore('?').substringBefore('#').substringAfterLast('/').removeSuffix(".lpx")
+
+    internal data class ConfigAssets(val moduleIds: List<String>, val ruleSets: List<RuleSource>)
+
+    internal fun registerConfigAssets(
+        context: android.content.Context,
+        plugins: List<ConfigPlugin>,
+        ruleSets: List<RuleSource>,
+    ): ConfigAssets? {
+        val state = GlobalRuleStore.state
+        val existingUrls = state.modules.mapTo(HashSet()) { it.url }
+        val added = plugins.filter { existingUrls.add(it.url) }.map { plugin ->
+            ModuleSource(
+                id = moduleId(plugin.url),
+                name = plugin.name.ifBlank { pluginName(plugin.url) },
+                url = plugin.url,
+                enabled = plugin.enabled,
+            )
+        }
+        val existingRoutingUrls = state.ruleSets.filter { it.routingOnly }.mapTo(HashSet()) { it.url }
+        val addedRuleSets = ruleSets.filter { existingRoutingUrls.add(it.url) }
+        val assets = ConfigAssets(added.filter { it.enabled }.map { it.id }, addedRuleSets.filter { it.enabled })
+        if (added.isEmpty() && addedRuleSets.isEmpty()) return assets
+        val next = state.copy(modules = state.modules + added, ruleSets = state.ruleSets + addedRuleSets)
+        val file = GlobalRuleStore.file(context)
+        val encoded = next.toJson().toString()
+        ConfigStore.writeAtomicPublic(file, encoded)
+        if (runCatching { file.readText() }.getOrNull() != encoded) return null
+        GlobalRuleStore.state = next
+        return assets
+    }
+
+    internal suspend fun syncConfigPlugins(moduleIds: List<String>): ModuleSyncResult {
+        val ids = moduleIds.toSet()
+        return syncMatchingModules { it.enabled && it.id in ids }
+    }
+
     /**
      * 同步结果写回时以「当前模块对象」为准，只合并下载/解析产出的字段。
      * 同步是慢操作：用户可能在下载期间手动关闭模块、改周期或改 URL。若直接
@@ -1244,24 +1488,66 @@ object Actions {
      * 拉取模块：未传 moduleId 时只处理全部启用模块；传入时只同步指定模块（含停用模块）。
      * HTTPS → 条件请求 → 校验 → 原子落盘；失败时保留上一份 good 文件，只标 stale，不清空。
      */
-    suspend fun syncModules(moduleId: String? = null): ModuleSyncResult = withContext(Dispatchers.IO) {
+    suspend fun syncModules(moduleId: String? = null): ModuleSyncResult =
+        syncMatchingModules { if (moduleId == null) it.enabled else it.id == moduleId }
+
+    private suspend fun syncMatchingModules(matches: (ModuleSource) -> Boolean): ModuleSyncResult =
+        withContext(Dispatchers.IO) { moduleSyncLock.withLock { syncSelectedModules(matches) } }
+
+    private suspend fun syncSelectedModules(matches: (ModuleSource) -> Boolean): ModuleSyncResult {
         var updated = 0
         val errors = mutableListOf<String>()
         val results = mutableMapOf<String, ModuleSource>()
-        GlobalRuleStore.state.modules.filter { src ->
-            if (moduleId == null) src.enabled else src.id == moduleId
-        }.forEach { src ->
+        GlobalRuleStore.state.modules.filter(matches).forEach { src ->
+            val now = System.currentTimeMillis()
+            val file = ConfigStore.moduleFile(App.context, src.id)
+            // 本地模块不重新下载自身：读取已落盘的模块正文，只刷新其中引用的远程 RULE-SET。
+            // 依赖失败时保留旧缓存，不把 local:// 当成非 HTTPS 远程源报错。
+            if (src.url.startsWith("local://")) {
+                try {
+                    if (!file.exists() || file.length() == 0L) throw RuntimeException("本地模块文件不存在")
+                    val text = file.readText()
+                    // 与远程路径同口径：模块正文不变，脚本仍按各自 script-path 刷新，
+                    // 否则本地模块里「只改了脚本」永远拉不到新版正文。
+                    val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true)
+                    errors.addAll(parsed.scriptIssues)
+                    if (!hasUsableRules(parsed)) throw RuntimeException("没有可用的 DNS/分流或 MITM/重写规则")
+                    val sets = fetchRuleSets(parsed, src.name)
+                    errors.addAll(sets.errors)
+                    results[src.id] = src.copy(
+                        lastAttemptAt = now,
+                        error = sets.errors.firstOrNull().orEmpty(),
+                        stale = sets.errors.isNotEmpty(),
+                        cacheBytes = file.length(),
+                        blockRules = parsed.blockLines.size,
+                        routeRules = parsed.routeRules.size,
+                        mitmRules = mitmRuleCount(parsed),
+                        allowRules = parsed.allowLines.size,
+                        ignored = parsed.ignored,
+                    )
+                    updated++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    errors.add("${src.name}: ${e.message ?: "本地模块读取失败"}")
+                    results[src.id] = src.copy(
+                        lastAttemptAt = now,
+                        error = e.message ?: "本地模块读取失败",
+                        stale = file.exists() && file.length() > 0,
+                        cacheBytes = if (file.exists()) file.length() else 0,
+                    )
+                }
+                return@forEach
+            }
             if (!src.url.startsWith("https://")) {
                 results[src.id] = src.copy(
                     error = "远程模块只允许 HTTPS，已保留旧缓存",
-                    stale = ConfigStore.moduleFile(App.context, src.id).let { it.exists() && it.length() > 0 },
-                    lastAttemptAt = System.currentTimeMillis(),
+                    stale = file.exists() && file.length() > 0,
+                    lastAttemptAt = now,
                 )
                 errors.add("${src.name}: 非 HTTPS 源未更新")
                 return@forEach
             }
-            val file = ConfigStore.moduleFile(App.context, src.id)
-            val now = System.currentTimeMillis()
             try {
                 val conditional = buildMap {
                     if (file.length() > 0L) {
@@ -1276,8 +1562,19 @@ object Actions {
                 )
                 if (fetched.status == 304) {
                     if (!file.exists() || file.length() == 0L) throw RuntimeException("304 但没有本地缓存")
+                    // 模块正文没变，但它引用的远程规则集与脚本仍可能单独更新：
+                    // 规则集按各自 URL 刷新；脚本也必须按各自 script-path 刷新，
+                    // 否则「只改了脚本」的模块永远拉不到新正文（脚本缓存一直是旧的）。
+                    val parsedBase = ModuleParser.parse(file.readText())
+                    val parsed = hydrateScripts(parsedBase, refresh = true)
+                    val sets = fetchRuleSets(parsed, src.name)
+                    errors.addAll(sets.errors)
+                    errors.addAll(parsed.scriptIssues)
                     results[src.id] = src.copy(
-                        lastAttemptAt = now, error = "", stale = false, notModified = true,
+                        lastAttemptAt = now,
+                        error = sets.errors.firstOrNull().orEmpty(),
+                        stale = sets.errors.isNotEmpty(),
+                        notModified = true,
                         cacheBytes = file.length(),
                         etag = fetched.headers["etag"] ?: src.etag,
                         lastModified = fetched.headers["last-modified"] ?: src.lastModified,
@@ -1294,9 +1591,12 @@ object Actions {
                 if (!hasUsableRules(parsed)) throw RuntimeException("没有可用的 DNS/分流或 MITM/重写规则")
                 if (file.exists()) file.copyTo(File(file.parentFile, file.name + ".bak"), overwrite = true)
                 saveModuleFile(src.id, text)
-                fetchRuleSets(parsed)
+                val sets = fetchRuleSets(parsed, src.name)
+                errors.addAll(sets.errors)
                 results[src.id] = src.copy(
-                    name = src.name.ifBlank { parsed.name },
+                    name = if (src.name.isBlank() || (src.updatedAt == 0L && src.name == pluginName(src.url))) {
+                        parsed.name.ifBlank { src.name }
+                    } else src.name,
                     app = parsed.app.ifBlank { src.app },
                     iconUrl = parsed.iconUrl,
                     updatedAt = now,
@@ -1306,14 +1606,16 @@ object Actions {
                     mitmRules = mitmRuleCount(parsed),
                     allowRules = parsed.allowLines.size,
                     ignored = parsed.ignored,
-                    error = "",
-                    stale = false,
+                    error = sets.errors.firstOrNull().orEmpty(),
+                    stale = sets.errors.isNotEmpty(),
                     notModified = false,
                     cacheBytes = file.length(),
                     etag = fetched.headers["etag"] ?: "",
                     lastModified = fetched.headers["last-modified"] ?: "",
                 )
                 updated++
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 val msg = "${src.name}: ${e.message ?: "下载失败"}"
                 errors.add(msg)
@@ -1336,7 +1638,7 @@ object Actions {
         if (updated > 0 && runtime.current().connected) {
             withContext(Dispatchers.Main) { ApplyCoordinator.requestApply(App.context, "配置变更") }
         }
-        ModuleSyncResult(updated, errors)
+        return ModuleSyncResult(updated, errors)
     }
 
     suspend fun setModuleEnabled(id: String, enabled: Boolean) = withContext(Dispatchers.Main) {
@@ -1345,6 +1647,10 @@ object Actions {
         }
         ConfigStore.rebuildModules(App.context, settings.current())
         if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
+        if (enabled && GlobalRuleStore.state.modules.any { it.id == id && it.url.startsWith("https://") && it.updatedAt == 0L }) {
+            val result = syncConfigPlugins(listOf(id))
+            result.errors.firstOrNull()?.let { messages.show(it) }
+        }
     }
 
     /** U2：只改 Profile 内模块顺序，重建规则后热重载，identity 不变。 */
@@ -1421,7 +1727,7 @@ object Actions {
             throw RuntimeException("rule_sources 中存在重复 id")
         }
 
-        val next = App.container.config.saveProfile(profileName) { current ->
+        val next = App.container.config.saveCurrent { current ->
             current.copy(
                 mode = o.optString("mode", current.mode),
                 remoteConfigUrl = url,
@@ -1463,8 +1769,7 @@ object Actions {
         url: String,
         profileName: String = App.container.config.activeName(),
     ): RemoteConfigResult = withContext(Dispatchers.IO) {
-        val profile = withContext(Dispatchers.Main) { App.container.config.loadProfile(profileName) }
-            ?: throw RuntimeException("配置无法读取")
+        val profile = withContext(Dispatchers.Main) { App.container.config.current() }
         val raw = fetchText(
             url,
             maxBytes = 2 * 1024 * 1024,
@@ -1475,8 +1780,9 @@ object Actions {
         } catch (e: Exception) {
             throw RuntimeException("配置不是有效 JSON：${e.message}")
         }
-        val currentUrl = withContext(Dispatchers.Main) { App.container.config.loadProfile(profileName)?.remoteConfigUrl }
-        if (currentUrl == null || (currentUrl != profile.remoteConfigUrl && currentUrl != url.trim())) {
+        // 单配置始终可读；地址被清空或改成别的 URL 都视为已改变，避免把旧源覆盖到新源上。
+        val currentUrl = withContext(Dispatchers.Main) { App.container.config.current().remoteConfigUrl }
+        if (currentUrl != profile.remoteConfigUrl && currentUrl != url.trim()) {
             throw RuntimeException("远端配置地址已改变")
         }
         val (cfg, sources) = applyRemoteConfig(o, url.trim(), profileName)
@@ -1501,7 +1807,7 @@ object Actions {
         check(file.readText() == text) { "规则缓存写入失败" }
         withContext(Dispatchers.Main) {
             GlobalRuleStore.update(App.context) { st ->
-                val exist = st.ruleSets.firstOrNull { it.url == url }
+                val exist = st.ruleSets.firstOrNull { it.url == url && !it.routingOnly }
                 val src = (exist ?: RuleSource(id = "legacy-ads-url", url = url)).copy(
                     updatedAt = System.currentTimeMillis(),
                     lines = text.lines().size,
@@ -1510,7 +1816,7 @@ object Actions {
                     cacheBytes = file.length(),
                     format = detectRuleSourceFormat(text, exist?.format ?: "adblock"),
                 )
-                st.copy(ruleSets = st.ruleSets.filterNot { it.url == url } + src)
+                st.copy(ruleSets = st.ruleSets.filterNot { it.url == url && !it.routingOnly } + src)
             }
             ConfigStore.rebuildModules(App.context, settings.current())
         }
@@ -1594,23 +1900,50 @@ object Actions {
 
     /** 端到端测速：内核经真实代理协议转发 GET，返回 name→延迟ms（失败 null）。
      *  并发与超时都在内核侧控制；内核不可用时返回空表，调用方按未测速处理。 */
+    /** 最近一次测速：节点名→失败桶（timeout/connect/tls/http4xx/proxy/parse），UI 据此显示归类。 */
+    var probeFailReason: Map<String, String> = emptyMap()
+        private set
+
+    /** 最近一次测速：失败桶→条数，诊断 probeFailByReason 用。 */
+    var probeFailByReason: Map<String, Int> = emptyMap()
+        private set
+
+    fun probeFailLabel(reason: String?): String = when (reason) {
+        "timeout" -> "超时"
+        "connect" -> "拒连"
+        "tls" -> "TLS"
+        "http4xx" -> "4xx"
+        "proxy" -> "节点"
+        "parse" -> "响应"
+        else -> "失败"
+    }
+
     suspend fun probeNodes(nodes: List<NodeInfo>, url: String = ""): List<Pair<String, Long?>> =
         withContext(Dispatchers.IO) {
             if (nodes.isEmpty()) return@withContext emptyList()
             val payload = JSONObject().apply {
                 put("nodes", JSONArray().apply { nodes.forEach { put(it.toJson(includeSource = false)) } })
-                put("url", url.ifBlank { "https://www.gstatic.com/generate_204" })
+                put("url", url.ifBlank { "http://www.gstatic.com/generate_204" })
                 put("timeoutMs", 5000)
             }
             val obj = runCatching { JSONObject(NativeCore.nativeProbeNodes(payload.toString())) }
                 .getOrNull() ?: return@withContext emptyList()
             val arr = obj.optJSONArray("results") ?: return@withContext emptyList()
             val map = HashMap<String, Long?>()
+            val reasons = HashMap<String, String>()
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
                 val name = r.optString("name")
-                map[name] = if (r.optBoolean("ok")) r.optLong("ms") else null
+                val ok = r.optBoolean("ok")
+                map[name] = if (ok) r.optLong("ms") else null
+                if (!ok) reasons[name] = r.optString("reason", "connect")
             }
+            probeFailReason = reasons
+            val byReason = HashMap<String, Int>()
+            obj.optJSONObject("failByReason")?.let { fo ->
+                fo.keys().forEach { k -> byReason[k] = fo.optInt(k) }
+            }
+            probeFailByReason = byReason
             nodes.mapNotNull { node ->
                 if (node.name in map) node.name to map[node.name] else null
             }
@@ -1698,35 +2031,117 @@ object Actions {
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
         }
 
-    /** 3.0.18：独立导入规则集 → 一条全局模块记录（DNS 过滤）。 */
-    suspend fun importRuleSet(url: String, displayName: String = ""): Int = withContext(Dispatchers.IO) {
+    /** 3.8.6：规则集 id 为 url 哈希；导入后按此定位补开关。 */
+    fun ruleSetIdForUrl(url: String): String = moduleId(url.trim())
+
+    /**
+     * 3.8.8：规则/规则集导入统一入口（本地规则对话框的类型+策略选择）。
+     * REJECT → 非 routingOnly 源，进 DNS 过滤；DIRECT/PROXY/策略组 → routingOnly 源
+     * + cfg.rules 引用行（插在 FINAL 前），源本身归规则集页管理。
+     */
+    suspend fun importRuleSetTyped(kind: String, url: String, action: String): Int = withContext(Dispatchers.IO) {
         val target = url.trim()
         if (target.isBlank()) throw RuntimeException("规则集来源为空")
         val text = fetchText(target, maxBytes = 8 * 1024 * 1024, headers = headerMapFor(settings.current(), target))
         validateRules(text)
+        // 导入同样要过「真伪」判定：HTTP 200 的错误正文能过 validateRules，
+        // 写进缓存后内核一条规则都读不出来，等于把这条源清空了。
+        val guardKind = if (detectRuleSourceFormat(text, "adblock") == "domain") "DOMAIN-SET" else "RULE-SET"
+        check(RuleContentGuard.count(text, guardKind) > 0) { "规则集解析不出任何规则（可能是错误页或不受支持的格式）" }
         val file = ConfigStore.globalRuleSetFile(App.context, target)
         ConfigStore.writeAtomicPublic(file, text)
         check(file.readText() == text) { "规则缓存写入失败" }
+        val routing = action != "block"
         withContext(Dispatchers.Main) {
+            // 3.8.9：一个 URL 只保留一条源（id 是 URL 哈希，同 URL 异策略复用并切换 routingOnly）。
             GlobalRuleStore.update(App.context) { st ->
-                val exist = st.ruleSets.firstOrNull { it.url == target }
-                val src = (exist ?: RuleSource(id = moduleId(target), url = target)).copy(
-                    updatedAt = System.currentTimeMillis(),
-                    lines = text.lines().size,
-                    error = "",
-                    stale = false,
-                    cacheBytes = file.length(),
-                    format = detectRuleSourceFormat(text, exist?.format ?: "adblock"),
+                st.copy(
+                    ruleSets = RuleSetImport.mergeSource(
+                        st.ruleSets,
+                        RuleSetImport.SourceUpdate(
+                            url = target,
+                            routingOnly = routing,
+                            updatedAt = System.currentTimeMillis(),
+                            lines = text.lines().size,
+                            cacheBytes = file.length(),
+                            format = detectRuleSourceFormat(text, st.ruleSets.firstOrNull { it.url == target }?.format ?: "adblock"),
+                            declaredName = RuleSetImport.declaredName(text),
+                        ),
+                        ::moduleId,
+                    ),
                 )
-                st.copy(ruleSets = st.ruleSets.filterNot { it.url == target } + src)
+            }
+            settings.update { cfg ->
+                cfg.copy(rules = RuleSetImport.syncReference(cfg.rules, kind, target, action, routing))
             }
             ConfigStore.rebuildModules(App.context, settings.current())
+            if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集导入")
         }
         text.lines().size
     }
 
-    suspend fun setRuleSetEnabled(id: String, on: Boolean) =
+    /**
+     * 3.8.8：规则集页换源——保留引用行策略。
+     *
+     * 3.9.3：先下载并校验新源，成功后才一起提交「缓存 + 规则源 + 引用行」，
+     * 失败时原样保留上一版。旧实现在下载前就把引用改到新 URL，新地址超时/404
+     * 时旧源还在列表里但引用已指向没有缓存的新地址，下次重载这条分流规则直接失效。
+     */
+    suspend fun replaceRuleSetUrl(id: String, newUrl: String): Int = withContext(Dispatchers.IO) {
+        val old = GlobalRuleStore.state.ruleSets.firstOrNull { it.id == id }
+            ?: throw RuntimeException("规则集不存在")
+        val target = newUrl.trim()
+        if (target.isBlank()) throw RuntimeException("规则集来源为空")
+        val ref = settings.current().rules.firstOrNull {
+            it.source == REMOTE_RULE_SOURCE && (it.value == old.url || it.value == old.id)
+        }
+        if (target == old.url) {
+            // 同一个 URL：按导入路径刷新缓存与元数据即可。
+            return@withContext importRuleSetTyped(ref?.type ?: "RULE-SET", target, ref?.action ?: "block")
+        }
+        val text = fetchText(target, maxBytes = 8 * 1024 * 1024, headers = headerMapFor(settings.current(), target))
+        validateRules(text)
+        val guardKind = if (detectRuleSourceFormat(text, old.format) == "domain") "DOMAIN-SET" else "RULE-SET"
+        check(RuleContentGuard.count(text, guardKind) > 0) { "规则集解析不出任何规则（可能是错误页或不受支持的格式）" }
+        val file = ConfigStore.globalRuleSetFile(App.context, target)
+        ConfigStore.writeAtomicPublic(file, text)
+        check(file.readText() == text) { "规则缓存写入失败" }
+        val routing = if (ref != null) ref.action != "block" else old.routingOnly
+        withContext(Dispatchers.Main) {
+            settings.update { cfg ->
+                // 3.8.9：引用行写 url 或旧 id 都一并改写，避免留下悬空引用。
+                cfg.copy(rules = RuleSetImport.rewireReference(cfg.rules, old.url, old.id, target))
+            }
+            GlobalRuleStore.update(App.context) { st ->
+                st.copy(
+                    ruleSets = RuleSetImport.mergeSource(
+                        st.ruleSets,
+                        RuleSetImport.SourceUpdate(
+                            url = target,
+                            routingOnly = routing,
+                            updatedAt = System.currentTimeMillis(),
+                            lines = text.lines().size,
+                            cacheBytes = file.length(),
+                            format = detectRuleSourceFormat(text, old.format),
+                            declaredName = RuleSetImport.declaredName(text),
+                        ),
+                        ::moduleId,
+                    ).filterNot { it.id == id },
+                )
+            }
+            ConfigStore.rebuildModules(App.context, settings.current())
+            if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集换源")
+        }
+        text.lines().size
+    }
+
+    suspend fun setRuleSetEnabled(id: String, on: Boolean) {
         applyGlobal { st -> st.copy(ruleSets = st.ruleSets.map { if (it.id == id) it.copy(enabled = on) else it }) }
+        val source = GlobalRuleStore.state.ruleSets.firstOrNull { it.id == id && it.routingOnly && it.enabled }
+        if (on && source != null && ConfigStore.globalRuleSetFile(App.context, source.url).length() == 0L) {
+            syncRuleSources(listOf(source)).errors.firstOrNull()?.let { messages.show(it) }
+        }
+    }
     suspend fun setLocalRulesEnabled(on: Boolean) = applyGlobal { it.copy(localRulesEnabled = on) }
     suspend fun setLocalMitmEnabled(on: Boolean) = applyGlobal { it.copy(localMitmEnabled = on) }
     suspend fun setExtraMitmEnabled(id: String, on: Boolean) =
@@ -1745,9 +2160,108 @@ object Actions {
         applyGlobal { st -> st.copy(modules = st.modules.map { if (it.id == id) it.copy(dnsApproved = approved) else it }) }
 
     /** 长按拖拽：模块/规则集/来源重写统一排序；本地伪模块置顶不参与。 */
+    /**
+     * ⑨ 规则方案（3.9.0）：保存当前「分流模式 / FINAL / 广告过滤 / 本地规则开关」
+     * 与模块/规则集/额外 MITM 的启用+顺序快照。顺手清掉旧方案里已删除条目的悬空 id。
+     */
+    suspend fun saveStatePreset(name: String) = withContext(Dispatchers.Main) {
+        val trimmed = name.trim()
+        check(trimmed.isNotEmpty()) { "方案名称不能为空" }
+        val cfg = settings.current()
+        val items = PresetStore.snapshot()
+        val preset = PresetStore.Preset(
+            id = java.util.UUID.randomUUID().toString(),
+            name = trimmed,
+            createdAt = System.currentTimeMillis(),
+            items = items,
+            routing = PresetStore.Routing(
+                mode = cfg.mode,
+                fullRoute = cfg.dnsOnlyFullRoute,
+                finalPolicy = cfg.finalPolicy,
+                localRulesEnabled = GlobalRuleStore.state.localRulesEnabled,
+            ),
+        )
+        val valid = items.map { it.id }.toSet()
+        PresetStore.update(App.context) { PresetStore.prune(it, valid) + preset }
+        messages.show("已保存方案「$trimmed」（${preset.items.size} 项）")
+    }
+
+    /**
+     * ⑨ 应用方案：恢复分流四项与启用状态/合并顺序；方案里没有的新条目保持现状排末尾，
+     * 旧方案（无分流段）只恢复开关与顺序。返回分流模式是否变化（调用方据此重启 VPN）。
+     */
+    suspend fun applyStatePreset(id: String): Boolean = withContext(Dispatchers.Main) {
+        val preset = PresetStore.state.firstOrNull { it.id == id } ?: return@withContext false
+        val orderOf = preset.items.withIndex().associate { (i, item) -> item.id to i }
+        val enabledOf = preset.items.associate { it.id to it.enabled }
+        val tailBase = preset.items.size
+        var mi = 0
+        var ri = 0
+        var ei = 0
+        GlobalRuleStore.update(App.context) { st ->
+            st.copy(
+                modules = st.modules.map { m ->
+                    m.copy(order = orderOf[m.id] ?: (tailBase + mi++), enabled = enabledOf[m.id] ?: m.enabled)
+                },
+                ruleSets = st.ruleSets.map { r ->
+                    val key = GlobalRuleStore.ID_RULESET_PREFIX + r.id
+                    r.copy(order = orderOf[key] ?: (tailBase + ri++), enabled = enabledOf[key] ?: r.enabled)
+                },
+                extraMitm = st.extraMitm.map { e ->
+                    e.copy(order = orderOf[e.id] ?: (tailBase + ei++), enabled = enabledOf[e.id] ?: e.enabled)
+                },
+                localRulesEnabled = preset.routing?.localRulesEnabled ?: st.localRulesEnabled,
+            )
+        }
+        var restart = false
+        preset.routing?.let { r ->
+            restart = settings.applyRouting(r.mode, r.fullRoute)
+            settings.update {
+                it.copy(finalPolicy = r.finalPolicy, finalPolicySource = "")
+            }
+        }
+        // 方案只改了规则源的 order，内核实际读取的是 cfg.rules 里 RULE-SET/DOMAIN-SET
+        // 引用行的先后顺序。这里用同一份已排序结果同时更新 ruleSources 与 rules，
+        // 且只提交一次 —— 分两次写、第二次拿未排序列表重排会把顺序覆盖回旧值。
+        val orderedSets = GlobalRuleStore.state.ruleSets.sortedWith(
+            compareBy({ if (it.order >= 0) it.order else Int.MAX_VALUE / 2 }, { it.id }),
+        )
+        settings.update { cur ->
+            val rs = orderedSets.mapNotNull { s ->
+                cur.ruleSources.firstOrNull { it.id == s.id }?.copy(order = s.order, enabled = s.enabled)
+            } + cur.ruleSources.filter { c -> orderedSets.none { it.id == c.id } }
+            cur.copy(
+                ruleSources = rs,
+                rules = ConfigStore.reorderRuleSetReferences(cur.rules, orderedSets),
+            )
+        }
+        ConfigStore.rebuildModules(App.context, settings.current())
+        if (!restart && runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则方案")
+        val need = GlobalRuleStore.state.ruleSets.filter {
+            it.enabled && it.routingOnly && ConfigStore.globalRuleSetFile(App.context, it.url).length() == 0L
+        }
+        if (need.isNotEmpty()) syncRuleSources(need).errors.firstOrNull()?.let { messages.show(it) }
+        messages.show("已应用方案「${preset.name}」")
+        restart
+    }
+
+    suspend fun deleteStatePreset(id: String) = withContext(Dispatchers.Main) {
+        PresetStore.update(App.context) { list -> list.filterNot { it.id == id } }
+    }
+
+    suspend fun renameStatePreset(id: String, name: String) = withContext(Dispatchers.Main) {
+        val trimmed = name.trim()
+        check(trimmed.isNotEmpty()) { "方案名称不能为空" }
+        PresetStore.update(App.context) { list -> list.map { if (it.id == id) it.copy(name = trimmed) else it } }
+    }
+
     suspend fun reorderEntry(id: String, to: Int) = withContext(Dispatchers.Main) {
+        // 3.9.1：与模块页可见列表保持一致；规则集在分流页排序，不参与这里的下标计算。
         val rest = GlobalRuleStore.displayEntries()
-            .filter { it.id != GlobalRuleStore.ID_LOCAL_RULES && it.id != GlobalRuleStore.ID_LOCAL_MITM }
+            .filter {
+                it.id != GlobalRuleStore.ID_LOCAL_RULES && it.id != GlobalRuleStore.ID_LOCAL_MITM &&
+                    it !is GlobalRuleStore.Entry.RuleSet
+            }
         val from = rest.indexOfFirst { it.id == id }
         if (from < 0 || rest.isEmpty()) return@withContext
         val ids = rest.map { it.id }.toMutableList()
@@ -1763,5 +2277,47 @@ object Actions {
         }
         ConfigStore.rebuildModules(App.context, settings.current())
         if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
+    }
+
+    /**
+     * 3.8.4 分流页规则源上移/下移：GlobalRuleStore 单一事实源落盘 +
+     * cfg.rules 里 RULE-SET/DOMAIN-SET 引用行同步重排，匹配优先级真生效。
+     */
+    suspend fun moveRuleSource(id: String, delta: Int) = withContext(Dispatchers.Main) {
+        val sets = GlobalRuleStore.state.ruleSets
+        val from = sets.indexOfFirst { it.id == id }
+        val to = from + delta
+        if (from < 0 || to !in sets.indices) return@withContext
+        val moved = sets.toMutableList().apply { add(to, removeAt(from)) }
+        // 统一显示序：只在规则源之间交换位置，模块/重写相对顺序不变。
+        val ids = GlobalRuleStore.displayEntries()
+            .filter { it.id != GlobalRuleStore.ID_LOCAL_RULES && it.id != GlobalRuleStore.ID_LOCAL_MITM }
+            .map { it.id }.toMutableList()
+        val key = GlobalRuleStore.ID_RULESET_PREFIX + id
+        val neighbor = GlobalRuleStore.ID_RULESET_PREFIX + sets[to].id
+        val f = ids.indexOf(key)
+        val t = ids.indexOf(neighbor)
+        if (f >= 0 && t >= 0) {
+            ids.removeAt(f)
+            ids.add(t, key)
+        }
+        val orderOf = ids.withIndex().associate { (i, k) -> k to i }
+        GlobalRuleStore.update(App.context) { st ->
+            st.copy(
+                ruleSets = moved.map { s ->
+                    orderOf[GlobalRuleStore.ID_RULESET_PREFIX + s.id]?.let { s.copy(order = it) } ?: s
+                },
+                modules = st.modules.map { m -> orderOf[m.id]?.let { m.copy(order = it) } ?: m },
+                extraMitm = st.extraMitm.map { e -> orderOf[e.id]?.let { e.copy(order = it) } ?: e },
+            )
+        }
+        settings.update { cur ->
+            val rs = moved.mapNotNull { s ->
+                cur.ruleSources.firstOrNull { it.id == s.id }?.copy(order = s.order, enabled = s.enabled)
+            } + cur.ruleSources.filter { c -> moved.none { it.id == c.id } }
+            cur.copy(ruleSources = rs, rules = ConfigStore.reorderRuleSetReferences(cur.rules, moved))
+        }
+        ConfigStore.rebuildModules(App.context, settings.current())
+        if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则源顺序变更")
     }
 }

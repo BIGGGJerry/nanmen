@@ -20,21 +20,26 @@ val namuKeystoreProps = Properties().apply {
 // 两个 .so 自身摘要。全部按内容比对，不依赖 mtime（zip 解压会重置时间），
 // 也能发现「源码没变但二进制被替换」的误打包。
 val verifyKernel = tasks.register("verifyKernel") {
-    val coreSrc = rootProject.file("core/src")
     val libRs = rootProject.file("core/src/lib.rs")
     val jni = file("src/main/jniLibs")
+    val rootPath = rootProject.projectDir.absolutePath
     doLast {
         val expected = Regex("to_jstring\\(&mut env, \"([0-9]+\\.[0-9]+\\.[0-9]+)\"")
             .find(libRs.readText())?.groupValues?.get(1)
             ?: throw GradleException("无法从 core/src/lib.rs 读取内核版本号")
-        // 用源码内容哈希而不是 mtime：zip 解压、git 检出都会把 .so 和 .rs 的时间重置，
-        // 只比时间会让「没改代码的人也打不了包」。哈希只随源码内容变化。
-        val digest = MessageDigest.getInstance("SHA-256")
-        coreSrc.walkTopDown()
-            .filter { it.isFile && it.extension == "rs" }
-            .sortedBy { it.relativeTo(coreSrc).path }
-            .forEach { digest.update(it.readBytes()) }
-        val expectedHash = digest.digest().joinToString("") { b -> "%02x".format(b) }
+        // 编译输入摘要与 core/build-android.sh 共用 scripts/kernel_inputs.py：
+        // core/src/**/*.rs + core/vendor/**/*（含 rquickjs-sys、shaped-rustls 等
+        // path 依赖源码）。只哈希 core/src 会让「改了 vendor 源码但 .so 没重编」
+        // 照样通过校验，所以 vendor 必须纳入同一份输入清单。
+        val inputsScript = rootProject.file("scripts/kernel_inputs.py")
+        val proc = ProcessBuilder("python3", inputsScript.absolutePath, rootPath)
+            .redirectErrorStream(true)
+            .start()
+        val hashOut = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+        if (proc.waitFor() != 0 || hashOut.length != 64) {
+            throw GradleException("内核输入清单生成失败：$hashOut")
+        }
+        val expectedHash = hashOut
         val cargoDigest = MessageDigest.getInstance("SHA-256")
         val coreDir = rootProject.file("core")
         listOf(".cargo/config.toml", "Cargo.lock", "Cargo.toml")
@@ -92,8 +97,8 @@ android {
         applicationId = "com.namu.dns"
         minSdk = 31
         targetSdk = 36
-        versionCode = 152
-        versionName = "3.6.2"
+        versionCode = 186
+        versionName = "4.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -106,6 +111,8 @@ android {
                 storePassword = namuKeystoreProps.getProperty("storePassword", "")
                 keyAlias = namuKeystoreProps.getProperty("keyAlias", "namu")
                 keyPassword = namuKeystoreProps.getProperty("keyPassword", "")
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -113,8 +120,12 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            if (namuKeystoreFile.exists()) {
-                signingConfig = signingConfigs.getByName("release")
+            // 没有独立 release 库时退回 debug 签名，保证与历史交付包同一证书可覆盖升级；
+            // 4.0 起正式包走 release 变体（Baseline Profile 只在 release 里打包）。
+            signingConfig = if (namuKeystoreFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
             }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
@@ -162,6 +173,9 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.core:core-ktx:1.13.1")
+    // 4.0：Baseline Profile 安装期落地。没有它，APK 里的 baseline.prof 只能靠
+    // 系统在空闲时自己捡；装上本库后侧载包也会把 profile 交给后台编译队列。
+    implementation("androidx.profileinstaller:profileinstaller:1.4.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")

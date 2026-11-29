@@ -428,8 +428,10 @@ impl HostMap {
         let mut map = HostMap::default();
         for m in &cfg.host_meta {
             if !m.key.trim().is_empty() {
-                map.meta
-                    .insert(m.key.trim().trim_end_matches('.').to_ascii_lowercase(), m.clone());
+                map.meta.insert(
+                    m.key.trim().trim_end_matches('.').to_ascii_lowercase(),
+                    m.clone(),
+                );
             }
         }
         let mut allowed: HashSet<&'static str> = HashSet::new();
@@ -688,8 +690,9 @@ impl DnsEngine {
                 .servers
                 .split([',', '\n'])
                 .filter_map(|raw| {
-                    build_upstream(cfg, raw)
-                        .or_else(|| parse_host_port(raw.trim(), 53).map(|(h, port)| UpstreamKind::Udp(h, port)))
+                    build_upstream(cfg, raw).or_else(|| {
+                        parse_host_port(raw.trim(), 53).map(|(h, port)| UpstreamKind::Udp(h, port))
+                    })
                 })
                 .collect();
             if servers.is_empty() {
@@ -933,7 +936,8 @@ impl DnsEngine {
         if entries.is_empty() {
             return;
         }
-        let body = serde_json::json!({"v": 2, "scope": self.cache_scope, "entries": entries}).to_string();
+        let body =
+            serde_json::json!({"v": 2, "scope": self.cache_scope, "entries": entries}).to_string();
         let tmp = format!("{}.tmp", p);
         if std::fs::write(&tmp, body).is_ok() {
             let _ = std::fs::rename(&tmp, p);
@@ -1168,7 +1172,7 @@ impl DnsEngine {
                     &qname,
                     &qtype_label,
                     "拦截",
-                    "本地规则",
+                    &block_source_label(&filter_match.meta),
                     started.elapsed().as_millis() as u64,
                 );
             }
@@ -1349,7 +1353,9 @@ impl DnsEngine {
                             engine.stats.dns_rebind.fetch_add(1, Ordering::Relaxed);
                             logging::warn("dns", format!("rebind 防护拦截 {}", qname2));
                             Some((engine.blocked_response(&req2, qtype), "rebind"))
-                        } else if let Some((target, meta)) = blocked_cname_target(&r, &filter, qtype) {
+                        } else if let Some((target, meta)) =
+                            blocked_cname_target(&r, &filter, qtype)
+                        {
                             // CNAME 伪装：查询名是第一方正常域名，广告域名藏在应答链里。
                             // 只查 qname 会整条放过去，这里对链上目标再过一遍规则。
                             engine
@@ -1371,7 +1377,7 @@ impl DnsEngine {
                                     &qname2,
                                     &qtype_label_inner,
                                     "拦截",
-                                    "CNAME 伪装",
+                                    &format!("CNAME 伪装 · {}", block_source_label(&meta)),
                                     t0.elapsed().as_millis() as u64,
                                 );
                             }
@@ -1657,7 +1663,8 @@ impl DnsEngine {
         if let Some(resp) = r {
             // 异常应答复核：默认只复核私网/保留/广播等明显异常；
             // 非 CN IP 只有显式开启 fallback_geo_check 才复核，避免把正常境外 CDN 当污染。
-            if self.fallback_filter && self.should_use_fallback(&resp) && !self.fallback.is_empty() {
+            if self.fallback_filter && self.should_use_fallback(&resp) && !self.fallback.is_empty()
+            {
                 if let Some(fb_resp) = self.query_fallback(fwd, req).await {
                     if has_usable_answer(&fb_resp) {
                         self.stats.record_fallback(FallbackReason::Review);
@@ -2215,6 +2222,17 @@ pub fn fit_udp_response(req: &[u8], resp: Vec<u8>) -> Vec<u8> {
 /// 公网域名解析出私网/环回/链路本地等保留地址视为投毒，白名单域豁免。
 /// 检查上游应答的 CNAME 链目标是否命中拦截规则。
 ///
+/// 拦截日志的来源标注：用规则身份里的归属名（规则源/「本地广告域名」/模块名），
+/// 让 DNS 日志能分清「本地规则」与「哪份规则集命中」。仅影响展示，匹配行为不变。
+fn block_source_label(meta: &crate::hits::RuleIdentity) -> String {
+    let name = meta.source_name.trim();
+    // 本机手写规则 / 无身份的兜底仍然叫「本地规则」，与旧口径保持一致。
+    if name.is_empty() || meta.source_id.eq_ignore_ascii_case("config") {
+        return "本地规则".to_string();
+    }
+    name.to_string()
+}
+
 /// 广告主常用「第一方域名 CNAME 到广告域名」的伪装：查询名本身正常，
 /// 只查 qname 会整条放过去。这里对链上每个 CNAME 目标再过一遍规则。
 ///
@@ -2224,7 +2242,7 @@ fn blocked_cname_target(
     bytes: &[u8],
     filter: &FilterEngine,
     qtype: RecordType,
-) -> Option<(String, crate::hits::RuleMeta)> {
+) -> Option<(String, crate::hits::RuleIdentity)> {
     if qtype != RecordType::A && qtype != RecordType::AAAA {
         return None;
     }
@@ -2316,7 +2334,10 @@ struct FakeFilterEntry {
 impl FakeFilterEntry {
     fn new(pattern: String) -> Self {
         // mihomo fake-ip-filter 的 `+.` 前缀 = 后缀语义，归一化成裸域。
-        let pattern = pattern.strip_prefix("+.").map(|r| r.to_string()).unwrap_or(pattern);
+        let pattern = pattern
+            .strip_prefix("+.")
+            .map(|r| r.to_string())
+            .unwrap_or(pattern);
         let glob = pattern.contains('*') || pattern.contains('?');
         let dot = format!(".{}", pattern);
         Self { pattern, dot, glob }
@@ -2431,11 +2452,20 @@ fn prepare_forward(req: &Message) -> Message {
 }
 
 fn parse_upstream(cfg: &DnsConfig) -> Vec<UpstreamKind> {
-    let mut values: Vec<UpstreamKind> = cfg.upstream.split([',', '\n'])
-        .filter_map(|raw| build_upstream(cfg, raw).or_else(|| parse_host_port(raw.trim(), 53).map(|(h, p)| UpstreamKind::Udp(h, p))))
+    let mut values: Vec<UpstreamKind> = cfg
+        .upstream
+        .split([',', '\n'])
+        .filter_map(|raw| {
+            build_upstream(cfg, raw)
+                .or_else(|| parse_host_port(raw.trim(), 53).map(|(h, p)| UpstreamKind::Udp(h, p)))
+        })
         .collect();
     if values.is_empty() {
-        values = cfg.fallback.split([',', '\n']).filter_map(|raw| build_upstream(cfg, raw)).collect();
+        values = cfg
+            .fallback
+            .split([',', '\n'])
+            .filter_map(|raw| build_upstream(cfg, raw))
+            .collect();
     }
     values
 }
@@ -2444,8 +2474,12 @@ fn parse_fallback(cfg: &DnsConfig) -> Vec<UpstreamKind> {
     if cfg.fallback.trim().is_empty() {
         return Vec::new();
     }
-    cfg.fallback.split([',', '\n'])
-        .filter_map(|raw| build_upstream(cfg, raw).or_else(|| parse_host_port(raw.trim(), 53).map(|(h, p)| UpstreamKind::Udp(h, p))))
+    cfg.fallback
+        .split([',', '\n'])
+        .filter_map(|raw| {
+            build_upstream(cfg, raw)
+                .or_else(|| parse_host_port(raw.trim(), 53).map(|(h, p)| UpstreamKind::Udp(h, p)))
+        })
         .collect()
 }
 
@@ -2677,12 +2711,18 @@ mod tests {
         assert!(parse_upstream(&cfg).is_empty());
         assert!(parse_fallback(&cfg).is_empty());
 
-        cfg.hosts.insert("internal.example".into(), "192.0.2.10".into());
+        cfg.hosts
+            .insert("internal.example".into(), "192.0.2.10".into());
         let hosts = HostMap::from_config(&cfg, None, None);
-        assert!(matches!(hosts.lookup("internal.example"), Some((HostEntry::Ip(_), _))));
+        assert!(matches!(
+            hosts.lookup("internal.example"),
+            Some((HostEntry::Ip(_), _))
+        ));
 
         cfg.fallback = "udp://192.0.2.53:53".into();
-        assert!(matches!(&parse_upstream(&cfg)[..], [UpstreamKind::Udp(host, 53)] if host == "192.0.2.53"));
+        assert!(
+            matches!(&parse_upstream(&cfg)[..], [UpstreamKind::Udp(host, 53)] if host == "192.0.2.53")
+        );
     }
 
     #[test]
@@ -2737,7 +2777,9 @@ mod tests {
             false,
             false,
         );
-        let hit = e.policy_servers("x.ads.example.com").expect("最长后缀应命中");
+        let hit = e
+            .policy_servers("x.ads.example.com")
+            .expect("最长后缀应命中");
         assert_eq!(hit.len(), 2, "策略列表内有序重试");
         assert!(e.policy_servers("example.com").is_some(), "裸域含自身");
         assert!(e.policy_servers("a.example.com").is_some(), "裸域含子域");
@@ -2762,7 +2804,11 @@ mod tests {
     #[test]
     fn fake_filter_bare_domain_is_suffix() {
         let cfg = DnsConfig {
-            fake_ip_filter: vec!["example.com".into(), "*.glob.com".into(), "+.plus.org".into()],
+            fake_ip_filter: vec![
+                "example.com".into(),
+                "*.glob.com".into(),
+                "+.plus.org".into(),
+            ],
             ..Default::default()
         };
         let e = DnsEngine::new(
@@ -2775,7 +2821,10 @@ mod tests {
             false,
         );
         assert!(e.is_fake_filtered("example.com"), "裸域含自身");
-        assert!(e.is_fake_filtered("a.example.com"), "裸域含子域（Loon always-real-ip 语义）");
+        assert!(
+            e.is_fake_filtered("a.example.com"),
+            "裸域含子域（Loon always-real-ip 语义）"
+        );
         assert!(!e.is_fake_filtered("notexample.com"));
         assert!(e.is_fake_filtered("x.glob.com"), "glob 子域命中");
         assert!(!e.is_fake_filtered("glob.com"), "glob 不含裸域");
@@ -2952,7 +3001,9 @@ mod tests {
         ));
         let bytes = resp.to_vec().unwrap();
         assert_eq!(
-            blocked_cname_target(&bytes, &filter, RecordType::A).map(|(t, _)| t).as_deref(),
+            blocked_cname_target(&bytes, &filter, RecordType::A)
+                .map(|(t, _)| t)
+                .as_deref(),
             Some("adserver.example"),
             "查询名正常、CNAME 目标命中规则时必须拦截"
         );
@@ -3076,8 +3127,8 @@ mod tests {
     #[test]
     fn breaker_opens_after_three_failures() {
         let cfg = DnsConfig {
-                policies: Vec::new(),
-                hijack: true,
+            policies: Vec::new(),
+            hijack: true,
             upstream: "udp://127.0.0.1:1".into(),
             ..Default::default()
         };
@@ -3292,8 +3343,8 @@ mod tests {
     #[test]
     fn blocked_nxdomain_carries_soa() {
         let cfg = DnsConfig {
-                policies: Vec::new(),
-                hijack: true,
+            policies: Vec::new(),
+            hijack: true,
             block_ttl: 42,
             ..Default::default()
         };
@@ -3490,8 +3541,8 @@ mod tests {
     fn fallback_filter_flags_non_cn_and_bogus() {
         // 默认只复核明显异常，不把境外 IP 当污染。
         let cfg = DnsConfig {
-                policies: Vec::new(),
-                hijack: true,
+            policies: Vec::new(),
+            hijack: true,
             fallback_filter: true,
             ..Default::default()
         };
@@ -3535,8 +3586,8 @@ mod tests {
 
         // 显式开启 geo check 后，非 CN 才进入复核。
         let cfg_geo = DnsConfig {
-                policies: Vec::new(),
-                hijack: true,
+            policies: Vec::new(),
+            hijack: true,
             fallback_filter: true,
             fallback_geo_check: true,
             ..Default::default()

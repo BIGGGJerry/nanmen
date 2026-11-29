@@ -34,8 +34,13 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.outlined.MoreHoriz
-import androidx.compose.material.icons.outlined.Widgets
+import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.IntegrationInstructions
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.RuleFolder
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -118,11 +123,14 @@ fun ModulesScreen(
     val cfg by settings.config.collectAsStateWithLifecycle()
     val runtime = container.runtime
     val messages = container.messages
-    // 3.0.18：模块列表全局共享；本地规则/本地重写置顶（仅显示）。
+    // 3.0.18：模块列表全局共享；3.8.4 本地规则入口收敛到分流页。
+    // 3.9.1：规则集只归分流页管理，本页只显示模块、额外重写与本地重写。
     val g = GlobalRuleStore.state
-    val entries = GlobalRuleStore.displayEntries()
-    val head = entries.filter { it.id == GlobalRuleStore.ID_LOCAL_RULES || it.id == GlobalRuleStore.ID_LOCAL_MITM }
-    val ordered = entries.filter { it.id != GlobalRuleStore.ID_LOCAL_RULES && it.id != GlobalRuleStore.ID_LOCAL_MITM }
+    val entries = GlobalRuleStore.displayEntries().filter {
+        it.id != GlobalRuleStore.ID_LOCAL_RULES && it !is GlobalRuleStore.Entry.RuleSet
+    }
+    val head = entries.filter { it.id == GlobalRuleStore.ID_LOCAL_MITM }
+    val ordered = entries.filter { it.id != GlobalRuleStore.ID_LOCAL_MITM }
     val enabled = entries.count { it.enabled }
     val ctx = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -207,24 +215,26 @@ fun ModulesScreen(
             .fillMaxSize()
             .background(NamuColors.Bg),
     ) {
+        // 大标题折叠：滚动 40dp 内把栏内居中标题淡入，首屏保持 iOS 式左对齐大标题。
+        val collapsePx = with(androidx.compose.ui.platform.LocalDensity.current) { 40.dp.toPx() }
+        val collapse = (scrollState.value / collapsePx).coerceIn(0f, 1f)
         ModuleTopBar(
             syncing = syncing,
             syncEnabled = !syncing && enabled > 0,
             onBack = onBack,
+            collapse = collapse,
             onImport = { importSource = it },
-            onOpenLocalRules = { onOpenDetail(GlobalRuleStore.ID_LOCAL_RULES) },
             onSync = {
                 syncing = true
                 scope.launch {
                     try {
-                        // 3.0.18：只保留「同步全部已启用模块」；规则集记录一并批量同步。
+                        // 3.8.9：模块页只同步模块；规则集同步归规则集页自己的入口。
                         val result = Actions.syncModules()
-                        val sets = Actions.syncRuleSources()
-                        val errors = result.errors + sets.errors
+                        val errors = result.errors
                         messages.show(if (errors.isEmpty()) {
-                            "已同步 ${result.updated} 个模块、${sets.updated} 个规则集"
+                            "已同步 ${result.updated} 个模块"
                         } else {
-                            "同步 ${result.updated + sets.updated} 个，失败 ${errors.size} 个：${errors.first()}"
+                            "同步 ${result.updated} 个，失败 ${errors.size} 个：${errors.first()}"
                         })
                     } catch (e: Exception) {
                         messages.show(e.message ?: "同步模块失败")
@@ -243,10 +253,13 @@ fun ModulesScreen(
                 }
                 .verticalScroll(scrollState),
         ) {
+            // 首屏大标题左对齐，右侧「…」在顶部栏；滚动后折叠成栏内居中标题。
+            LargeTitle("模块")
             ModuleSectionHeader(
                 title = "已安装",
                 summary = "${entries.size} 个模块 · $enabled 个启用",
             )
+        // 3.8.6：证书与 HTTPS 解密配置归设置页（全局设备级），模块页不再放入口。
         if (ruleSetIssues.isNotEmpty() || ignoredRules > 0) {
             GroupCard {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
@@ -279,18 +292,16 @@ fun ModulesScreen(
                 }
             }
         } else {
+            GroupCard {
             head.forEach { entry ->
                 GlobalHeadRow(
                     entry = entry,
                     onClick = { if (draggingId == null) onOpenDetail(entry.id) },
                     onCheckedChange = { on ->
-                        scope.launch {
-                            if (entry.id == GlobalRuleStore.ID_LOCAL_RULES) Actions.setLocalRulesEnabled(on)
-                            else Actions.setLocalMitmEnabled(on)
-                        }
+                        scope.launch { Actions.setLocalMitmEnabled(on) }
                     },
                 )
-                Spacer(Modifier.height(12.dp))
+                if (ordered.isNotEmpty()) RowDivider(startInset = 64.dp)
             }
             ordered.forEachIndexed { index, entry ->
                 // 排序后按模块身份移动组合，避免相邻行继承图片、按压和动画状态。
@@ -302,14 +313,6 @@ fun ModulesScreen(
                         if (entry.module.stale) add("更新失败，使用旧缓存")
                         if (entry.module.error.isNotBlank()) add(entry.module.error)
                     }.joinToString("\n")
-                    is GlobalRuleStore.Entry.RuleSet -> buildList {
-                        if (entry.source.lines > 0) add("${entry.source.lines} 条规则")
-                        if (entry.source.stale) add("更新失败，使用旧缓存")
-                        else if (entry.source.error.isNotBlank()) add(entry.source.error)
-                        else if (entry.source.notModified) add("已是最新")
-                        else if (entry.source.updatedAt > 0) add(relativeUpdatedAt(entry.source.updatedAt))
-                        if (entry.source.origin.isNotBlank()) add("来源方案 ${entry.source.origin}")
-                    }.joinToString(" · ")
                     is GlobalRuleStore.Entry.Extra -> "来源方案 ${entry.item.origin}"
                     else -> ""
                 }
@@ -341,7 +344,6 @@ fun ModulesScreen(
                     scope.launch {
                         when (entry) {
                             is GlobalRuleStore.Entry.Remote -> Actions.setModuleEnabled(entry.module.id, on)
-                            is GlobalRuleStore.Entry.RuleSet -> Actions.setRuleSetEnabled(entry.source.id, on)
                             is GlobalRuleStore.Entry.Extra -> Actions.setExtraMitmEnabled(entry.item.id, on)
                             else -> {}
                         }
@@ -375,6 +377,7 @@ fun ModulesScreen(
                         onMeasure = onMeasure,
                         onClick = onClick,
                         onCheckedChange = onToggle,
+                        showDivider = index != ordered.lastIndex,
                         onDragStart = onDragStart,
                         onDrag = onDrag,
                         onDragEnd = onDragEnd,
@@ -390,14 +393,15 @@ fun ModulesScreen(
                         onMeasure = onMeasure,
                         onClick = onClick,
                         onCheckedChange = onToggle,
+                        showDivider = index != ordered.lastIndex,
                         onDragStart = onDragStart,
                         onDrag = onDrag,
                         onDragEnd = onDragEnd,
                         onDragCancel = onDragCancel,
                     )
                 }
-                if (index != ordered.lastIndex) Spacer(Modifier.height(12.dp))
                 }
+            }
             }
         }
 
@@ -423,8 +427,9 @@ private fun ModuleTopBar(
     syncEnabled: Boolean,
     onBack: (() -> Unit)?,
     onImport: (ModuleImportSource) -> Unit,
-    onOpenLocalRules: () -> Unit,
     onSync: () -> Unit,
+    /** 大标题折叠进度：0=大标题在场（隐藏栏内标题），1=已滚过（居中标题完全显示）。 */
+    collapse: Float = 1f,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val open = menuExpanded && !syncing
@@ -436,6 +441,7 @@ private fun ModuleTopBar(
     )
     ShadowTopBar(
         title = "模块",
+        collapse = collapse,
         left = {
             if (onBack != null) {
                 androidx.compose.material3.IconButton(onClick = onBack) {
@@ -469,7 +475,7 @@ private fun ModuleTopBar(
                     )
                 } else {
                     Icon(
-                        Icons.Outlined.MoreHoriz,
+                        Icons.Rounded.MoreHoriz,
                         contentDescription = null,
                         tint = if (open) NamuColors.Blue else NamuColors.TextMain,
                         modifier = Modifier.size(22.dp).graphicsLayer { rotationZ = iconRotation },
@@ -490,13 +496,7 @@ private fun ModuleTopBar(
                         },
                     )
                 }
-                DropdownMenuItem(
-                    text = { Text("自定义规则", fontSize = 15.sp) },
-                    onClick = {
-                        menuExpanded = false
-                        onOpenLocalRules()
-                    },
-                )
+                // 3.9.0：「状态预设」升级为「方案」，入口移到分流页顶部，本页不再保留。
                 RowDivider()
                 DropdownMenuItem(
                     text = {
@@ -522,17 +522,17 @@ private fun ModuleSectionHeader(title: String, summary: String) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 9.dp),
+            .padding(start = 22.dp, end = 18.dp, top = 12.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             title,
             modifier = Modifier.weight(1f),
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            color = NamuColors.TextMain,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = NamuColors.TextSub,
         )
-        Text(summary, fontSize = 13.sp, color = NamuColors.Blue)
+        Text(summary, fontSize = 12.sp, color = NamuColors.TextTertiary)
     }
 }
 
@@ -546,6 +546,7 @@ private fun ModuleRow(
     onMeasure: (LayoutCoordinates) -> Unit,
     onClick: () -> Unit,
     onCheckedChange: (Boolean) -> Unit,
+    showDivider: Boolean,
     onDragStart: () -> Unit,
     onDrag: (Float) -> Unit,
     onDragEnd: () -> Unit,
@@ -563,12 +564,11 @@ private fun ModuleRow(
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
         label = "module-lift",
     )
-    val shape = RoundedCornerShape(NamuTokens.RadiusCard)
+    val shape = RoundedCornerShape(if (isDragging) NamuTokens.RadiusRow else 0.dp)
     val status = moduleStatusLine(module, warning)
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
             .onGloballyPositioned(onMeasure)
             .zIndex(if (isDragging) 3f else 0f)
             .graphicsLayer {
@@ -576,15 +576,21 @@ private fun ModuleRow(
                 scaleX = scale
                 scaleY = scale
             }
-            .shadow(if (isDragging) 20.dp else 2.dp, shape)
+            .shadow(if (isDragging) 16.dp else 0.dp, shape)
             .clip(shape)
-            .background(if (pressed && !isDragging) NamuColors.CardPressed else NamuColors.Card),
+            .background(
+                when {
+                    isDragging -> NamuColors.Card
+                    pressed -> NamuColors.CardPressed
+                    else -> Color.Transparent
+                },
+            ),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 76.dp)
-                .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                .heightIn(min = 64.dp)
+                .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
@@ -609,24 +615,24 @@ private fun ModuleRow(
                     ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                ModuleLeadingIcon(module, size = 44.dp)
-                Spacer(Modifier.width(14.dp))
+                ModuleLeadingIcon(module, size = 36.dp)
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         module.name.ifBlank { "未命名模块" },
-                        fontSize = 16.sp,
-                        lineHeight = 21.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
                         color = NamuColors.TextMain,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         status.first,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         color = status.second,
-                        lineHeight = 16.sp,
+                        lineHeight = 15.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -636,6 +642,7 @@ private fun ModuleRow(
             // 开关独占触摸区域；其余卡片区域单击进入详情，长按开始拖动。
             IosSwitch(checked = module.enabled, onCheckedChange = onCheckedChange)
         }
+        if (showDivider) RowDivider(startInset = 64.dp)
     }
 }
 
@@ -653,40 +660,35 @@ private fun GlobalHeadRow(
             "${entry.count} 条重写与脚本" to NamuColors.TextSub
         else -> "" to NamuColors.TextSub
     }
-    val shape = RoundedCornerShape(NamuTokens.RadiusCard)
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .shadow(2.dp, shape)
-            .clip(shape)
-            .background(NamuColors.Card)
             .clickable(onClick = onClick)
-            .heightIn(min = 76.dp)
-            .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+            .heightIn(min = 64.dp)
+            .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             Modifier
-                .size(44.dp)
-                .background(NamuColors.Blue.copy(alpha = 0.10f), RoundedCornerShape(NamuTokens.RadiusControl)),
+                .size(36.dp)
+                .background(NamuColors.Blue.copy(alpha = 0.10f), RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Outlined.Widgets, null, tint = NamuColors.Blue, modifier = Modifier.size(22.dp))
+            Icon(Icons.Rounded.IntegrationInstructions, null, tint = NamuColors.Blue, modifier = Modifier.size(20.dp))
         }
-        Spacer(Modifier.width(14.dp))
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 entry.name,
-                fontSize = 16.sp,
-                lineHeight = 21.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
                 color = NamuColors.TextMain,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(3.dp))
-            Text(status.first, fontSize = 12.sp, color = status.second, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(2.dp))
+            Text(status.first, fontSize = 11.sp, color = status.second, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(6.dp))
         IosSwitch(checked = entry.enabled, onCheckedChange = onCheckedChange)
@@ -704,6 +706,7 @@ private fun GlobalEntryRow(
     onMeasure: (LayoutCoordinates) -> Unit,
     onClick: () -> Unit,
     onCheckedChange: (Boolean) -> Unit,
+    showDivider: Boolean,
     onDragStart: () -> Unit,
     onDrag: (Float) -> Unit,
     onDragEnd: () -> Unit,
@@ -721,17 +724,8 @@ private fun GlobalEntryRow(
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
         label = "global-lift",
     )
-    val shape = RoundedCornerShape(NamuTokens.RadiusCard)
+    val shape = RoundedCornerShape(if (isDragging) NamuTokens.RadiusRow else 0.dp)
     val status = when (entry) {
-        is GlobalRuleStore.Entry.RuleSet -> {
-            val parts = mutableListOf<String>()
-            if (!entry.enabled) parts += "已停用"
-            parts += "${entry.source.lines} 条过滤"
-            if (entry.source.stale) parts += "使用旧缓存"
-            else if (entry.source.error.isNotBlank()) parts += "更新失败"
-            else if (entry.source.updatedAt > 0) parts += relativeUpdatedAt(entry.source.updatedAt)
-            parts.joinToString(" · ") to (if (entry.source.stale || entry.source.error.isNotBlank()) NamuColors.Orange else NamuColors.TextSub)
-        }
         is GlobalRuleStore.Entry.Extra -> {
             val parts = mutableListOf<String>()
             if (!entry.enabled) parts += "已停用"
@@ -744,7 +738,6 @@ private fun GlobalEntryRow(
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
             .onGloballyPositioned(onMeasure)
             .zIndex(if (isDragging) 3f else 0f)
             .graphicsLayer {
@@ -752,15 +745,21 @@ private fun GlobalEntryRow(
                 scaleX = scale
                 scaleY = scale
             }
-            .shadow(if (isDragging) 20.dp else 2.dp, shape)
+            .shadow(if (isDragging) 16.dp else 0.dp, shape)
             .clip(shape)
-            .background(if (pressed && !isDragging) NamuColors.CardPressed else NamuColors.Card),
+            .background(
+                when {
+                    isDragging -> NamuColors.Card
+                    pressed -> NamuColors.CardPressed
+                    else -> Color.Transparent
+                },
+            ),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 76.dp)
-                .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                .heightIn(min = 64.dp)
+                .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
@@ -787,30 +786,31 @@ private fun GlobalEntryRow(
             ) {
                 Box(
                     Modifier
-                        .size(44.dp)
-                        .background(NamuColors.Blue.copy(alpha = 0.10f), RoundedCornerShape(NamuTokens.RadiusControl)),
+                        .size(36.dp)
+                        .background(NamuColors.Blue.copy(alpha = 0.10f), RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Outlined.Widgets, null, tint = NamuColors.Blue, modifier = Modifier.size(22.dp))
+                    Icon(Icons.Rounded.IntegrationInstructions, null, tint = NamuColors.Blue, modifier = Modifier.size(20.dp))
                 }
-                Spacer(Modifier.width(14.dp))
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         entry.name,
-                        fontSize = 16.sp,
-                        lineHeight = 21.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
                         color = NamuColors.TextMain,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(3.dp))
-                    Text(status.first, fontSize = 12.sp, color = status.second, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(2.dp))
+                    Text(status.first, fontSize = 11.sp, color = status.second, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Spacer(Modifier.width(6.dp))
             IosSwitch(checked = entry.enabled, onCheckedChange = onCheckedChange)
         }
+        if (showDivider) RowDivider(startInset = 64.dp)
     }
 }
 
@@ -915,7 +915,7 @@ private fun jsonMetadataValue(json: JSONObject?, key: String): String? {
 
 @Suppress("ProduceStateDoesNotAssignValue")
 @Composable
-private fun ModuleLeadingIcon(module: ModuleSource, size: Dp = 40.dp) {
+private fun ModuleLeadingIcon(module: ModuleSource, size: Dp = 36.dp) {
     val context = LocalContext.current
     val icon by produceState<ImageBitmap?>(
         initialValue = null,
@@ -929,12 +929,26 @@ private fun ModuleLeadingIcon(module: ModuleSource, size: Dp = 40.dp) {
             loadDeclaredModuleIcon(context, module.id)
         }
     }
+    val identity = remember(module.id, module.name) { "${module.id} ${module.name}".lowercase() }
+    val fallbackIcon = when {
+        listOf("bilibili", "b站", "哔哩").any(identity::contains) -> Icons.Rounded.SmartDisplay
+        listOf("coolapk", "酷安").any(identity::contains) -> Icons.Rounded.Android
+        listOf("dns", "过滤", "去广告", "adblock", "拦截").any(identity::contains) -> Icons.Rounded.Shield
+        listOf("本地", "规则", "rule").any(identity::contains) -> Icons.Rounded.RuleFolder
+        else -> Icons.Rounded.Widgets
+    }
+    val fallbackTint = when {
+        listOf("bilibili", "b站", "哔哩").any(identity::contains) -> Color(0xFFD74D82)
+        listOf("coolapk", "酷安").any(identity::contains) -> Color(0xFF55A630)
+        listOf("dns", "过滤", "去广告", "adblock", "拦截").any(identity::contains) -> Color(0xFF7656C8)
+        else -> NamuColors.Blue
+    }
     val hasIcon = icon != null
     Box(
         Modifier
             .size(size)
             .clip(RoundedCornerShape(size * 0.275f))
-            .background(if (hasIcon) NamuColors.Fill else NamuColors.Brand.copy(alpha = .11f)),
+            .background(if (hasIcon) NamuColors.Fill else fallbackTint.copy(alpha = .11f)),
         contentAlignment = Alignment.Center,
     ) {
         val bitmap = icon
@@ -947,8 +961,8 @@ private fun ModuleLeadingIcon(module: ModuleSource, size: Dp = 40.dp) {
             )
         } else {
             NamuIcon(
-                Icons.Outlined.Widgets,
-                tint = if (NamuColors.isDark) NamuColors.TextMain else NamuColors.Brand,
+                fallbackIcon,
+                tint = fallbackTint,
                 size = size * 0.55f,
             )
         }
@@ -991,7 +1005,7 @@ private fun declaredModuleIconUrl(text: String): String? {
 private const val MaxModuleIconBytes = 1024 * 1024
 private const val MaxModuleIconDimension = 4096
 
-/** 小图标下载设置严格上限；重定向、非 HTTPS 与异常图片统一交给线性图标兜底。 */
+/** 小图标下载设置严格上限；重定向、非 HTTPS 与异常图片统一交给圆角实心图标兜底。 */
 private fun downloadModuleIcon(address: String): Bitmap? {
     val connection = (URL(address).openConnection() as? HttpURLConnection) ?: return null
     return try {
@@ -1090,6 +1104,9 @@ fun ModuleDetailScreen(moduleId: String, onBack: () -> Unit) {
         module.id,
         module.updatedAt,
         module.cacheBytes,
+        // 同步脚本不改变模块正文的 updatedAt/cacheBytes；把最近一次同步时间也纳入
+        // key，否则同步完回到详情页仍是旧的「脚本未缓存」。
+        module.lastAttemptAt,
     ) {
         value = withContext(Dispatchers.IO) { loadModuleDetailCache(context, module.id) }
     }
@@ -1102,7 +1119,7 @@ fun ModuleDetailScreen(moduleId: String, onBack: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ModuleLeadingIcon(module, size = 64.dp)
-                Spacer(Modifier.width(14.dp))
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         module.name.ifBlank { "未命名模块" },
@@ -1239,6 +1256,13 @@ fun ModuleDetailScreen(moduleId: String, onBack: () -> Unit) {
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = NamuColors.TextMain,
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                "兼容：\$request/\$response/\$httpClient/\$persistentStore/\$notification/\$argument/\$environment/\$utils/\$done/require(crypto/base64/util)；未提供 fetch、XMLHttpRequest、WebAssembly，用到即显示「部分可用」",
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = NamuColors.TextTertiary,
                             )
                         }
                         declared.scripts.forEachIndexed { i, script ->
@@ -1522,6 +1546,7 @@ private fun ModuleRuleListBlock(title: String, values: List<String>) {
 
 @Composable
 private fun ModuleScriptRow(script: com.namu.dns.core.config.ScriptConfig) {
+    val cap = scriptCapability(script)
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 11.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -1534,16 +1559,25 @@ private fun ModuleScriptRow(script: com.namu.dns.core.config.ScriptConfig) {
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                when {
-                    !script.enabled -> "已禁用"
-                    script.enableParam.isNotBlank() -> "跟随开关"
-                    else -> "已启用"
-                },
+                cap.first,
                 fontSize = 11.sp,
-                color = if (script.enabled) NamuColors.TextTertiary else NamuColors.Orange,
+                color = when (cap.first) {
+                    "部分可用" -> NamuColors.Orange
+                    "不可用" -> NamuColors.Red
+                    else -> NamuColors.TextTertiary
+                },
             )
         }
         Spacer(Modifier.height(3.dp))
+        if (cap.second.isNotBlank()) {
+            Text(
+                cap.second,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = NamuColors.TextTertiary,
+            )
+            Spacer(Modifier.height(2.dp))
+        }
         Text(
             listOf(script.phase, script.pattern).filter { it.isNotBlank() }.joinToString(" · "),
             fontSize = 11.sp,
@@ -1624,11 +1658,16 @@ private fun loadModuleDetailCache(context: Context, moduleId: String): ModuleDet
         } else {
             val raw = file.readText()
             val truncated = raw.length > 50_000
+            // 正文只从本地脚本缓存补（不联网、不写配置）：不补的话，已缓存的脚本
+            // 在详情页会全部显示「不可用 · 脚本正文未缓存」。
+            val parsed = runCatching {
+                ConfigStore.fillScriptBodiesFromCache(context, ModuleParser.parse(raw))
+            }.getOrNull()
             ModuleDetailCache(
                 description = declaredModuleDescription(raw),
                 sections = parseModuleSections(raw.take(50_000)),
                 truncated = truncated,
-                declared = runCatching { ModuleParser.parse(raw) }.getOrNull(),
+                declared = parsed,
             )
         }
     }.getOrElse {
@@ -1639,6 +1678,18 @@ private fun loadModuleDetailCache(context: Context, moduleId: String): ModuleDet
             error = "读取模块缓存失败：${it.message ?: "未知错误"}",
         )
     }
+}
+
+/** 配置「脚本」页聚合展示用：只读各启用模块缓存里的声明脚本，不联网/不执行/不写配置。 */
+internal fun collectModuleScripts(
+    context: Context,
+): List<Pair<String, com.namu.dns.core.config.ScriptConfig>> {
+    val out = mutableListOf<Pair<String, com.namu.dns.core.config.ScriptConfig>>()
+    for (m in GlobalRuleStore.enabledModules()) {
+        val parsed = loadModuleDetailCache(context, m.id).declared ?: continue
+        for (s in parsed.scripts) out += m.name to s
+    }
+    return out
 }
 
 private fun declaredModuleDescription(text: String): String? {
@@ -1684,7 +1735,6 @@ private fun parseModuleSections(text: String): List<ModuleRuleSection> {
 private enum class ModuleImportSource(val title: String) {
     Local("导入本地模块"),
     Url("URL 导入模块"),
-    RuleSet("导入规则集"),
 }
 
 @Composable
@@ -1738,7 +1788,6 @@ private fun AddModuleDialog(source: ModuleImportSource, onDismiss: () -> Unit, o
         confirmText = when {
             preview != null -> "确认导入"
             source == ModuleImportSource.Local -> "选择文件"
-            source == ModuleImportSource.RuleSet -> "导入"
             else -> "预览"
         },
         dismissText = if (preview == null) "取消" else "返回编辑",
@@ -1767,13 +1816,7 @@ private fun AddModuleDialog(source: ModuleImportSource, onDismiss: () -> Unit, o
                 try {
                     val p = preview
                     if (p == null) {
-                        if (source == ModuleImportSource.RuleSet) {
-                            val lines = Actions.importRuleSet(url, name)
-                            messages.show("已导入规则集：$lines 条过滤")
-                            onDone()
-                        } else {
-                            preview = Actions.previewModule(url, name)
-                        }
+                        preview = Actions.previewModule(url, name)
                     } else {
                         val result = Actions.importPreview(p, approveDns)
                         messages.show(buildString {

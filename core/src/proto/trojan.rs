@@ -1,6 +1,6 @@
 use crate::config::{Node, Target};
 use crate::logging;
-use crate::outbound::{encode_socks_addr, tls_connect, BoxStream};
+use crate::outbound::{encode_socks_addr, io_err, tls_connect, BoxStream};
 use sha2::{Digest, Sha224};
 use std::io;
 use tokio::io::AsyncWriteExt;
@@ -18,7 +18,12 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
     let insecure = node.insecure.unwrap_or(false);
     let use_tls = node.tls.unwrap_or(true);
 
-    let mut stream: BoxStream = if use_tls {
+    let mut stream: BoxStream = if node.reality_public_key.is_some() {
+        if node.ws_path.is_some() || node.method.as_deref() == Some("ws") {
+            return Err(io_err("Trojan REALITY 不支持 WebSocket 传输"));
+        }
+        Box::new(crate::proto::reality::connect(node, Some(&sni)).await?)
+    } else if use_tls {
         Box::new(tls_connect(&host, port, &sni, insecure).await?)
     } else {
         Box::new(crate::outbound::tcp_connect(&host, port).await?)

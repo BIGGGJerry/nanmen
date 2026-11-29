@@ -47,7 +47,11 @@ fn publish_ca(path: &Path, pem: &[u8]) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     // 所有生成者共用同一把锁。保留锁文件，文件描述符关闭时由内核释放锁。
     let mut lock_options = OpenOptions::new();
-    lock_options.read(true).write(true).create(true).truncate(false);
+    lock_options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -183,17 +187,20 @@ impl MitmCa {
     }
 
     fn load_pem(pem: &str) -> io::Result<Self> {
-        let cert_pem = pem_section(pem, CERT_MARK, CERT_END)
-            .ok_or_else(|| io_err("CA 文件缺少证书段"))?;
+        let cert_pem =
+            pem_section(pem, CERT_MARK, CERT_END).ok_or_else(|| io_err("CA 文件缺少证书段"))?;
         let key_pem =
             pem_section(pem, KEY_MARK, KEY_END).ok_or_else(|| io_err("CA 文件缺少私钥段"))?;
-        let key = KeyPair::from_pem(&key_pem)
-            .map_err(|e| io_err(format!("CA 私钥解析失败: {}", e)))?;
+        let key =
+            KeyPair::from_pem(&key_pem).map_err(|e| io_err(format!("CA 私钥解析失败: {}", e)))?;
         let ca_der = CertificateDer::from(pem_to_der(&cert_pem)?);
         let (_, parsed) = x509_parser::parse_x509_certificate(ca_der.as_ref())
             .map_err(|e| io_err(format!("CA 证书解析失败: {}", e)))?;
         if parsed.public_key().raw != key.public_key_der().as_slice() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "CA 证书与私钥不匹配"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CA 证书与私钥不匹配",
+            ));
         }
         let params = CertificateParams::from_ca_cert_pem(&cert_pem)
             .map_err(|e| io_err(format!("CA 证书解析失败: {}", e)))?;
@@ -547,7 +554,10 @@ mod tests {
                 })
             })
             .collect();
-        let results: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
         let saved = MitmCa::load_or_generate(&path).unwrap();
         for der in results {
             assert_eq!(der, saved.ca_der());
@@ -555,7 +565,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         fs::remove_file(path).unwrap();
     }

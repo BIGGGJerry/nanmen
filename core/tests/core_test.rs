@@ -50,16 +50,16 @@ fn domain_regex_and_port_rules_execute() {
                 action: "block".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
             RuleConf {
                 kind: "PORT".into(),
                 value: "8443".into(),
                 action: "block".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
         ],
         final_policy: "direct".into(),
         ..Default::default()
@@ -113,24 +113,24 @@ fn rules_split() {
                 action: "proxy".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
             RuleConf {
                 kind: "DOMAIN".into(),
                 value: "direct.example".into(),
                 action: "direct".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
             RuleConf {
                 kind: "IP-CIDR".into(),
                 value: "10.0.0.0/8".into(),
                 action: "block".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
         ],
         final_policy: "direct".into(),
         cn_direct: false,
@@ -389,6 +389,7 @@ fn ss_udp_roundtrip() {
         ws_host: None,
         flow: None,
         udp: None,
+        ..Default::default()
     };
     let cipher = nanmen_core::proto::ss::SsUdpCipher::new(&node).unwrap();
     let target = nanmen_core::config::Target {
@@ -659,14 +660,15 @@ fn vless_uri_without_security_defaults_to_plain() {
 }
 
 #[test]
-fn vless_reality_and_vision_rejected_with_warning() {
+fn vless_reality_missing_pbk_is_rejected_and_vision_is_imported() {
     let r = parse_subscription(
         "vless://11111111-2222-3333-4444-555555555555@5.6.7.8:443?security=reality#R\n\
          vless://11111111-2222-3333-4444-555555555555@5.6.7.9:443?security=tls&flow=xtls-rprx-vision#V",
     );
-    assert_eq!(r.nodes.len(), 0);
-    assert_eq!(r.unsupported, 2);
-    assert!(r.warnings.iter().any(|w| w.contains("Reality")));
+    assert_eq!(r.nodes.len(), 1);
+    assert_eq!(r.unsupported, 1);
+    assert_eq!(r.nodes[0].flow.as_deref(), Some("xtls-rprx-vision"));
+    assert!(r.warnings.iter().any(|w| w.contains("pbk")));
 }
 
 #[test]
@@ -686,12 +688,21 @@ proxies:
     uuid: 11111111-2222-3333-4444-555555555555
     tls: true
     reality-opts:
-      public-key: abc
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: 0123456789abcdef
 "#;
     let r = parse_subscription(yaml);
-    assert_eq!(r.nodes.len(), 1);
+    assert_eq!(r.nodes.len(), 2);
     assert_eq!(r.nodes[0].tls, Some(false));
-    assert_eq!(r.unsupported, 1);
+    assert_eq!(r.unsupported, 0);
+    assert_eq!(
+        r.nodes[1].reality_public_key.as_deref(),
+        Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    );
+    assert_eq!(
+        r.nodes[1].reality_short_id.as_deref(),
+        Some("0123456789abcdef")
+    );
 }
 
 #[test]
@@ -773,6 +784,7 @@ fn ss_udp_replay_rejected() {
         ws_host: None,
         flow: None,
         udp: None,
+        ..Default::default()
     };
     let cipher = nanmen_core::proto::ss::SsUdpCipher::new(&node).unwrap();
     let target = nanmen_core::config::Target {
@@ -829,16 +841,16 @@ fn decide_detail_matches_decide() {
                 action: "proxy".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
             RuleConf {
                 kind: "FINAL".into(),
                 value: String::new(),
                 action: "direct".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
         ],
         cn_direct: false,
         ..Default::default()
@@ -961,6 +973,7 @@ fn https_proxy_connects_with_tls_before_connect() {
             ws_host: None,
             flow: None,
             udp: None,
+            ..Default::default()
         };
         let target = nanmen_core::config::Target {
             ip: "93.184.216.34".parse().unwrap(),
@@ -1025,6 +1038,7 @@ fn http_connect_keeps_early_data() {
             ws_host: None,
             flow: None,
             udp: None,
+            ..Default::default()
         };
         let target = nanmen_core::config::Target {
             ip: "93.184.216.34".parse().unwrap(),
@@ -1048,6 +1062,107 @@ fn http_connect_keeps_early_data() {
 }
 
 #[test]
+fn geoip_multi_country_and_asn_rules_match() {
+    fn country_db(path: &std::path::Path, records: &[(u32, u32, u16)], codes: &[&str]) {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"NGDB");
+        out.extend_from_slice(&[1, 1, 0, 0]);
+        out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for (s, e, v) in records {
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&e.to_le_bytes());
+            out.extend_from_slice(&(*v as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&(codes.len() as u16).to_le_bytes());
+        for c in codes {
+            out.extend_from_slice(c.as_bytes());
+        }
+        std::fs::write(path, out).unwrap();
+    }
+    fn asn_db(path: &std::path::Path, records: &[(u32, u32, u32)]) {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"NGDB");
+        out.extend_from_slice(&[1, 2, 0, 0]);
+        out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for (s, e, v) in records {
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&e.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, out).unwrap();
+    }
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let country = dir.join(format!("namu_geo_country_{pid}.bin"));
+    let asn = dir.join(format!("namu_asn_{pid}.bin"));
+    country_db(
+        &country,
+        &[(0x0100_0000, 0x01FF_FFFF, 0), (0x0800_0000, 0x08FF_FFFF, 1)],
+        &["JP", "US"],
+    );
+    asn_db(&asn, &[(0x0A00_0000, 0x0AFF_FFFF, 13335)]);
+    let rule = |kind: &str, value: &str, action: &str| RuleConf {
+        kind: kind.into(),
+        value: value.into(),
+        action: action.into(),
+        source: None,
+        meta: None,
+        no_resolve: false,
+    };
+    let cfg = Config {
+        rules: vec![
+            rule("GEOIP", "US", "direct"),
+            rule("GEOIP", "AS13335", "block"),
+        ],
+        cn_direct: false,
+        geoip_db_file: Some(country.to_string_lossy().to_string()),
+        asn_db_file: Some(asn.to_string_lossy().to_string()),
+        final_policy: "proxy".into(),
+        ..Default::default()
+    };
+    let engine = RuleEngine::from_config(&cfg);
+    let _ = std::fs::remove_file(&country);
+    let _ = std::fs::remove_file(&asn);
+    assert_eq!(
+        engine.decide(
+            Some("a.example.com"),
+            "8.8.8.8".parse().unwrap(),
+            443,
+            ConnKind::Tcp
+        ),
+        Action::Direct
+    );
+    assert_eq!(
+        engine.decide(
+            Some("b.example.com"),
+            "10.1.2.3".parse().unwrap(),
+            443,
+            ConnKind::Tcp
+        ),
+        Action::Block
+    );
+    assert_eq!(
+        engine.decide(
+            Some("c.example.com"),
+            "9.9.9.9".parse().unwrap(),
+            443,
+            ConnKind::Tcp
+        ),
+        Action::Proxy
+    );
+    // 两库只有 IPv4；IPv6 目标不得冒充命中。
+    assert_eq!(
+        engine.decide(
+            Some("d.example.com"),
+            "2001:db8::1".parse().unwrap(),
+            443,
+            ConnKind::Tcp
+        ),
+        Action::Proxy
+    );
+}
+
+#[test]
 fn wildcard_and_geoip_rules_match_common_clash_syntax() {
     let cn = std::env::temp_dir().join(format!("namu_geoip_test_{}.txt", std::process::id()));
     std::fs::write(&cn, "203.0.113.0/24\n").unwrap();
@@ -1059,16 +1174,16 @@ fn wildcard_and_geoip_rules_match_common_clash_syntax() {
                 action: "block".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
             RuleConf {
                 kind: "GEOIP".into(),
                 value: "CN".into(),
                 action: "direct".into(),
                 source: None,
                 meta: None,
-            no_resolve: false,
-        },
+                no_resolve: false,
+            },
         ],
         cn_direct: false,
         cn_ip_file: Some(cn.to_string_lossy().to_string()),

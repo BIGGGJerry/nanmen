@@ -28,9 +28,9 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -100,7 +100,7 @@ internal fun GlassDock(
     onSelect: (MainTab) -> Unit,
 ) {
     var dockOrigin by remember { mutableStateOf(Offset.Zero) }
-    val shape = RoundedCornerShape(32.dp)
+    val shape = RoundedCornerShape(34.dp)
     val labelsLayer = rememberGraphicsLayer()
     val currentSelect by rememberUpdatedState(onSelect)
     val currentTab by rememberUpdatedState(selected)
@@ -162,11 +162,11 @@ internal fun GlassDock(
     val rim = NamuColors.GlassRim
 
     Box(
-        Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 14.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Box(
-            Modifier.widthIn(max = 340.dp).fillMaxWidth()
+            Modifier.widthIn(max = 402.dp).fillMaxWidth()
                 .shadow(3.dp, shape, ambientColor = Color(0x33000000), spotColor = Color(0x33000000))
                 .onGloballyPositioned { dockOrigin = it.positionInRoot() }
                 .pointerInput(tabs, rtl) {
@@ -228,7 +228,7 @@ internal fun GlassDock(
             )
 
             Row(
-                Modifier.fillMaxWidth().height(64.dp).selectableGroup().drawWithContent {
+                Modifier.fillMaxWidth().height(68.dp).selectableGroup().drawWithContent {
                     labelsLayer.record { this@drawWithContent.drawContent() }
                     val cell = size.width / tabs.size
                     val slot = if (dragging) fingerSlot else slotMotion.value
@@ -324,8 +324,8 @@ internal fun GlassDock(
                         highlighted = if (dragging) index == fingerSlot.roundToInt() else item == selected,
                         icon = when (item) {
                             MainTab.Home -> Icons.Rounded.Home
-                            MainTab.Config -> Icons.Rounded.Layers
-                            MainTab.Data -> Icons.Rounded.BarChart
+                            MainTab.Routing -> Icons.Rounded.Folder
+                            MainTab.Modules -> Icons.Rounded.GridView
                             MainTab.Settings -> Icons.Rounded.Settings
                         },
                         label = item.label,
@@ -436,12 +436,12 @@ private fun TabButton(
             imageVector = icon,
             contentDescription = null,
             tint = tint,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(22.dp),
         )
         Spacer(Modifier.height(3.dp))
         Text(
             label,
-            fontSize = 12.sp,
+            fontSize = 10.sp,
             fontWeight = if (highlighted) FontWeight.Medium else FontWeight.Normal,
             color = tint,
         )

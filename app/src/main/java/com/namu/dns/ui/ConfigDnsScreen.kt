@@ -23,10 +23,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
@@ -50,15 +52,19 @@ import com.namu.dns.core.LocalAppContainer
 import com.namu.dns.core.config.ConfigDnsInput
 import com.namu.dns.core.config.DnsPolicyRule
 
+/**
+ * 3.8.7：通用页（定稿效果图格局）。原 DNS 页 + 原「连接与路由」合并：
+ * IPv6 / Fake-IP / DNS 覆写 / 备用 DNS / 跳过代理 / 嗅探 在前，
+ * 解析策略、按域名 DNS、高级 DNS 保留在后，功能不丢。
+ */
 @Composable
-internal fun ConfigDnsScreen(editor: ProfileEditor, onBack: () -> Unit) {
+internal fun ConfigGeneralScreen(editor: ProfileEditor, onBack: () -> Unit) {
     val messages = LocalAppContainer.current.messages
     val original = remember(editor) {
         val saved = editor.current()
         saved.copy(dnsUpstream = saved.dnsUpstream.ifBlank { "system" })
     }
     var draft by remember(editor) { mutableStateOf(original) }
-    var expanded by rememberSaveable { mutableStateOf(false) }
     var confirmExit by rememberSaveable { mutableStateOf(false) }
     var editAddress by remember { mutableStateOf<DnsAddressEdit?>(null) }
     var editPolicy by remember { mutableStateOf<Int?>(null) }
@@ -79,7 +85,7 @@ internal fun ConfigDnsScreen(editor: ProfileEditor, onBack: () -> Unit) {
     BackHandler(enabled = dirty || editAddress != null) { leave() }
     Column(Modifier.fillMaxSize().background(NamuColors.Bg)) {
         ShadowTopBar(
-            title = "DNS",
+            title = "通用",
             left = {
                 IconButton(onClick = ::leave) {
                     NamuIcon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
@@ -89,13 +95,13 @@ internal fun ConfigDnsScreen(editor: ProfileEditor, onBack: () -> Unit) {
                 IconButton(
                     enabled = canSave,
                     onClick = {
-                        if (editor.update { it.applyDnsDraft(original, draft) }) {
-                            messages.show("DNS 配置已保存")
+                        if (editor.update { it.applyGeneralDraft(original, draft) }) {
+                            messages.show("通用配置已保存")
                             onBack()
                         }
                     },
                 ) {
-                    NamuIcon(Icons.Filled.Check, "保存 DNS 配置", tint = if (canSave) {
+                    NamuIcon(Icons.Filled.Check, "保存通用配置", tint = if (canSave) {
                         NamuColors.Brand
                     } else {
                         NamuColors.TextTertiary
@@ -104,17 +110,29 @@ internal fun ConfigDnsScreen(editor: ProfileEditor, onBack: () -> Unit) {
             },
         )
         DetailList(Modifier.imePadding()) {
-            SectionHeader("DNS 服务器")
+            GroupCard {
+                SwitchRow("启用 IPv6", checked = draft.ipv6 ?: true) { draft = draft.copy(ipv6 = it) }
+                SwitchRow("首选 IPv6", checked = draft.preferIpv6 ?: false, showDivider = false) {
+                    draft = draft.copy(preferIpv6 = it)
+                }
+            }
+            Footnote("启用完整的 IPv6 支持。")
+            Spacer(Modifier.height(16.dp))
+            GroupCard {
+                SwitchRow("Fake-IP 应答", checked = draft.fakeIp, showDivider = false) { draft = draft.copy(fakeIp = it) }
+            }
+            Footnote("关闭后域名解析返回真实 IP，直连规则按真实 IP 匹配。")
+            SectionLabel("DNS 覆写")
             GroupCard {
                 DnsAddressRows(
-                    label = "主 DNS",
+                    label = "DNS 地址",
                     raw = draft.dnsUpstream,
                     editIndex = editAddress?.takeUnless { it.fallback }?.index,
                     onEdit = { editAddress = it?.let { index -> DnsAddressEdit(false, index) } },
                     onChange = { draft = draft.copy(dnsUpstream = it) },
                 )
             }
-            SectionHeader("回退")
+            SectionLabel("备用 DNS")
             GroupCard {
                 SwitchRow("启用回退", checked = draft.allowDnsFallback) {
                     draft = draft.copy(allowDnsFallback = it)
@@ -127,7 +145,20 @@ internal fun ConfigDnsScreen(editor: ProfileEditor, onBack: () -> Unit) {
                     onChange = { draft = draft.copy(dnsFallback = it) },
                 )
             }
-            SectionHeader("解析策略")
+            SectionLabel("跳过代理")
+            GroupCard {
+                SuffixRows(
+                    entries = draft.skipProxyHosts,
+                    onChange = { draft = draft.copy(skipProxyHosts = it) },
+                )
+            }
+            SectionLabel("连接")
+            GroupCard {
+                SwitchRow("TLS / HTTP 域名嗅探", checked = draft.sniff, showDivider = false) {
+                    draft = draft.copy(sniff = it)
+                }
+            }
+            SectionLabel("解析策略")
             GroupCard {
                 SwitchRow("劫持 DNS", checked = draft.dnsHijack ?: true) { draft = draft.copy(dnsHijack = it) }
                 SwitchRow("关闭 AAAA", checked = draft.blockAaaa) { draft = draft.copy(blockAaaa = it) }
@@ -135,7 +166,7 @@ internal fun ConfigDnsScreen(editor: ProfileEditor, onBack: () -> Unit) {
                     draft = draft.copy(dnsQueryLog = it)
                 }
             }
-            SectionHeader("按域名 DNS")
+            SectionLabel("按域名 DNS")
             GroupCard {
                 draft.dnsPolicies.forEachIndexed { index, policy ->
                     EditableDnsRow(
@@ -145,41 +176,32 @@ internal fun ConfigDnsScreen(editor: ProfileEditor, onBack: () -> Unit) {
                         onRemove = { draft = draft.copy(dnsPolicies = draft.dnsPolicies.without(index)) },
                     )
                 }
-                SettingsRow("添加域名策略", showDivider = false, onClick = { editPolicy = draft.dnsPolicies.size })
+                AddCircleRow("添加域名策略", showDivider = false, hint = "添加域名策略") { editPolicy = draft.dnsPolicies.size }
             }
 
-            Spacer(Modifier.height(18.dp))
+            SectionLabel("高级 DNS")
             GroupCard {
                 SettingsRow(
-                    "高级 DNS",
-                    value = if (expanded) "收起" else "展开",
-                    showDivider = expanded,
-                    onClick = { expanded = !expanded },
+                    "Bootstrap IP",
+                    value = draft.dnsBootstrap.ifBlank { "未设置" },
+                    chevron = true,
+                    onClick = { showBootstrap = true },
                 )
-                if (expanded) {
-                    SettingsRow(
-                        "Bootstrap IP",
-                        value = draft.dnsBootstrap.ifBlank { "未设置" },
-                        chevron = true,
-                        onClick = { showBootstrap = true },
-                    )
-                    SettingsRow(
-                        "DoH 请求头",
-                        value = draft.dnsHeaderName.ifBlank { "未设置" },
-                        chevron = true,
-                        onClick = { showHeader = true },
-                    )
-                    SwitchRow("异常应答复核", checked = draft.fallbackFilter) { draft = draft.copy(fallbackFilter = it) }
-                    SwitchRow("非 CN IP 复核", checked = draft.fallbackGeoCheck) { draft = draft.copy(fallbackGeoCheck = it) }
-                    SwitchRow("Fake-IP", checked = draft.fakeIp) { draft = draft.copy(fakeIp = it) }
-                    SettingsRow(
-                        "真实 IP 名单",
-                        value = "${draft.alwaysRealIp.size} 项",
-                        chevron = true,
-                        showDivider = false,
-                        onClick = { showRealIp = true },
-                    )
-                }
+                SettingsRow(
+                    "DoH 请求头",
+                    value = draft.dnsHeaderName.ifBlank { "未设置" },
+                    chevron = true,
+                    onClick = { showHeader = true },
+                )
+                SwitchRow("异常应答复核", checked = draft.fallbackFilter) { draft = draft.copy(fallbackFilter = it) }
+                SwitchRow("非 CN IP 复核", checked = draft.fallbackGeoCheck) { draft = draft.copy(fallbackGeoCheck = it) }
+                SettingsRow(
+                    "真实 IP 名单",
+                    value = "${draft.alwaysRealIp.size} 项",
+                    chevron = true,
+                    showDivider = false,
+                    onClick = { showRealIp = true },
+                )
             }
             val issue = primaryIssue ?: fallbackIssue
             if (issue != null) {
@@ -276,6 +298,80 @@ internal fun ConfigDnsScreen(editor: ProfileEditor, onBack: () -> Unit) {
     }
 }
 
+@Composable
+private fun Footnote(text: String) {
+    Text(
+        text,
+        fontSize = 12.sp,
+        color = NamuColors.TextSub,
+        lineHeight = 16.sp,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+    )
+}
+
+/** 红减绿加列表：跳过代理等域名后缀清单，行内增删改。 */
+@Composable
+private fun SuffixRows(entries: List<String>, onChange: (List<String>) -> Unit) {
+    var editIndex by remember { mutableStateOf<Int?>(null) }
+    Column(Modifier.fillMaxWidth().animateContentSize()) {
+        entries.forEachIndexed { index, entry ->
+            EditableDnsRow(
+                title = entry,
+                onEdit = { editIndex = index },
+                onRemove = { onChange(entries.without(index)) },
+            )
+        }
+        AddCircleRow("添加域名后缀", showDivider = false, hint = "添加域名后缀") { editIndex = entries.size }
+    }
+    editIndex?.let { index ->
+        var value by remember(index) { mutableStateOf(entries.getOrNull(index).orEmpty()) }
+        val trimmed = value.trim()
+        val repeated = entries.withIndex().any { (i, old) -> i != index && old.equals(trimmed, ignoreCase = true) }
+        NamuDialog(
+            title = "跳过代理",
+            confirmText = "完成",
+            confirmEnabled = trimmed.isNotEmpty() && !repeated,
+            onDismiss = { editIndex = null },
+            onConfirm = {
+                onChange(entries.replacing(index, trimmed))
+                editIndex = null
+            },
+        ) {
+            NamuTextField(value, { value = it }, "域名后缀，支持 * 和 ?", singleLine = true)
+            if (repeated) Text("此条目已存在", color = NamuColors.Red, fontSize = 12.sp)
+        }
+    }
+}
+
+/** 绿加行：圆形加号 + 灰色占位文案（小火箭写法）。 */
+@Composable
+private fun AddCircleRow(
+    label: String,
+    showDivider: Boolean = true,
+    hint: String = "以逗号分隔",
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(onClickLabel = label, onClick = onClick)
+            .padding(start = 16.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        androidx.compose.material3.Icon(
+            Icons.Filled.AddCircle,
+            contentDescription = label,
+            tint = NamuColors.Green,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            hint,
+            style = NamuTokens.Type.Body,
+            color = NamuColors.TextTertiary,
+            modifier = Modifier.padding(start = 10.dp),
+        )
+    }
+    if (showDivider) RowDivider()
+}
+
 private data class DnsAddressEdit(val fallback: Boolean, val index: Int)
 
 @Composable
@@ -314,7 +410,7 @@ private fun DnsAddressRows(
             )
             EditorAt(index)
         }
-        SettingsRow("添加$label", showDivider = editIndex == entries.size, onClick = { onEdit(entries.size) })
+        AddCircleRow("添加$label", showDivider = editIndex == entries.size) { onEdit(entries.size) }
         EditorAt(entries.size)
     }
 }
@@ -375,7 +471,7 @@ private fun EditableDnsRow(title: String, subtitle: String? = null, onEdit: () -
         }
         IconButton(onClick = onRemove) {
             androidx.compose.material3.Icon(
-                Icons.Outlined.Remove,
+                Icons.Filled.RemoveCircle,
                 contentDescription = "移除 $title",
                 tint = NamuColors.Red,
             )
@@ -389,7 +485,7 @@ private fun <T> List<T>.replacing(index: Int, value: T): List<T> = toMutableList
     if (index == size) add(value) else set(index, value)
 }
 
-private fun AppConfig.applyDnsDraft(original: AppConfig, draft: AppConfig): AppConfig {
+private fun AppConfig.applyGeneralDraft(original: AppConfig, draft: AppConfig): AppConfig {
     fun <T> value(before: T, after: T, current: T) = if (before != after) after else current
     return copy(
         dnsUpstream = value(original.dnsUpstream, draft.dnsUpstream, dnsUpstream),
@@ -406,5 +502,9 @@ private fun AppConfig.applyDnsDraft(original: AppConfig, draft: AppConfig): AppC
         fallbackGeoCheck = value(original.fallbackGeoCheck, draft.fallbackGeoCheck, fallbackGeoCheck),
         fakeIp = value(original.fakeIp, draft.fakeIp, fakeIp),
         alwaysRealIp = value(original.alwaysRealIp, draft.alwaysRealIp, alwaysRealIp),
+        ipv6 = value(original.ipv6, draft.ipv6, ipv6),
+        preferIpv6 = value(original.preferIpv6, draft.preferIpv6, preferIpv6),
+        sniff = value(original.sniff, draft.sniff, sniff),
+        skipProxyHosts = value(original.skipProxyHosts, draft.skipProxyHosts, skipProxyHosts),
     )
 }

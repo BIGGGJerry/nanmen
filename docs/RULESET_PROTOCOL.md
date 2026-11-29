@@ -1,3 +1,34 @@
+# 规则集加载路径（3.9.3）
+
+- 分流规则集不再由壳层展开下发。配置里 `RULE-SET` / `DOMAIN-SET` 行的 `value`
+  直接是本地缓存文件的绝对路径，内核加载配置时自行读文件、按行展开。
+- 内核解析口径与壳层 `RuleSetExpander` 一致：Surge/Loon 文本、Clash `payload`、
+  DOMAIN-SET 域名列表、sing-box source JSON；`.srs` 二进制仍然不解析。
+- 规则在配置中的位置不变：展开结果插在该行原来的位置，集合策略覆盖行内策略，
+  `no-resolve` 与 `pre-matching` / `extended-matching` 沿用该行的动作串。
+- 展开结果的排序槽位按该行的 `meta.order` 乘 1000000 再加序号，保证与相邻规则
+  相对有序、又不会和别的来源撞号。
+- 壳层侧只在同步计数、模块诊断和 URL-REGEX/USER-AGENT 下沉时展开，结果按
+  「格式版本 + 类型 + 策略 + 正文 SHA-256」缓存在 `filesDir/ruleset_expand/`，
+  正文没变就不重复解析。
+
+---
+
+# 规则集服务器显示名（3.9.2）
+
+在规则集正文的注释行声明名称，例如：
+
+```text
+# NAME: 广告拦截
+DOMAIN-SUFFIX,ads.example.com
+```
+
+- `NAME` 不区分大小写，冒号前后允许空白，名称最长保留 80 个字符。
+- 导入、同步及 HTTP 304 读取本地缓存时都会解析；修改服务器名称后同步即可更新。
+- 该行为注释，不进入规则匹配。没有 `NAME` 时保留已有名称，首次导入按 URL 文件名显示。
+
+---
+
 # 规则集与 PROTOCOL（2.3.8 增量）
 
 版本：南门DNS 2.3.8 / versionCode 82 / 内核 1.12.5

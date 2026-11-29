@@ -56,6 +56,7 @@ import com.namu.dns.Actions
 import com.namu.dns.GlobalRuleStore
 import com.namu.dns.normalizeAdsDomain
 import com.namu.dns.ConfigFileStore
+import com.namu.dns.ConfigSnapshotStore
 import com.namu.dns.ConfigStore
 import com.namu.dns.NamuVpnService
 import com.namu.dns.RuleSource
@@ -73,8 +74,6 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun ConfigScreen(onOpenPanel: (String) -> Unit, onOpenModules: () -> Unit) {
-    var switching by remember { mutableStateOf(false) }
-    var showCreate by remember { mutableStateOf(false) }
     var showImportLocal by remember { mutableStateOf(false) }
     var showImportUrl by remember { mutableStateOf(false) }
     var addMenu by remember { mutableStateOf(false) }
@@ -91,37 +90,12 @@ fun ConfigScreen(onOpenPanel: (String) -> Unit, onOpenModules: () -> Unit) {
         revision++
     }
     val activeName by settings.activeProfile.collectAsStateWithLifecycle()
-    val files = remember(revision, activeName) { ConfigFileStore.list(context, activeName) }
-
-    fun activate(name: String) {
-        if (switching || name == container.config.activeName()) return
-        if (NamuVpnService.profileSwitchPending()) {
-            messages.show("正在应用上一份配置")
-            return
-        }
-        scope.launch {
-            switching = true
-            try {
-                val problem = container.config.validateProfile(name)
-                if (problem != null) {
-                    messages.show(problem)
-                    return@launch
-                }
-                val target = container.config.loadProfile(name) ?: return@launch
-                if (!prepareProfileCa(target, context)) {
-                    messages.show("CA 准备失败，已保留当前配置")
-                    return@launch
-                }
-                if (!container.config.switchTo(name)) {
-                    messages.show("配置校验失败，已保留当前配置")
-                    return@launch
-                }
-                revision++
-                if (!NamuVpnService.profileSwitchPending() && container.config.activeName() == name) messages.show("已切换到 $name")
-            } finally {
-                switching = false
-            }
-        }
+    // 单配置：只展示当前这份，不再提供切换/新建入口。
+    val current = remember(revision, activeName) {
+        ConfigFileStore.list(context, activeName).firstOrNull { it.active }
+    }
+    val issue = remember(revision, cfg, current) {
+        current?.let { container.config.validate(cfg) }
     }
 
     MainPageChrome(
@@ -133,7 +107,7 @@ fun ConfigScreen(onOpenPanel: (String) -> Unit, onOpenModules: () -> Unit) {
                         .size(40.dp)
                         .clip(CircleShape)
                         .background(NamuColors.Blue.copy(alpha = 0.12f))
-                        .clickable(onClickLabel = "新建或导入配置") { addMenu = true },
+                        .clickable(onClickLabel = "导入配置") { addMenu = true },
                     contentAlignment = Alignment.Center,
                 ) {
                     NamuIcon(Icons.Outlined.Add, tint = NamuColors.Blue, size = 20.dp)
@@ -143,12 +117,6 @@ fun ConfigScreen(onOpenPanel: (String) -> Unit, onOpenModules: () -> Unit) {
                     onDismissRequest = { addMenu = false },
                     modifier = Modifier.width(148.dp),
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("新建配置", fontSize = 14.sp) },
-                        modifier = Modifier.height(44.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp),
-                        onClick = { addMenu = false; showCreate = true },
-                    )
                     DropdownMenuItem(
                         text = { Text("本地导入", fontSize = 14.sp) },
                         modifier = Modifier.height(44.dp),
@@ -165,27 +133,24 @@ fun ConfigScreen(onOpenPanel: (String) -> Unit, onOpenModules: () -> Unit) {
             }
         },
     ) {
-        SectionHeader("配置方案")
+        SectionHeader("当前配置")
         GroupCard {
-            if (files.isEmpty()) {
+            if (current == null) {
                 SettingsRow(title = "暂无配置文件", showDivider = false)
             } else {
-                files.forEachIndexed { index, f ->
-                    ConfigFileRow(
-                        info = f,
-                        showDivider = index != files.lastIndex,
-                        issue = remember(f, cfg.nodes, revision) { container.config.validateProfile(f.name) },
-                        onActivate = { activate(f.name) },
-                        onInfo = { onOpenPanel(f.name) },
-                    )
-                }
+                ConfigFileRow(
+                    info = current,
+                    showDivider = false,
+                    issue = issue,
+                    onOpen = { onOpenPanel(current.name) },
+                )
             }
         }
         Spacer(Modifier.height(20.dp))
         GroupCard {
             SettingsRow(
                 title = "模块",
-                value = "${cfg.moduleSources.count { it.enabled }} 个已启用",
+                value = "${GlobalRuleStore.state.modules.count { it.enabled }} 个已启用",
                 chevron = true,
                 showDivider = false,
                 onClick = onOpenModules,
@@ -194,30 +159,14 @@ fun ConfigScreen(onOpenPanel: (String) -> Unit, onOpenModules: () -> Unit) {
         Spacer(Modifier.height(LocalDockClearance.current + 24.dp))
     }
 
-    if (showCreate) {
-        ConfigNameDialog(
-            title = "新建配置文件",
-            initial = "配置-${files.size + 1}.conf",
-            onConfirm = { name ->
-                showCreate = false
-                if (container.config.create(name)) {
-                    revision++
-                    onOpenPanel(ConfigFileStore.sanitize(name))
-                } else {
-                    messages.show("已存在同名配置文件")
-                }
-            },
-            onDismiss = { showCreate = false },
-        )
-    }
     if (showImportLocal || showImportUrl) {
         ConfigImportDialog(
             urlMode = showImportUrl,
-            onDone = { info ->
+            onDone = {
                 showImportLocal = false
                 showImportUrl = false
                 revision++
-                messages.show("已导入 ${info.name}")
+                messages.show("已应用到当前配置")
             },
             onDismiss = {
                 showImportLocal = false
@@ -232,8 +181,7 @@ private fun ConfigFileRow(
     info: ConfigFileStore.FileInfo,
     showDivider: Boolean,
     issue: String?,
-    onActivate: () -> Unit,
-    onInfo: () -> Unit,
+    onOpen: () -> Unit,
 ) {
     Row(
         Modifier
@@ -241,26 +189,24 @@ private fun ConfigFileRow(
             .padding(start = 16.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 蓝勾槽位固定宽度并前置：未激活的行也保留占位，名称与铅笔在所有行保持同一位置。
+        // 单配置下当前文件始终是激活态，蓝勾仅作状态标识。
         Box(Modifier.width(28.dp), contentAlignment = Alignment.Center) {
-            if (info.active) {
-                Box(
-                    Modifier.size(20.dp).clip(CircleShape).background(NamuColors.Blue),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Filled.Check, contentDescription = "当前方案", tint = Color.White, modifier = Modifier.size(13.dp))
-                }
+            Box(
+                Modifier.size(20.dp).clip(CircleShape).background(NamuColors.Blue),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Check, contentDescription = "当前配置", tint = Color.White, modifier = Modifier.size(13.dp))
             }
         }
-        Column(Modifier.weight(1f).clickable(onClick = onActivate).padding(vertical = 12.dp)) {
+        Column(Modifier.weight(1f).clickable(onClick = onOpen).padding(vertical = 12.dp)) {
             Text(info.name, fontSize = 16.sp, color = NamuColors.TextMain)
             if (issue != null) {
                 Text("! $issue", fontSize = 12.sp, color = NamuColors.Red)
-            } else if (info.isDefault) {
-                Text("默认配置", fontSize = 12.sp, color = NamuColors.TextSub)
+            } else {
+                Text("唯一配置", fontSize = 12.sp, color = NamuColors.TextSub)
             }
         }
-        IconButton(onClick = onInfo) { NamuIcon(Icons.Outlined.Edit, "编辑 ${info.name}") }
+        IconButton(onClick = onOpen) { NamuIcon(Icons.Outlined.Edit, "编辑 ${info.name}") }
     }
     if (showDivider) RowDivider()
 }
@@ -287,86 +233,76 @@ fun ConfigDetailScreen(
     onOpenRaw: () -> Unit,
     onDeleted: () -> Unit = {},
 ) {
-    val editor = rememberProfileEditor(name) ?: return
+    val editor = rememberProfileEditor(name)
     val cfg = editor.current()
     val scope = rememberCoroutineScope()
     val container = LocalAppContainer.current
     val context = LocalContext.current
-    var showGroups by remember { mutableStateOf(false) }
     var showTest by remember { mutableStateOf(false) }
-    var copyName by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
+    var showRestoreSnapshot by remember { mutableStateOf(false) }
     var showResetDefault by remember { mutableStateOf(false) }
-    var updating by remember { mutableStateOf(false) }
+    val ruleSets = GlobalRuleStore.state.ruleSets
     DetailList {
-        SectionHeader("配置")
+        // 3.8.7：小火箭配置详情四卡格局（定稿效果图）。
         GroupCard {
-            SettingsRow("DNS", value = configDnsLabel(cfg.dnsUpstream), chevron = true, onClick = { onOpenSection(ConfigSection.General) })
-            SettingsRow("Hosts", value = "${cfg.mitm.hostMappings.size} 条", chevron = true, onClick = { onOpenSection(ConfigSection.Hosts) })
-            SettingsRow("代理分组", value = "${cfg.proxyGroups.size} 个", chevron = true, onClick = { showGroups = true })
-            SettingsRow("连接与路由", chevron = true, showDivider = false, onClick = { onOpenSection(ConfigSection.Advanced) })
+            SettingsRow("通用", value = "${generalEntryCount(cfg)}", chevron = true, onClick = { onOpenSection(ConfigSection.General) })
+            SettingsRow(
+                "规则",
+                value = "${GlobalRuleStore.state.localRules.size + GlobalRuleStore.state.localAds.size}",
+                chevron = true,
+                onClick = { onOpenSection(ConfigSection.Rules) },
+            )
+            SettingsRow("Hosts", value = "${cfg.mitm.hostMappings.size}", chevron = true, onClick = { onOpenSection(ConfigSection.Hosts) })
+            SettingsRow("URL 重写", value = "${cfg.mitm.urlRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.UrlRewrite) })
+            SettingsRow("头部重写", value = "${cfg.mitm.headerRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.HeaderRewrite) })
+            SettingsRow("正文重写", value = "${cfg.mitm.bodyRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.BodyRewrite) })
+            SettingsRow("脚本", value = "${cfg.mitm.scripts.size}", chevron = true, showDivider = false, onClick = { onOpenSection(ConfigSection.Scripts) })
         }
         Spacer(Modifier.height(16.dp))
         GroupCard {
-            if (cfg.remoteConfigUrl.isNotBlank()) {
-                SettingsRow(
-                    "更新配置",
-                    value = if (updating) "更新中…" else "来自 URL",
-                    onClick = {
-                        if (updating) return@SettingsRow
-                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                            updating = true
-                            try {
-                                val conn = java.net.URL(cfg.remoteConfigUrl).openConnection() as java.net.HttpURLConnection
-                                conn.connectTimeout = 15000
-                                conn.readTimeout = 30000
-                                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                                conn.disconnect()
-                                val result = com.namu.dns.core.config.ConfigSourceRegistry.parse(text, cfg)
-                                val parsed = result.config
-                                if (!result.preview.canImport || parsed == null) {
-                                    container.messages.show(result.preview.reason.ifBlank { "远端配置无法导入" })
-                                } else {
-                                    val next = parsed.toAppConfig(cfg).copy(
-                                        remoteConfigUrl = cfg.remoteConfigUrl,
-                                        remoteConfigName = name,
-                                        remoteConfigUpdatedAt = System.currentTimeMillis(),
-                                    )
-                                    if (editor.update { next }) container.messages.show("配置已更新")
-                                    else container.messages.show("配置校验失败，未覆盖当前配置")
-                                }
-                            } catch (e: Exception) {
-                                container.messages.show("更新失败：${e.message ?: "网络错误"}")
-                            } finally { updating = false }
-                        }
-                    },
-                )
-            }
+            SettingsRow(
+                "规则集 URL",
+                value = "${ruleSets.count { it.enabled }}/${ruleSets.size}",
+                chevron = true,
+                showDivider = false,
+                onClick = { onOpenSection(ConfigSection.Sources) },
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        GroupCard {
             SettingsRow("编辑纯文本", chevron = true, onClick = onOpenRaw)
-            SettingsRow("校验配置", onClick = { container.messages.show(container.config.validateProfile(name) ?: "配置校验通过") })
+            SettingsRow("校验配置", onClick = { container.messages.show(container.config.validate(cfg) ?: "配置校验通过") })
             SettingsRow("导出配置", showDivider = false, onClick = { scope.launch { exportProfile(name) } })
         }
         Spacer(Modifier.height(16.dp))
         GroupCard {
-            SettingsRow("复制配置", onClick = { copyName = true })
-            SettingsRow("测试规则", showDivider = false, onClick = { showTest = true })
-        }
-        Spacer(Modifier.height(16.dp))
-        GroupCard {
-            SettingsRow("恢复默认配置", valueColor = NamuColors.Orange, onClick = { showResetDefault = true })
-            SettingsRow("删除配置", valueColor = NamuColors.Red, showDivider = false, onClick = { confirmDelete = true })
+            SettingsRow("测试规则", chevron = true, onClick = { showTest = true })
+            SettingsRow("恢复快照", valueColor = NamuColors.Orange, onClick = { showRestoreSnapshot = true })
+            SettingsRow("恢复默认配置", valueColor = NamuColors.Orange, showDivider = false, onClick = { showResetDefault = true })
         }
         Spacer(Modifier.height(24.dp))
     }
     if (showResetDefault) {
         NamuDialog(
             title = "恢复默认配置",
-            message = "将「$name」恢复为出厂默认：解析、路由、拦截与 MITM 参数重置，节点、策略组与订阅清空；模块与全局规则不受影响。上一版自动备份在磁盘。",
+            message = "将当前配置的解析、路由、拦截与 MITM 参数恢复为默认值。节点库、订阅、策略组选择、模块与全局规则保持不变，当前版本自动快照。",
             confirmText = "恢复",
             confirmColor = NamuColors.Orange,
             onConfirm = {
                 showResetDefault = false
-                if (editor.update { AppConfig.freshDefaults() }) {
+                if (editor.update { current ->
+                    AppConfig.freshDefaults().copy(
+                        nodes = current.nodes,
+                        selected = current.selected,
+                        groupSelections = current.groupSelections,
+                        selectionIds = current.selectionIds,
+                        proxyGroups = current.proxyGroups,
+                        subscription = current.subscription,
+                        subscriptionSources = current.subscriptionSources,
+                        ruleSources = current.ruleSources,
+                        customAds = current.customAds,
+                    )
+                }) {
                     container.messages.show("已恢复默认配置")
                 } else {
                     container.messages.show("恢复失败，已保留原配置")
@@ -375,36 +311,28 @@ fun ConfigDetailScreen(
             onDismiss = { showResetDefault = false },
         )
     }
-    if (showGroups) {
-        ProxyGroupsDialog(
-            groups = cfg.proxyGroups,
-            nodes = cfg.nodes.map { it.name },
-            selections = cfg.groupSelections,
-            observeRuntime = editor.isActive,
-            onChange = { groups, selections -> editor.update { it.copy(proxyGroups = groups, groupSelections = selections) } },
-            onDismiss = { showGroups = false },
-        )
-    }
     if (showTest) RuleTestDialog(config = cfg, useRuntimeAssets = editor.isActive, onDismiss = { showTest = false })
-    if (copyName) {
-        ConfigNameDialog(
-            title = "复制配置",
-            initial = name.removeSuffix(".conf") + "-副本.conf",
-            onConfirm = {
-                if (container.config.copyProfile(name, it)) { copyName = false; container.messages.show("已复制配置") }
-                else container.messages.show("复制失败：配置已存在或存储不可用")
-            },
-            onDismiss = { copyName = false },
-        )
-    }
-    if (confirmDelete) {
+    if (showRestoreSnapshot) {
+        val safeProfile = ConfigFileStore.sanitize(name).removeSuffix(".conf")
+        val snapshot = remember(name, cfg) {
+            ConfigSnapshotStore.list(context).firstOrNull { it.file.name.startsWith("$safeProfile-") }
+        }
         NamuDialog(
-            title = "删除配置？", message = name, confirmText = "删除",
-            onDismiss = { confirmDelete = false },
+            title = "恢复最近快照？",
+            message = snapshot?.let {
+                "恢复 ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it.createdAt))} 的配置。当前版本会先自动快照，节点库与各组选择不变。"
+            } ?: "暂无可用快照",
+            confirmText = "恢复",
+            onDismiss = { showRestoreSnapshot = false },
             onConfirm = {
-                confirmDelete = false
-                if (container.config.delete(name)) { container.messages.show("已删除配置"); onDeleted() }
-                else container.messages.show("默认配置不能删除")
+                showRestoreSnapshot = false
+                val text = snapshot?.let(ConfigSnapshotStore::read)
+                val parsed = text?.let { ConfigFile.fromExternal(it, cfg) }
+                if (parsed != null && container.config.saveCurrent { parsed.toAppConfig(cfg) } != null) {
+                    container.messages.show("已恢复快照")
+                } else {
+                    container.messages.show("恢复快照失败，当前配置未变更")
+                }
             },
         )
     }
@@ -417,88 +345,25 @@ fun ConfigSectionScreen(
     onOpenCertificate: () -> Unit,
     onBack: () -> Unit,
 ) {
-    val editor = rememberProfileEditor(name) ?: return
+    val editor = rememberProfileEditor(name)
     when (section) {
-        ConfigSection.General -> ConfigDnsScreen(editor, onBack)
+        ConfigSection.General -> ConfigGeneralScreen(editor, onBack)
         ConfigSection.Rules -> LocalRulesDetailScreen()
         ConfigSection.Sources -> ConfigSourcesScreen(editor)
         ConfigSection.Hosts -> ConfigHostsScreen(editor)
         ConfigSection.UrlRewrite -> ConfigRewriteScreen(editor, "URL 重写")
         ConfigSection.HeaderRewrite -> ConfigRewriteScreen(editor, "头部重写")
         ConfigSection.BodyRewrite -> ConfigRewriteScreen(editor, "正文重写")
+        ConfigSection.Scripts -> ConfigScriptsScreen(editor)
         ConfigSection.Https -> HttpsScopeSection(onOpenCertificate)
-        ConfigSection.Advanced -> ConfigAdvancedScreen(editor)
     }
 }
 
-@Composable
-private fun ConfigAdvancedScreen(settings: ProfileEditor) {
-    val cfg = settings.current()
-    var showFilterScope by remember { mutableStateOf(false) }
-    var showSkip by remember { mutableStateOf(false) }
-    val filterScope = DirectFilterScope.fromConfig(cfg.mode, cfg.dnsOnlyFullRoute)
-    DetailList {
-        SectionHeader("连接与路由")
-        GroupCard {
-            SwitchRow("IPv6", subtitle = "管理 VPN 的 IPv6 地址和路由", checked = cfg.ipv6 ?: true) { enabled ->
-                settings.update { it.copy(ipv6 = enabled) }
-            }
-            SwitchRow("IPv6 优先", subtitle = "直连时优先尝试 IPv6", checked = cfg.preferIpv6 ?: false) { enabled ->
-                settings.update { it.copy(preferIpv6 = enabled) }
-            }
-            SwitchRow("TLS / HTTP 域名嗅探", checked = cfg.sniff) { enabled ->
-                settings.update { it.copy(sniff = enabled) }
-            }
-            SettingsRow(
-                "跳过代理",
-                value = "${cfg.skipProxyHosts.size} 项",
-                chevron = true,
-                showDivider = false,
-                onClick = { showSkip = true },
-            )
-        }
-        SectionHeader("过滤")
-        GroupCard {
-            SettingsRow("过滤范围", value = filterScope.title, chevron = true, showDivider = false, onClick = { showFilterScope = true })
-        }
-        Spacer(Modifier.height(24.dp))
-    }
-    if (showSkip) {
-        StringListDialog(
-            title = "跳过代理",
-            message = "每行一个域名后缀，匹配连接将直接放行。",
-            initial = cfg.skipProxyHosts,
-            onDismiss = { showSkip = false },
-            onConfirm = { hosts ->
-                settings.update { it.copy(skipProxyHosts = hosts) }
-                showSkip = false
-            },
-        )
-    }
-    if (showFilterScope) {
-        ChoiceDialog(
-            title = "过滤范围",
-            message = "轻量模式只接管系统 DNS。全量接管会让其他连接也经过 VPN，自带 DoH 的应用仍可能绕过 DNS 过滤。",
-            options = DirectFilterScope.entries.map { it.name to it.title },
-            selected = filterScope.name,
-            onSelect = { key ->
-                showFilterScope = false
-                val selected = DirectFilterScope.valueOf(key)
-                val current = settings.current()
-                val fullRoute = if (selected == DirectFilterScope.Connections) current.dnsOnlyFullRoute else selected.fullRoute
-                settings.update {
-                    val resetFinal = selected == DirectFilterScope.Connections && it.mode != selected.mode
-                    it.copy(
-                        mode = selected.mode,
-                        dnsOnlyFullRoute = fullRoute,
-                        finalPolicy = if (resetFinal) "direct" else it.finalPolicy,
-                        finalPolicySource = if (resetFinal) "" else it.finalPolicySource,
-                    )
-                }
-            },
-            onDismiss = { showFilterScope = false },
-        )
-    }
+/** 通用页条目计数：DNS/备用/按域名策略/跳过代理/真实 IP 名单的列表项之和。 */
+internal fun generalEntryCount(cfg: AppConfig): Int {
+    fun entries(raw: String) = raw.ifBlank { "system" }.split(',', '\n').count { it.trim().isNotEmpty() }
+    return entries(cfg.dnsUpstream) + entries(cfg.dnsFallback) + cfg.dnsPolicies.size +
+        cfg.skipProxyHosts.size + cfg.alwaysRealIp.size
 }
 
 @Composable
@@ -627,14 +492,22 @@ internal fun LocalRulesDetailScreen() {
             onAdd = { item ->
                 scope.launch {
                     if ((item.type == "RULE-SET" || item.type == "DOMAIN-SET") && item.value.startsWith("http")) {
+                        // 3.8.8：集合类导入归规则集页管理，不再落本地规则行。
                         try {
-                            val content = Actions.fetchText(item.value, maxBytes = 8 * 1024 * 1024)
-                            ConfigStore.ruleSetFile(container.context, item.value).writeText(content)
-                            container.messages.show("规则集已下载并保存")
+                            val n = Actions.importRuleSetTyped(item.type, item.value, item.action)
+                            if (targetIndex != null) {
+                                Actions.updateLocalRules { list -> list.filterIndexed { i, _ -> i != targetIndex } }
+                            }
+                            container.messages.show("已导入 $n 条，归规则集页管理")
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            container.messages.show("规则集下载失败：${e.message ?: "网络错误"}")
+                            container.messages.show("规则集导入失败：${e.message ?: "网络错误"}")
                             return@launch
                         }
+                        showAddRule = false
+                        editRuleIndex = null
+                        return@launch
                     }
                     Actions.updateLocalRules { list ->
                         if (targetIndex == null) list + item
@@ -694,13 +567,16 @@ private fun ConfigRuleRow(
 @Composable
 private fun ConfigSourcesScreen(settings: ProfileEditor) {
     val cfg = settings.current()
-    val messages = LocalAppContainer.current.messages
+    val container = LocalAppContainer.current
+    val messages = container.messages
     val scope = rememberCoroutineScope()
     var field by remember { mutableStateOf<String?>(null) }
     var editingSource by remember { mutableStateOf<RuleSource?>(null) }
     var address by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var lastResult by remember { mutableStateOf<String?>(null) }
+    // 3.8.6：规则集单一事实源 = GlobalRuleStore；增删改/开关/排序全走 Actions。
+    val sources = GlobalRuleStore.state.ruleSets
 
     fun edit(title: String, initial: String, source: RuleSource? = null) {
         field = title
@@ -726,31 +602,35 @@ private fun ConfigSourcesScreen(settings: ProfileEditor) {
     }
 
     DetailList {
-        SectionHeader("规则来源", trailing = { TextAction("＋") { edit("规则集 URL", "") } })
+        SectionHeader("规则集")
         GroupCard {
-            cfg.ruleSources.forEach { source ->
+            if (sources.isEmpty()) {
                 SettingsRow(
-                    title = source.id,
-                    subtitle = source.error.ifBlank { source.url },
-                    value = if (!source.enabled) "已停用" else if (source.updatedAt > 0) formatAgo(source.updatedAt) else "待同步",
-                    chevron = true,
-                    onClick = { edit("规则集 URL", source.url, source) },
+                    title = "还没有规则集",
+                    subtitle = "到「规则」页添加规则：类型选规则集/域名集，填 URL 导入",
+                    showDivider = false,
                 )
+            } else {
+                sources.forEachIndexed { index, source ->
+                    RuleSourceRow(
+                        source = source,
+                        badge = if (source.routingOnly) {
+                            cfg.rules.firstOrNull {
+                                it.source == com.namu.dns.core.config.REMOTE_RULE_SOURCE &&
+                                    (it.value == source.url || it.value == source.id)
+                            }?.let { actionLabel(it.action) } ?: "分流"
+                        } else {
+                            "DNS 过滤"
+                        },
+                        showDivider = index != sources.lastIndex,
+                        canMoveUp = index > 0,
+                        canMoveDown = index < sources.lastIndex,
+                        onToggle = { on -> scope.launch { Actions.setRuleSetEnabled(source.id, on) } },
+                        onMove = { delta -> scope.launch { Actions.moveRuleSource(source.id, delta) } },
+                        onEdit = { edit("规则集 URL", source.url, source) },
+                    )
+                }
             }
-            SettingsRow("手动规则 URL", subtitle = cfg.rulesUrl.ifBlank { null },
-                value = if (cfg.rulesUpdatedAt > 0) formatAgo(cfg.rulesUpdatedAt) else null, chevron = true,
-                onClick = { edit("手动规则 URL", cfg.rulesUrl) })
-            SettingsRow("同步规则源", value = if (busy) "处理中" else null, chevron = true, showDivider = false, onClick = {
-                if (cfg.ruleSources.any { it.enabled }) {
-                    runUpdate {
-                        val result = Actions.syncRuleSources(profileName = settings.name)
-                        "已更新 ${result.updated} 个来源" + result.errors.firstOrNull()?.let { " · $it" }.orEmpty()
-                    }
-                } else if (cfg.ruleSources.isNotEmpty()) messages.show("请先启用一个规则来源")
-                else if (cfg.rulesUrl.isNotBlank()) runUpdate {
-                    "已同步 ${Actions.updateAdsRules(cfg.rulesUrl, settings.name)} 条规则"
-                } else messages.show("请先添加规则来源")
-            })
         }
         lastResult?.let { result ->
             Text(result, modifier = Modifier.padding(18.dp), color = NamuColors.TextSub, fontSize = 13.sp)
@@ -770,26 +650,59 @@ private fun ConfigSourcesScreen(settings: ProfileEditor) {
             confirmEnabled = valid,
             onDismiss = { field = null },
             onConfirm = {
-                val saved = settings.update { current -> when (title) {
-                    "远端配置 URL" -> if (input == current.remoteConfigUrl) current else current.copy(remoteConfigUrl = input, remoteConfigName = "", remoteConfigUpdatedAt = 0)
-                    "手动规则 URL" -> if (input == current.rulesUrl) current else current.copy(rulesUrl = input, rulesUpdatedAt = 0)
-                    else -> {
-                        val next = if (source != null && source.url == input) source.copy(enabled = enabled)
-                        else RuleSource(id = source?.id ?: "source_${java.util.UUID.randomUUID().toString().take(12)}", url = input, enabled = enabled)
-                        current.copy(ruleSources = if (source == null) current.ruleSources + next else current.ruleSources.map { if (it.id == source.id) next else it })
+                field = null
+                runUpdate {
+                    val src = source
+                    when {
+                        src == null -> "来源已不存在"
+                        input != src.url -> {
+                            val n = Actions.replaceRuleSetUrl(src.id, input)
+                            if (!enabled) Actions.setRuleSetEnabled(Actions.ruleSetIdForUrl(input), false)
+                            "已换源并导入 $n 条"
+                        }
+                        else -> {
+                            Actions.setRuleSetEnabled(src.id, enabled)
+                            "已保存"
+                        }
                     }
-                } }
-                if (saved) field = null
+                }
             },
         ) {
             NamuTextField(address, { address = it }, "https://…", singleLine = true)
             if (title == "规则集 URL") {
                 SwitchRow("启用规则集", checked = enabled) { enabled = it }
                 if (source != null) {
-                    TextAction("删除来源") {
-                        if (settings.update { it.copy(ruleSources = it.ruleSources.filterNot { entry -> entry.id == source.id }) }) field = null
+                    TextAction("删除来源", color = NamuColors.Red) {
+                        field = null
+                        scope.launch { Actions.deleteRuleSet(source.id) }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** 3.8.6：规则集页右上角同步动作（原分流页「立即同步规则源」行收敛到此）。 */
+@Composable
+internal fun SyncRuleSourcesAction() {
+    val container = LocalAppContainer.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    TextAction(if (busy) "同步中" else "同步", enabled = !busy) {
+        scope.launch {
+            busy = true
+            try {
+                val result = Actions.syncRuleSources()
+                container.messages.show(
+                    "已更新 ${result.updated} 个规则集" +
+                        result.errors.firstOrNull()?.let { " · $it" }.orEmpty(),
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                container.messages.show(e.message ?: "同步失败")
+            } finally {
+                busy = false
             }
         }
     }
@@ -961,7 +874,7 @@ private fun actionColor(action: String): Color = when (action) {
     else -> NamuColors.Teal
 }
 
-private fun configDnsLabel(url: String): String = when {
+internal fun configDnsLabel(url: String): String = when {
     url == "system" -> "系统默认"
     url.startsWith("https://") -> "DoH · ${hostOf(url)}"
     url.startsWith("tls://") -> "DoT · ${url.removePrefix("tls://")}"

@@ -7,7 +7,6 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,7 +27,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -68,6 +66,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.toRoute
 import com.namu.dns.UiPrefs
+import com.namu.dns.core.ConfigSection
 import com.namu.dns.ui.OnboardingScreen
 import com.namu.dns.ui.AdvancedSettingsScreen
 import com.namu.dns.ui.ConfigDetailScreen
@@ -86,11 +85,12 @@ import com.namu.dns.ui.ModuleDetailScreen
 import com.namu.dns.ui.ModulesScreen
 import com.namu.dns.ui.NamuColors
 import com.namu.dns.ui.NamuTokens
-import com.namu.dns.ui.NodesScreen
+import com.namu.dns.ui.RoutingScreen
 import com.namu.dns.ui.ScanScreen
 import com.namu.dns.ui.SettingsScreen
 import com.namu.dns.ui.QuickEditScreen
 import com.namu.dns.ui.ShadowTopBar
+import com.namu.dns.ui.SyncRuleSourcesAction
 
 internal val LocalDockClearance = compositionLocalOf { 0.dp }
 
@@ -123,10 +123,10 @@ fun NamuAppShell(
             return@CompositionLocalProvider
         }
         val navController = rememberNavController()
-        // B1 通知「切换节点」入口：带 open_nodes extra 打开时直达节点页。
+        // B1 通知「切换节点」入口：3.8.4 节点已并入首页，带 open_nodes extra 时直达首页。
         LaunchedEffect(openNodes) {
             if (openNodes) {
-                navController.navigate(NodesRoute)
+                navController.openMainTab(MainTab.Home)
                 onNodesConsumed()
             }
         }
@@ -224,6 +224,7 @@ fun NamuNavHost(
     modifier: Modifier = Modifier,
 ) {
     val direction = if (LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Ltr) 1 else -1
+    val container = LocalAppContainer.current
     NavHost(
         navController = navController,
         startDestination = HomeRoute,
@@ -231,9 +232,7 @@ fun NamuNavHost(
         enterTransition = {
             val mainTransition = initialState.destination.isMainTab() && targetState.destination.isMainTab()
             if (mainTransition) {
-                val forward = (targetState.destination.mainTabIndex() - initialState.destination.mainTabIndex()) * direction > 0
-                slideInHorizontally(spring(dampingRatio = .86f, stiffness = 360f)) { if (forward) it else -it } +
-                    fadeIn(tween(120))
+                fadeIn(tween(140))
             } else {
                 slideInHorizontally(tween(300)) { direction * it }
             }
@@ -241,9 +240,7 @@ fun NamuNavHost(
         exitTransition = {
             val mainTransition = initialState.destination.isMainTab() && targetState.destination.isMainTab()
             if (mainTransition) {
-                val forward = (targetState.destination.mainTabIndex() - initialState.destination.mainTabIndex()) * direction > 0
-                slideOutHorizontally(spring(dampingRatio = .86f, stiffness = 360f)) { if (forward) -it / 8 else it / 8 } +
-                    fadeOut(tween(180))
+                fadeOut(tween(120))
             } else {
                 slideOutHorizontally(tween(300)) { -direction * it / 4 }
             }
@@ -251,9 +248,7 @@ fun NamuNavHost(
         popEnterTransition = {
             val mainTransition = initialState.destination.isMainTab() && targetState.destination.isMainTab()
             if (mainTransition) {
-                val forward = (targetState.destination.mainTabIndex() - initialState.destination.mainTabIndex()) * direction > 0
-                slideInHorizontally(spring(dampingRatio = .86f, stiffness = 360f)) { if (forward) it else -it } +
-                    fadeIn(tween(120))
+                fadeIn(tween(140))
             } else {
                 slideInHorizontally(tween(280)) { -direction * it / 4 }
             }
@@ -261,9 +256,7 @@ fun NamuNavHost(
         popExitTransition = {
             val mainTransition = initialState.destination.isMainTab() && targetState.destination.isMainTab()
             if (mainTransition) {
-                val forward = (targetState.destination.mainTabIndex() - initialState.destination.mainTabIndex()) * direction > 0
-                slideOutHorizontally(spring(dampingRatio = .86f, stiffness = 360f)) { if (forward) -it / 8 else it / 8 } +
-                    fadeOut(tween(180))
+                fadeOut(tween(120))
             } else {
                 slideOutHorizontally(tween(280)) { direction * it }
             }
@@ -272,18 +265,20 @@ fun NamuNavHost(
         composable<HomeRoute> {
             HomeScreen(
                 onToggle = onToggle,
-                onOpenNodes = { navController.navigate(NodesRoute) },
                 onRestart = onRestart,
+                onOpenScan = { navController.navigate(ScanRoute) },
             )
         }
-        composable<ConfigRoute> {
-            ConfigScreen(
-                onOpenPanel = { navController.navigate(ConfigDetailRoute(it)) },
-                onOpenModules = { navController.navigate(ModulesRoute) },
+        composable<RoutingRoute> {
+            RoutingScreen(
+                onRestart = onRestart,
+                onOpenSection = { section, name -> navController.navigate(ConfigSectionRoute(section, name)) },
+                onOpenRaw = { name -> navController.navigate(QuickEditRoute(name)) },
             )
         }
-        composable<DataRoute> {
+        detail<DataRoute>(navController) {
             DataScreen(
+                embedded = true,
                 onOpenAnalytics = { navController.navigate(DataAnalyticsRoute(it)) },
                 onOpenDiagnostics = { navController.navigate(DiagnosticsRoute) },
                 onOpenMitmDetails = { navController.navigate(MitmRuntimeRoute) },
@@ -300,6 +295,10 @@ fun NamuNavHost(
             SettingsScreen(
                 onOpenMitm = { navController.navigate(MitmRoute) },
                 onOpenAdvanced = { navController.navigate(AdvancedSettingsRoute) },
+                onOpenData = { navController.navigate(DataRoute) },
+                onOpenConfig = {
+                    navController.navigate(ConfigDetailRoute(container.settings.activeProfile.value))
+                },
             )
         }
         detail<DiagnosticsRoute>(navController) {
@@ -310,12 +309,6 @@ fun NamuNavHost(
         }
         detail<AdvancedSettingsRoute>(navController) {
             AdvancedSettingsScreen(onRestart = onRestart)
-        }
-        detail<NodesRoute>(navController) {
-            NodesScreen(
-                onRestart = onRestart,
-                onBack = { navController.popBackStack() },
-            )
         }
         detail<LogsRoute>(navController) { logsEntry ->
             when (logsEntry.toRoute<LogsRoute>().kind) {
@@ -350,17 +343,24 @@ fun NamuNavHost(
             if (route.section == ConfigSection.General) {
                 DetailChrome(content)
             } else {
-                DetailDestination(entry, navController, content)
+                DetailDestination(
+                    entry,
+                    navController,
+                    right = if (route.section == ConfigSection.Sources) {
+                        { SyncRuleSourcesAction() }
+                    } else {
+                        null
+                    },
+                    content = content,
+                )
             }
         }
         composable<ModulesRoute> {
-            DetailChrome {
-                ModulesScreen(
-                    onRestart = onRestart,
-                    onOpenDetail = { navController.navigate(ModuleDetailRoute(it)) },
-                    onBack = { navController.popBackStack() },
-                )
-            }
+            ModulesScreen(
+                onRestart = onRestart,
+                onOpenDetail = { navController.navigate(ModuleDetailRoute(it)) },
+                onBack = null,
+            )
         }
         detail<ModuleDetailRoute>(navController) { detailEntry ->
             ModuleDetailScreen(
@@ -393,6 +393,7 @@ private inline fun <reified T : Any> NavGraphBuilder.detail(
 private fun DetailDestination(
     entry: NavBackStackEntry,
     navController: NavHostController,
+    right: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     DetailChrome {
@@ -404,13 +405,7 @@ private fun DetailDestination(
                         navController.popBackStack()
                     }
                 },
-                right = {
-                    if (entry.destination.matches(NodesRoute::class)) {
-                        NavIcon(Icons.Rounded.QrCodeScanner, "扫码导入节点") {
-                            navController.navigate(ScanRoute)
-                        }
-                    }
-                },
+                right = right ?: {},
             )
             Box(Modifier.weight(1f).fillMaxWidth()) { content() }
         }
@@ -427,7 +422,7 @@ private fun NavHostController.openMainTab(tab: MainTab) {
 
 private fun titleFor(destination: NavDestination?, entry: androidx.navigation.NavBackStackEntry?): String = when {
     destination.matches(HomeRoute::class) -> "南门 DNS"
-    destination.matches(ConfigRoute::class) -> "配置"
+    destination.matches(RoutingRoute::class) -> "配置"
     destination.matches(DataRoute::class) -> "数据"
     destination.matches(DataAnalyticsRoute::class) -> entry?.toRoute<DataAnalyticsRoute>()?.section?.title ?: "数据详情"
     destination.matches(ModulesRoute::class) -> "模块"
@@ -435,13 +430,16 @@ private fun titleFor(destination: NavDestination?, entry: androidx.navigation.Na
     destination.matches(SettingsRoute::class) -> "设置"
     destination.matches(AdvancedSettingsRoute::class) -> "高级设置"
     destination.matches(DiagnosticsRoute::class) -> "日志与诊断"
-    destination.matches(NodesRoute::class) -> "节点与订阅"
     destination.matches(LogsRoute::class) ->
         if (entry?.toRoute<LogsRoute>()?.kind == LogKind.Dns) "DNS 查询" else "运行日志"
     destination.matches(ConfigDetailRoute::class) -> entry?.toRoute<ConfigDetailRoute>()?.name ?: "配置"
     destination.matches(QuickEditRoute::class) -> "快速编辑"
     destination.matches(ConfigSectionRoute::class) -> entry?.toRoute<ConfigSectionRoute>()
-        ?.let { "${it.section.title} · ${it.name}" } ?: "配置"
+        ?.let {
+            // 规则/规则集全局共享，标题不带方案名。
+            if (it.section == ConfigSection.Rules || it.section == ConfigSection.Sources) it.section.title
+            else "${it.section.title} · ${it.name}"
+        } ?: "配置"
     destination.matches(MitmRoute::class) -> "MITM 管理"
     destination.matches(MitmRuntimeRoute::class) -> "MITM 运行详情"
     destination.matches(ScanRoute::class) -> "扫码导入"

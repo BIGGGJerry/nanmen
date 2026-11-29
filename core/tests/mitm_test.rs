@@ -786,7 +786,9 @@ async fn h2_binary_response_runs_binary_script() {
         scripts: vec![ScriptRuleConf {
             phase: "response".into(),
             pattern: r"/binary$".into(),
-            source: "const b = $response.body; $done({body: new Uint8Array([b[0] + 1, b[1], b[2]])});".into(),
+            source:
+                "const b = $response.body; $done({body: new Uint8Array([b[0] + 1, b[1], b[2]])});"
+                    .into(),
             binary_body_mode: true,
             ..Default::default()
         }],
@@ -796,7 +798,9 @@ async fn h2_binary_response_runs_binary_script() {
     let (_, tls) = start_h2_mitm(&ca_path, port, config).await;
     let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(connection);
-    let request = http::Request::get("https://grpc.test.local/binary").body(()).unwrap();
+    let request = http::Request::get("https://grpc.test.local/binary")
+        .body(())
+        .unwrap();
     let (response, _) = sender.send_request(request, true).unwrap();
     let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut body = response.await.unwrap().into_body();

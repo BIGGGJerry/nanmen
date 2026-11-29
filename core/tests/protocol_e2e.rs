@@ -32,6 +32,7 @@ fn node(kind: &str, port: u16) -> Node {
         ws_host: None,
         flow: None,
         udp: None,
+        ..Default::default()
     }
 }
 

@@ -8,7 +8,7 @@ use crate::strategy::{HealthRegistry, NoNodePolicy, StrategySet, Transport};
 use crate::udp::UdpMode;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{tcp, udp};
+use smoltcp::socket::{tcp, udp, AnySocket};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, IpProtocol, Ipv4Address,
@@ -101,7 +101,11 @@ impl Ctx {
         };
         match action {
             Action::Group(name) => {
-                let strategy = self.strategy.read().unwrap_or_else(|p| p.into_inner()).clone();
+                let strategy = self
+                    .strategy
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 match strategy.resolve_group_with_target(name, transport, &self.health, target) {
                     Ok(r) => {
                         let chain = r.chain.join(" → ");
@@ -127,7 +131,11 @@ impl Ctx {
                                 "策略组 {} 解析失败：{}；链：{}；回退 {}",
                                 name,
                                 e.message,
-                                if chain.is_empty() { "无".into() } else { chain },
+                                if chain.is_empty() {
+                                    "无".into()
+                                } else {
+                                    chain
+                                },
                                 label
                             ),
                         )
@@ -136,7 +144,20 @@ impl Ctx {
             }
             Action::Node(n) => (n.clone(), n.clone(), String::new(), "规则指定节点".into()),
             Action::Proxy => match self.selected_snapshot() {
-                Some(n) => (n.clone(), n, String::new(), "跟随当前选中节点".into()),
+                Some(id) => {
+                    let display = self
+                        .nodes_snapshot()
+                        .iter()
+                        .find(|node| node.node_id == id || node.name == id)
+                        .map(|node| node.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    (
+                        display.clone(),
+                        display,
+                        String::new(),
+                        "跟随当前选中节点".into(),
+                    )
+                }
                 None => (
                     "BLOCK".into(),
                     "BLOCK".into(),
@@ -150,8 +171,18 @@ impl Ctx {
                 format!("MISSING:{}", n),
                 format!("引用失效：{} 不存在，按 BLOCK 处理", n),
             ),
-            Action::Direct => ("DIRECT".into(), "DIRECT".into(), String::new(), "规则直连".into()),
-            Action::Block => ("BLOCK".into(), "BLOCK".into(), String::new(), "规则拦截".into()),
+            Action::Direct => (
+                "DIRECT".into(),
+                "DIRECT".into(),
+                String::new(),
+                "规则直连".into(),
+            ),
+            Action::Block => (
+                "BLOCK".into(),
+                "BLOCK".into(),
+                String::new(),
+                "规则拦截".into(),
+            ),
         }
     }
     pub fn strategy_snapshot(&self) -> Arc<StrategySet> {
@@ -210,6 +241,9 @@ const QUIC_PROBE_WAIT_MS: u64 = 2500;
 const QUIC_HANDSHAKE_WAIT_MS: u64 = 5000;
 /// 判定为 UDP 黑洞后的压制时长；到期会重新试探，避免网络恢复后一直走 TCP。
 const QUIC_BLACKHOLE_TTL_SECS: u64 = 600;
+/// ① UDP 首包嗅探域名按 flow 缓存的有效期：Initial 只出现在首包，
+/// 后续包靠缓存复用；空闲超过 TTL 的 flow 视为已结束。
+const UDP_SNIFF_TTL_SECS: u64 = 120;
 /// 直连拨号熔断：首次失败容忍（瞬时抖动），第 2 次连续失败起冷却 10s，
 /// 之后翻倍、封顶 60s。冷却期内同目标新连接直接 RST，不发 SYN 白等 2s。
 const DIAL_BREAKER_BASE_SECS: u64 = 10;
@@ -300,6 +334,18 @@ fn current_tid() -> i64 {
 /// 同一套降级机制（本机腿亚毫秒 RTT，128K 窗口不构成实际吞吐瓶颈）。
 const TCP_HALFOPEN_SMALL_TIER_AT: usize = 128;
 
+/// 半开连接可占用的大档名额预算。建连风暴（B 站回前台等）里先到的半开会把
+/// 128 个大档名额几乎占满（实测 124/128），真实下载反而拿不到大档、还被
+/// 连带降档。半开最多占 32 个大档，超出的一律小档入场；真实传输始终保有
+/// 96 个大档名额。内存上限仍由 BIG_TIER_IN_USE 全局守卫兜底。
+const TCP_HALFOPEN_BIG_TIER_MAX: usize = 32;
+
+/// 大档名额紧张时的半开快清时限：accept 后超过这么久仍未完成握手/首包判定
+/// 的半开直接回收。SNI 等待只有 60ms，正常连接早已离开 pending； linger 到
+/// 5s 的基本是客户端已放弃的预连/弃连。只在名额紧张（≥3/4）时启用，
+/// 名额宽裕时仍走 180s 超时，避免误杀正常慢首包连接。
+const TCP_HALFOPEN_REAP_SECS: u64 = 5;
+
 /// 无进展告警阈值：未确认队列既不缩短、上行字节也不增长持续这么久，
 /// 记一条 warn（ACK 丢失/重传黑洞/对端静默——零窗口告警覆盖不了这些）。
 /// 20s 远大于正常 RTO 退避的单轮间隔，又远早于 180s 判死，能在判死前留下证据。
@@ -358,11 +404,15 @@ const UDP_DST_BUF: usize = 64 * 1024;
 /// metadata 槽位必须跟缓冲容量匹配：槽位先耗尽会提前丢包，缓冲再大也没用。
 const UDP_META_SLOTS: usize = 256;
 /// 普通/DNS 动态目标统一上限：两张表共用同一预算，避免一边 1024、一边 256
-/// 各自都能长，合计无界。按 64K+64K 缓冲算，512 个目标容量上限约 64MiB
-/// （物理页懒提交，真实 RSS 随流量增长）。
-const MAX_UDP_TARGETS: usize = 512;
+/// 各自都能长，合计无界。按 64K+64K 收发缓冲算，256 个目标容量上限 32MiB
+/// （物理页懒提交，真实 RSS 随流量增长）；查找表也随之减半。
+/// 4.0：从 512/90s 收紧到 256/25s——诊断里 UDP 缓冲近 15MB 而绝大部分目标
+/// 早已静默，缩容同时降内存和遍历成本。
+const MAX_UDP_TARGETS: usize = 256;
 /// 空闲目标回收阈值；有活动会话的目标不按时间踢。
-const UDP_TARGET_IDLE_SECS: u64 = 90;
+/// 25s 覆盖 QUIC 心跳/保活间隔，静默更久的目标回收后由新绑定重建（generation 校验
+/// 保证迟到回包只会被丢弃并计入 dnsStaleReply，不会错投到复用槽位）。
+const UDP_TARGET_IDLE_SECS: u64 = 25;
 /// 每次动态绑定递增，DNS 异步回包前用它确认 socket 槽位没有被复用。
 static UDP_TARGET_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -417,6 +467,7 @@ struct TunTxToken {
     tx: Arc<Mutex<VecDeque<Vec<u8>>>>,
     pool: Arc<Mutex<Vec<Vec<u8>>>>,
     cap: usize,
+    pkt_cap: usize,
     stats: Arc<Stats>,
 }
 
@@ -481,12 +532,15 @@ impl TunDevice {
 
     /// 从池里取一个缓冲直接读 TUN；读满后 set_len，避免每包分配和清零。
     fn read_rx(&mut self, fd: RawFd) -> io::Result<Option<Vec<u8>>> {
-        let mut buf = pool_take(&self.rx_pool, MAX_TUN_PACKET, true);
+        // 缓冲容量随实际 MTU（+32 余量），不再写死 9216：1500 档每缓冲 1532 而非 9216。
+        // 上限仍夹在 MAX_TUN_PACKET，巨帧档不溢出；读长度与容量同值，杜绝越界写。
+        let pkt_cap = (self.mtu + 32).clamp(1532, MAX_TUN_PACKET);
+        let mut buf = pool_take(&self.rx_pool, pkt_cap, true);
         buf.clear();
-        if buf.capacity() < MAX_TUN_PACKET {
-            buf.reserve(MAX_TUN_PACKET - buf.capacity());
+        if buf.capacity() < pkt_cap {
+            buf.reserve(pkt_cap - buf.capacity());
         }
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, MAX_TUN_PACKET) };
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, pkt_cap) };
         if n < 0 {
             let err = io::Error::last_os_error();
             pool_put(&self.rx_pool, buf);
@@ -544,6 +598,7 @@ impl Device for TunDevice {
                 tx: self.tx.clone(),
                 pool: self.tx_pool.clone(),
                 cap: self.queue_cap,
+                pkt_cap: (self.mtu + 32).clamp(1532, MAX_TUN_PACKET),
                 stats: self.stats.clone(),
             },
         ))
@@ -568,6 +623,7 @@ impl Device for TunDevice {
             tx: self.tx.clone(),
             pool: self.tx_pool.clone(),
             cap: self.queue_cap,
+            pkt_cap: (self.mtu + 32).clamp(1532, MAX_TUN_PACKET),
             stats: self.stats.clone(),
         })
     }
@@ -618,7 +674,7 @@ impl TxToken for TunTxToken {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = pool_take(&self.pool, len.max(MAX_TUN_PACKET), false);
+        let mut buf = pool_take(&self.pool, len.max(self.pkt_cap), false);
         buf.clear();
         buf.resize(len, 0);
         let r = f(&mut buf);
@@ -1008,11 +1064,7 @@ fn dial_breaker_sweep(fails: &mut DialFails) {
     let stale = Duration::from_secs(300);
     fails.ip_fails.retain(|_, st| {
         st.ports.retain(|_, t| t.elapsed() < stale);
-        !st.ports.is_empty()
-            || st
-                .until
-                .map(|u| u.elapsed() < stale)
-                .unwrap_or(false)
+        !st.ports.is_empty() || st.until.map(|u| u.elapsed() < stale).unwrap_or(false)
     });
 }
 
@@ -1098,8 +1150,7 @@ fn udp_target_idle(
     if s.can_recv() || !s.can_send() {
         return false;
     }
-    !require_idle
-        || now.duration_since(target.last) >= Duration::from_secs(UDP_TARGET_IDLE_SECS)
+    !require_idle || now.duration_since(target.last) >= Duration::from_secs(UDP_TARGET_IDLE_SECS)
 }
 
 /// 普通目标与 DNS 动态目标共用一个预算；满时优先淘汰最久空闲、无活动会话的 socket。
@@ -1161,7 +1212,11 @@ fn ensure_udp_target(
     is_dns: bool,
 ) -> Option<SocketHandle> {
     let key = (addr, port);
-    if let Some(t) = if is_dns { dns.get(&key) } else { normal.get(&key) } {
+    if let Some(t) = if is_dns {
+        dns.get(&key)
+    } else {
+        normal.get(&key)
+    } {
         return Some(t.handle);
     }
     if normal.len() + dns.len() >= MAX_UDP_TARGETS
@@ -1401,11 +1456,52 @@ fn udp_payload(pkt: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// 半开强制小档判据：半开堆积达到阈值「且」大档名额已用掉一半以上才触发。
-/// 名额充足时即使半开偏高也不降级——真实传输（测速/视频多开）不该被误伤；
-/// 内存上限始终由 BIG_TIER_IN_USE 名额守卫兜底，与是否半开降级无关。
-fn half_open_downgrade(half_open: usize, big_used: usize) -> bool {
-    half_open >= TCP_HALFOPEN_SMALL_TIER_AT && big_used >= TCP_BUFFER_HIGH_TIER_MAX / 2
+/// 半开强制小档判据：半开堆积达到阈值「且」大档名额被**真实传输**用掉一半
+/// 以上才触发。real_big_used = BIG_TIER_IN_USE - 半开占用的大档数：半开自己
+/// 堆得再多也不该把真实连接降档（风暴隔离）；名额充足时即使半开偏高也不降级
+/// ——测速/视频多开不该被误伤。内存上限始终由 BIG_TIER_IN_USE 守卫兜底。
+fn half_open_downgrade(half_open: usize, real_big_used: usize) -> bool {
+    half_open >= TCP_HALFOPEN_SMALL_TIER_AT && real_big_used >= TCP_BUFFER_HIGH_TIER_MAX / 2
+}
+
+/// 半开当前占用的大档名额数。入场判定与诊断采样共用同一口径：
+/// 按 recv 容量判档（大档 512K / 小档 128K），不另设计数器。
+/// 入场时实时计算（而非读 500ms 前的采样），否则风暴前半秒预算形同虚设。
+fn half_open_big_count(
+    sockets: &SocketSet<'_>,
+    pending: &[(IpAddress, u16, SocketHandle, Instant)],
+) -> usize {
+    // 两部分都要算，缺一段就会超发名额：
+    // ①还在握手的（Listen / SynReceived）—— 旧口径完全看不到，同批次新建的
+    //   listener 要等握手完成才进 pending，突发时在空窗里连续超发；
+    // ②已握手完成、等应用 accept 的（pending_accept 里）。
+    // 已被 accept 的真实连接不计：它们状态是 Established 且不在 pending 里。
+    // 去重：握手完成的 socket 在 poll 后仍是 SynReceived/Listen 时可能同时出现在
+    // pending 与 sockets 遍历里，按 handle 只算一次，否则 16 个真实连接能把 32 个
+    // 大档名额占满、触发本不该发生的降档。
+    let mut counted: Vec<SocketHandle> = Vec::with_capacity(pending.len());
+    let mut total = 0usize;
+    for (_, _, h, _) in pending {
+        if sockets.get::<tcp::Socket>(*h).recv_capacity() == TCP_SOCKET_BUFFER {
+            counted.push(*h);
+            total += 1;
+        }
+    }
+    for (handle, s) in sockets.iter() {
+        let Some(tcp) = tcp::Socket::downcast(s) else {
+            continue;
+        };
+        if !matches!(tcp.state(), tcp::State::Listen | tcp::State::SynReceived)
+            || tcp.recv_capacity() != TCP_SOCKET_BUFFER
+        {
+            continue;
+        }
+        if counted.contains(&handle) {
+            continue;
+        }
+        total += 1;
+    }
+    total
 }
 
 fn add_listener(
@@ -1414,13 +1510,17 @@ fn add_listener(
     port: u16,
     stats: &crate::stats::Stats,
     half_open: usize,
+    half_open_big: usize,
 ) -> Option<SocketHandle> {
     let (buf_bytes, tier_denied) = next_tcp_buffer_bytes();
-    // 半开堆积「且」大档名额已吃紧才强制小档。只看半开数会把正常并发突发
-    // （测速/视频多开）里的真实传输也压成 128K，单流窗口被腰斩；名额充足时
-    // 内存本就有 BIG_TIER_IN_USE 上限兜底，无需再牺牲吞吐。
-    let half_open_forced =
-        half_open_downgrade(half_open, BIG_TIER_IN_USE.load(Ordering::Relaxed));
+    // 半开大档预算：超出 32 个的半开一律小档入场，把大档留给真实传输。
+    // 超预算小档同样计入 tcp_halfopen_downgrade（口径变更后该计数上涨是预期）。
+    let over_budget = half_open_big >= TCP_HALFOPEN_BIG_TIER_MAX;
+    // 堆积降档只看真实传输占用：半开自己占的大档不算在内。
+    let real_big_used = BIG_TIER_IN_USE
+        .load(Ordering::Relaxed)
+        .saturating_sub(half_open_big);
+    let half_open_forced = over_budget || half_open_downgrade(half_open, real_big_used);
     let downgraded = tier_denied || half_open_forced;
     let buf_bytes = if half_open_forced {
         TCP_SOCKET_BUFFER_MIN
@@ -1431,9 +1531,7 @@ fn add_listener(
         stats.tcp_buffer_denied.fetch_add(1, Ordering::Relaxed);
     }
     if half_open_forced {
-        stats
-            .tcp_halfopen_downgrade
-            .fetch_add(1, Ordering::Relaxed);
+        stats.tcp_halfopen_downgrade.fetch_add(1, Ordering::Relaxed);
     }
     // 缓冲：大档 recv/tx 同 512K（tx 吸收 ACK 回填的调度尖刺），
     // 降级档双向同 128K。
@@ -1517,7 +1615,7 @@ fn spawn_udp_client(
 fn selected_node(ctx: &Ctx) -> Option<Node> {
     let nodes = ctx.nodes_snapshot();
     if let Some(name) = ctx.selected_snapshot() {
-        if let Some(n) = nodes.iter().find(|n| n.name == name) {
+        if let Some(n) = nodes.iter().find(|n| n.node_id == name || n.name == name) {
             return Some(n.clone());
         }
     }
@@ -1560,6 +1658,8 @@ fn udp_mode(ctx: &Ctx, action: &Action) -> UdpMode {
         "socks5" => UdpMode::Socks5(node),
         "trojan" => UdpMode::Trojan(node),
         "vless" => UdpMode::Vless(node),
+        "tuic" => UdpMode::Tuic(node),
+        "hysteria2" | "hy2" => UdpMode::Hysteria2(node),
         other => UdpMode::Unsupported(format!("{} 节点暂不支持 UDP", other)),
     }
 }
@@ -1570,10 +1670,35 @@ fn decide_action_uid(
     domain: Option<&str>,
     ip: IpAddr,
     port: u16,
+    source_port: Option<u16>,
     kind: ConnKind,
     uid: Option<u32>,
 ) -> Action {
-    decide_detail_for(ctx, domain, ip, port, kind, uid, false, None).0
+    decide_detail_for(ctx, domain, ip, port, source_port, kind, uid, false, None).0
+}
+
+fn connection_filter_overlay(
+    action: Action,
+    detail: String,
+    has_explicit_route: bool,
+    domain: Option<&str>,
+    filter: &Arc<crate::engine::FilterEngine>,
+) -> (Action, String, Option<crate::hits::RuleIdentity>) {
+    if matches!(action, Action::Block) || has_explicit_route {
+        return (action, detail, None);
+    }
+    let Some(host) = domain else {
+        return (action, detail, None);
+    };
+    let filtered = filter.match_detail(host);
+    if !filtered.is_block() {
+        return (action, detail, None);
+    }
+    (
+        Action::Block,
+        format!("模块/DNS 过滤在连接层拦截：{} → REJECT", host),
+        Some(filtered.meta.identity()),
+    )
 }
 
 /// 同 decide_action_uid，额外返回「为什么这么判」的可读说明，供连接列表展示。
@@ -1583,6 +1708,7 @@ fn decide_detail_for(
     domain: Option<&str>,
     ip: IpAddr,
     port: u16,
+    source_port: Option<u16>,
     kind: ConnKind,
     uid: Option<u32>,
     sniffed_domain: bool,
@@ -1595,6 +1721,7 @@ fn decide_detail_for(
         return (Action::Block, "DoT(853) 已阻断".to_string());
     }
     let mut detail: String;
+    let mut matched_identity = None;
     let mut action = match ctx.mode().as_str() {
         "global" => {
             detail = "全局模式：全部流量走节点".to_string();
@@ -1609,13 +1736,19 @@ fn decide_detail_for(
                 .rules
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
-                .decide_input_attributed_with_sources(&crate::engine::MatchInput {
-                    domain,
-                    ip,
-                    port,
-                    kind,
-                    uid,
-                }, sniffed_domain, base_domain);
+                .decide_input_attributed_with_sources(
+                    &crate::engine::MatchInput {
+                        domain,
+                        ip,
+                        port,
+                        source_port,
+                        kind,
+                        uid,
+                    },
+                    sniffed_domain,
+                    base_domain,
+                );
+            matched_identity = identity.clone();
             if let Some(meta) = identity {
                 let host = domain
                     .map(|d| d.to_string())
@@ -1631,6 +1764,23 @@ fn decide_detail_for(
             a
         }
     };
+    // DNS/模块过滤与连接路由取并集，但显式本地/模块路由优先。
+    // 这样 HTTPDNS、缓存 IP 后经 SNI/Host 找回域名的连接仍能被 REJECT，
+    // 同时一条明确的 DIRECT 白名单不会被另一份 DNS 黑名单反向覆盖。
+    let (merged_action, merged_detail, filter_identity) = connection_filter_overlay(
+        action,
+        detail,
+        matched_identity.is_some(),
+        domain,
+        &ctx.filter,
+    );
+    action = merged_action;
+    detail = merged_detail;
+    if let Some(identity) = filter_identity {
+        if let Some(host) = domain {
+            ctx.stats.hits.record_hit(&identity, host, "block");
+        }
+    }
     // 策略组只在规则/最终策略真正引用它时展开；global 模式仍走当前选中节点。
     if let Action::Group(name) = action.clone() {
         let target = format!(
@@ -1964,7 +2114,9 @@ fn dispatch_udp_dns(
         while let Ok((payload, meta)) = socket.recv() {
             received = true;
             let Ok(slot) = slots.clone().try_acquire_owned() else {
-                ctx.stats.dns_overload_dropped.fetch_add(1, Ordering::Relaxed);
+                ctx.stats
+                    .dns_overload_dropped
+                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             let query = payload.to_vec();
@@ -2152,6 +2304,9 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
     let mut quic_probe: HashMap<(IpAddress, u16), (Instant, Instant, bool)> = HashMap::new();
     // 判为 UDP 黑洞的目标 + 判定时刻；冷却按 (IP, port)，有效期 10 分钟。
     let mut quic_blackhole: HashMap<(IpAddress, u16), Instant> = HashMap::new();
+    // ① (src, dst) flow → 首包嗅探域名 + 时刻；QUIC Initial 只在首包，后续包复用。
+    let mut udp_sniff_hosts: HashMap<(IpAddress, u16, IpAddress, u16), (String, Instant)> =
+        HashMap::new();
     let mut pending_accept: Vec<(IpAddress, u16, SocketHandle, Instant)> = Vec::new();
     let mut conns: Vec<TcpConn> = Vec::new();
     // 判别仪表节拍：每 500ms 扫一次连接队列水位。
@@ -2217,8 +2372,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         let wall = t0.elapsed();
                         if wall >= Duration::from_secs(1) {
                             let wall_us = (wall.as_micros() as u64).max(1);
-                            let pct =
-                                (cpu1.saturating_sub(cpu0) / 1_000 * 100 / wall_us).min(100);
+                            let pct = (cpu1.saturating_sub(cpu0) / 1_000 * 100 / wall_us).min(100);
                             ctx.stats.loop_thread_cpu_pct.store(pct, Ordering::Relaxed);
                             cpu_pct_base = Some((tid, cpu1, Instant::now()));
                         }
@@ -2345,18 +2499,20 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             let handle = match reuse {
                                 Some(h) => Some(h),
                                 None => {
+                                    let hob = half_open_big_count(&sockets, &pending_accept);
                                     add_listener(
                                         &mut sockets,
                                         addr,
                                         port,
                                         &ctx.stats,
                                         pending_accept.len(),
+                                        hob,
                                     )
-                                    .map(|h| {
-                                        listeners.entry(key).or_default().push((h, Instant::now()));
-                                        h
-                                    })
                                 }
+                                .map(|h| {
+                                    listeners.entry(key).or_default().push((h, Instant::now()));
+                                    h
+                                }),
                             };
                             if let Some(h) = handle {
                                 claimed.insert(h);
@@ -2386,36 +2542,65 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                     .lock()
                                     .ok()
                                     .and_then(|m| m.lookup_confident(IpAddr::from(dst.addr)));
-                                if dst.port == 443 {
-                                    let host = udp_payload(&pkt)
-                                        .and_then(crate::quic::initial_sni)
-                                        .or_else(|| domain.clone());
-                                    let uid = ctx.uid_map.read().ok().and_then(|m| {
-                                        m.lookup_flow(
-                                            IpAddr::from(src.addr),
-                                            src.port,
-                                            IpAddr::from(dst.addr),
-                                            dst.port,
-                                        )
+                                // ① QUIC 嗅探进 UDP 分流：全端口首包解析 Initial SNI 并按 flow 缓存，
+                                // 分流优先嗅探域名、DNS 反查兜底，与 TCP 的 SNI 口径一致。
+                                let flow_key = (src.addr, src.port, dst.addr, dst.port);
+                                let parsed = udp_payload(&pkt).and_then(crate::quic::initial_sni);
+                                if let Some(host) = parsed.clone() {
+                                    ctx.stats.udp_sniff_hits.fetch_add(1, Ordering::Relaxed);
+                                    udp_sniff_hosts.insert(flow_key, (host, Instant::now()));
+                                }
+                                if udp_sniff_hosts.len() > 4096 {
+                                    udp_sniff_hosts.retain(|_, (_, at)| {
+                                        at.elapsed() < Duration::from_secs(UDP_SNIFF_TTL_SECS)
                                     });
-                                    if host
-                                        .as_deref()
-                                        .is_some_and(|host| ctx.mitm().should_mitm_uid(host, uid))
-                                    {
-                                        ctx.stats.mitm_quic_blocked.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
+                                }
+                                let sniffed = parsed.or_else(|| {
+                                    udp_sniff_hosts.get(&flow_key).and_then(|(host, at)| {
+                                        (at.elapsed() < Duration::from_secs(UDP_SNIFF_TTL_SECS))
+                                            .then(|| host.clone())
+                                    })
+                                });
+                                let route_domain = sniffed.clone().or_else(|| domain.clone());
+                                let uid = ctx.uid_map.read().ok().and_then(|m| {
+                                    m.lookup_flow(
+                                        IpAddr::from(src.addr),
+                                        src.port,
+                                        IpAddr::from(dst.addr),
+                                        dst.port,
+                                    )
+                                });
+                                // MITM 降级判定：443 保留反查兜底；其他端口只信真 QUIC 嗅探，
+                                // 避免误拦恰好有反查域名的非 QUIC UDP。
+                                let mitm_host = if dst.port == 443 {
+                                    route_domain.clone()
+                                } else {
+                                    sniffed.clone()
+                                };
+                                if mitm_host
+                                    .as_deref()
+                                    .is_some_and(|host| ctx.mitm().should_mitm_uid(host, uid))
+                                {
+                                    ctx.stats.mitm_quic_blocked.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                if sniffed.is_some() {
+                                    ctx.stats.udp_sniff_routed.fetch_add(1, Ordering::Relaxed);
                                 }
                                 let decision_guard =
                                     ctx.decision.read().unwrap_or_else(|p| p.into_inner());
-                                let action = decide_action_uid(
+                                let action = decide_detail_for(
                                     &ctx,
-                                    domain.as_deref(),
+                                    route_domain.as_deref(),
                                     IpAddr::from(dst.addr),
                                     dst.port,
+                                    Some(src.port),
                                     ConnKind::Udp,
-                                    None,
-                                );
+                                    uid,
+                                    sniffed.is_some(),
+                                    domain.as_deref(),
+                                )
+                                .0;
                                 let mode = udp_mode(&ctx, &action);
                                 drop(decision_guard);
                                 // QUIC 假活回落：这个目标已被判为 UDP 黑洞时，直接吞掉 QUIC
@@ -2550,7 +2735,27 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
 
         // 新连接建立
         let mut still_pending = Vec::new();
+        let tier_tight =
+            BIG_TIER_IN_USE.load(Ordering::Relaxed) >= TCP_BUFFER_HIGH_TIER_MAX * 3 / 4;
         for (addr, port, handle, accepted_at) in pending_accept.into_iter() {
+            // 大档名额紧张（≥96/128）时快清陈旧半开：SNI 等待只有 60ms，
+            // linger 到 5s 仍未完成握手/首包判定的基本是客户端已放弃的预连/弃连，
+            // 回收它们把大档名额还给真实传输。名额宽裕时不动，仍走 180s 超时，
+            // 避免误杀正常慢首包连接（修一个风暴引入另一个偶发断连）。
+            if tier_tight && accepted_at.elapsed() >= Duration::from_secs(TCP_HALFOPEN_REAP_SECS) {
+                logging::info(
+                    "tun",
+                    format!(
+                        "大档名额紧张，快清 {}s 无首包的半开连接 {}:{}",
+                        TCP_HALFOPEN_REAP_SECS,
+                        IpAddr::from(addr),
+                        port
+                    ),
+                );
+                release_tcp_socket(&mut sockets, handle);
+                ctx.stats.tcp_halfopen_reaped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let state = sockets.get::<tcp::Socket>(handle).state();
             match state {
                 tcp::State::Established => {
@@ -2624,13 +2829,16 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         .lock()
                         .ok()
                         .and_then(|m| m.lookup(local_ip));
+                    let has_dns_domain = domain.is_some();
                     let dns_conn = port == 53 && ctx.dns().hijack_enabled();
                     let mut sni: Option<String> = None;
+                    let mut sniff_attempted = false;
                     // 443 不能只信 DNS 反向映射：CDN 共用 IP 时反向域名可能属于
                     // 另一个站点。优先从本次 ClientHello 读取 SNI；读不到就不 MITM，
                     // 由上层透明转发，避免签出与 SNI 不匹配的叶子证书。
-                    if ctx.sniff() && !dns_conn && (domain.is_none() || port == 443) {
-                        // 443 也要短暂等待首包：反向映射可能属于 CDN 共用 IP 的另一个站点。
+                    if ctx.sniff() && !dns_conn {
+                        sniff_attempted = true;
+                        // 全端口读取首包；只有确有可能得到域名时才进入有限等待。
                         // 最多等 SNI_WAIT_MS，避免 Server-first 协议被长时间卡住。
                         let mut first = [0u8; 2048];
                         let n = sockets
@@ -2647,6 +2855,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             }
                         }
                         let may_be_tls = n > 0 && first[0] == 0x16;
+                        let may_be_http = n > 0 && crate::sniff::looks_like_http(&first[..n]);
                         // 反向映射已有域名、且 MITM 不可能命中时不再等首包：
                         // 延迟探测类连接连上后不发数据，等待只会凭空加延迟。
                         // （MITM 可能命中时仍必须等 SNI，避免签错证书。）
@@ -2654,26 +2863,41 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             .as_deref()
                             .map(|d| ctx.mitm().should_mitm_uid(d, client_uid))
                             .unwrap_or(true);
-                        if (domain.is_none() || (port == 443 && sni.is_none()))
+                        if (domain.is_none() || sni.is_none())
                             && accepted_at.elapsed() < Duration::from_millis(SNI_WAIT_MS)
-                            && (n == 0 || may_be_tls)
+                            && (n == 0 || may_be_tls || may_be_http)
                             && (domain.is_none() || mitm_maybe)
                         {
                             still_pending.push((addr, port, handle, accepted_at));
                             continue;
                         }
-                        if let Some(d) = domain.as_deref() {
-                            if let Ok(mut rev) = ctx
-                                .dns
-                                .read()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .reverse
-                                .lock()
-                            {
-                                rev.insert(local_ip, d, 120);
-                            }
+                        // 嗅探结果仅属于当前连接。写回 DNS 反查会让下一条
+                        // 同 IP 连接误把嗅探名当成原始域名。
+                        if let Some(d) = sni.as_deref() {
                             logging::info("sniff", format!("{}:{} -> {}", local_ip, port, d));
                         }
+                    }
+                    if sniff_attempted {
+                        let elapsed = accepted_at.elapsed();
+                        let timed_out =
+                            sni.is_none() && elapsed >= Duration::from_millis(SNI_WAIT_MS);
+                        // ⑦ 验收钩子：超时且客户端零字节 = server-first 协议被白等满预算，
+                        // 真机对比改动前后首字节延迟/失败率时用它定位受影响连接数。
+                        if timed_out {
+                            let mut probe = [0u8; 1];
+                            let n = sockets
+                                .get_mut::<tcp::Socket>(handle)
+                                .peek_slice(&mut probe)
+                                .unwrap_or(0);
+                            if n == 0 {
+                                ctx.stats.sniff_server_first.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        ctx.stats.record_sniff(
+                            elapsed.as_micros() as u64,
+                            sni.is_some(),
+                            timed_out,
+                        );
                     }
                     // HTTP 连通性探测本地代答：系统/ROM 的 generate_204 等探测
                     // 直接回 204/Success，让 VPN 网络立即通过「已验证」，
@@ -2757,10 +2981,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             route_domain.as_deref(),
                             local_ip,
                             port,
+                            remote.map(|endpoint| endpoint.port),
                             ConnKind::Tcp,
                             client_uid,
                             sni.is_some(),
-                            domain.as_deref(),
+                            domain.as_deref().filter(|_| has_dns_domain),
                         )
                     };
                     let conn_id = ctx.stats.new_conn_id();
@@ -2797,8 +3022,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             let now = Instant::now();
                             let key_hit = dial_breaker_active(&br, &key, now);
                             // IP 级只在 key 级没命中时单独计数，避免同一连接算两次
-                            let ip_hit =
-                                !key_hit && ip_breaker_armed(&br, local_ip, port, now);
+                            let ip_hit = !key_hit && ip_breaker_armed(&br, local_ip, port, now);
                             (key_hit, ip_hit)
                         };
                         if key_hit || ip_hit {
@@ -2829,12 +3053,12 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 send_stall_logged: false,
                                 rate_prev_up: 0,
                                 rate_prev_down: 0,
-                                    rate_last: Instant::now(),
-                                    stall_prev_sq: 0,
-                                    stall_prev_up: 0,
-                                    stall_prev_down: 0,
-                                    stall_progress_at: Instant::now(),
-                                    stall_logged: false,
+                                rate_last: Instant::now(),
+                                stall_prev_sq: 0,
+                                stall_prev_up: 0,
+                                stall_prev_down: 0,
+                                stall_progress_at: Instant::now(),
+                                stall_logged: false,
                             });
                             ctx.stats.active_conns.fetch_add(1, Ordering::Relaxed);
                             ctx.stats.total_conns.fetch_add(1, Ordering::Relaxed);
@@ -2962,12 +3186,12 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             send_stall_logged: false,
                             rate_prev_up: 0,
                             rate_prev_down: 0,
-                                    rate_last: Instant::now(),
-                                    stall_prev_sq: 0,
-                                    stall_prev_up: 0,
-                                    stall_prev_down: 0,
-                                    stall_progress_at: Instant::now(),
-                                    stall_logged: false,
+                            rate_last: Instant::now(),
+                            stall_prev_sq: 0,
+                            stall_prev_up: 0,
+                            stall_prev_down: 0,
+                            stall_progress_at: Instant::now(),
+                            stall_logged: false,
                         });
                         ctx.stats.active_conns.fetch_add(1, Ordering::Relaxed);
                         ctx.stats.total_conns.fetch_add(1, Ordering::Relaxed);
@@ -3005,12 +3229,12 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             send_stall_logged: false,
                             rate_prev_up: 0,
                             rate_prev_down: 0,
-                                    rate_last: Instant::now(),
-                                    stall_prev_sq: 0,
-                                    stall_prev_up: 0,
-                                    stall_prev_down: 0,
-                                    stall_progress_at: Instant::now(),
-                                    stall_logged: false,
+                            rate_last: Instant::now(),
+                            stall_prev_sq: 0,
+                            stall_prev_up: 0,
+                            stall_prev_down: 0,
+                            stall_progress_at: Instant::now(),
+                            stall_logged: false,
                         });
                         ctx.stats.active_conns.fetch_add(1, Ordering::Relaxed);
                         ctx.stats.total_conns.fetch_add(1, Ordering::Relaxed);
@@ -3066,9 +3290,8 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 Ok(stream) => {
                                     // 直连成功即清除冷却计数：路径恢复后不该继续被熔断。
                                     if matches!(health_action, Action::Direct) {
-                                        let mut br = dial_fails2
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner());
+                                        let mut br =
+                                            dial_fails2.lock().unwrap_or_else(|p| p.into_inner());
                                         dial_breaker_clear(&mut br, &breaker_key);
                                         ip_breaker_clear(&mut br, local_ip, port);
                                     }
@@ -3086,7 +3309,8 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                                 .unwrap_or_else(|p| p.into_inner());
                                             let healed =
                                                 dial_breaker_record(&mut br, breaker_key, now);
-                                            let armed = ip_breaker_record(&mut br, local_ip, port, now);
+                                            let armed =
+                                                ip_breaker_record(&mut br, local_ip, port, now);
                                             (healed, armed)
                                         };
                                         if healed {
@@ -3160,12 +3384,12 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             send_stall_logged: false,
                             rate_prev_up: 0,
                             rate_prev_down: 0,
-                                    rate_last: Instant::now(),
-                                    stall_prev_sq: 0,
-                                    stall_prev_up: 0,
-                                    stall_prev_down: 0,
-                                    stall_progress_at: Instant::now(),
-                                    stall_logged: false,
+                            rate_last: Instant::now(),
+                            stall_prev_sq: 0,
+                            stall_prev_up: 0,
+                            stall_prev_down: 0,
+                            stall_progress_at: Instant::now(),
+                            stall_logged: false,
                         });
                         ctx.stats.active_conns.fetch_add(1, Ordering::Relaxed);
                         ctx.stats.total_conns.fetch_add(1, Ordering::Relaxed);
@@ -3433,14 +3657,8 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 conn.stall_prev_down = down_now;
             }
             // B4 观测：半开连接（已 accept、还没完成首包判定）当前占用的
-            // 大档名额数。大档全局上限 128，这个数直接回答「探测/风暴流量
-            // 是否挤占真实连接的大档配额」，是入场分档阈值的调参依据。
-            let half_open_big = pending_accept
-                .iter()
-                .filter(|(_, _, h, _)| {
-                    sockets.get::<tcp::Socket>(*h).recv_capacity() == TCP_SOCKET_BUFFER
-                })
-                .count();
+            // 大档名额数。与入场预算判定共用 half_open_big_count 同一口径。
+            let half_open_big = half_open_big_count(&sockets, &pending_accept);
             ctx.stats
                 .tcp_halfopen_big_tier
                 .store(half_open_big as u64, Ordering::Relaxed);
@@ -3663,8 +3881,32 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         // 定期回收闲置监听器 / UDP 会话，避免长期运行累积 socket
         if last_sweep.elapsed() >= Duration::from_secs(10) {
             // 熔断表清陈旧：冷却结束超过 5 分钟且无新失败的条目丢弃，
-            // 保留近期条目以便再次失败时继续升级冷却。
-            dial_breaker_sweep(&mut dial_fails.lock().unwrap_or_else(|p| p.into_inner()));
+            // 保留近期条目以便再次失败时继续升级冷却；顺带把 IP 级记账的
+            // 当前规模导出到诊断——抑制计数只有在「后续拨号真的命中冷却」
+            // 时才递增，正在冷却但没人再拨也能是 0 次，光看次数分不清
+            // 「没触发」和「没记录」。
+            {
+                let mut br = dial_fails.lock().unwrap_or_else(|p| p.into_inner());
+                dial_breaker_sweep(&mut br);
+                let window = Duration::from_secs(IP_BREAKER_WINDOW_SECS);
+                let now_b = Instant::now();
+                let tracked = br
+                    .ip_fails
+                    .values()
+                    .filter(|st| st.ports.values().any(|t| now_b.saturating_duration_since(*t) <= window))
+                    .count();
+                let cooling = br
+                    .ip_fails
+                    .values()
+                    .filter(|st| st.until.map(|u| now_b < u).unwrap_or(false))
+                    .count();
+                ctx.stats
+                    .dial_breaker_ips_tracked
+                    .store(tracked as i64, Ordering::Relaxed);
+                ctx.stats
+                    .dial_breaker_ips_cooling
+                    .store(cooling as i64, Ordering::Relaxed);
+            }
             last_sweep = Instant::now();
             let now_i = Instant::now();
 
@@ -3726,6 +3968,10 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             // 必须放在 QUIC 开关之外——否则关掉 QUIC 回落，这个仪表就冻住了。
             ctx.stats.big_tier_in_use.store(
                 BIG_TIER_IN_USE.load(Ordering::Relaxed) as i64,
+                Ordering::Relaxed,
+            );
+            ctx.stats.tcp_sockets.store(
+                TCP_SOCKETS.load(Ordering::Relaxed) as i64,
                 Ordering::Relaxed,
             );
 
@@ -4094,6 +4340,26 @@ mod tests {
     }
 
     #[test]
+    fn half_open_big_budget_isolates_storm() {
+        // 半开大档预算必须给真实传输留足名额：预算 < 全局上限的一半，
+        // 这样即使半开占满预算，真实传输仍有 >64 个大档可用，不会触发堆积降档。
+        assert!(TCP_HALFOPEN_BIG_TIER_MAX < TCP_BUFFER_HIGH_TIER_MAX / 2);
+        assert!(TCP_HALFOPEN_BIG_TIER_MAX > 0);
+        // 风暴场景：124 条半开全占大档（旧行为），真实占用 = 128-124 = 4，
+        // 改口径后不应触发对真实连接的降档（旧口径 big_used=124 会误触发）。
+        assert!(!half_open_downgrade(124, 128usize.saturating_sub(124)));
+        // 真实传输确实吃紧（半开 0、真实占 64）仍要降档保护内存。
+        assert!(half_open_downgrade(
+            TCP_HALFOPEN_SMALL_TIER_AT,
+            TCP_BUFFER_HIGH_TIER_MAX / 2
+        ));
+        // 快清时限远大于 SNI 等待（正常连接 60ms 内离开 pending），
+        // 又远小于 180s 判死，只在名额紧张时启用。
+        assert!(TCP_HALFOPEN_REAP_SECS * 1000 > SNI_WAIT_MS);
+        assert!(TCP_HALFOPEN_REAP_SECS < TCP_DEAD_TIMEOUT_SECS);
+    }
+
+    #[test]
     fn unacked_progress_judgement() {
         // B6：空队列 / 队列缩短 / 上行增长 / 下行增长任一成立即有进展。
         assert!(unacked_progressed(0, 0, 100, 100, 100, 100));
@@ -4235,12 +4501,12 @@ mod tests {
             send_stall_logged: false,
             rate_prev_up: 0,
             rate_prev_down: 0,
-                                    rate_last: Instant::now(),
-                                    stall_prev_sq: 0,
-                                    stall_prev_up: 0,
-                                    stall_prev_down: 0,
-                                    stall_progress_at: Instant::now(),
-                                    stall_logged: false,
+            rate_last: Instant::now(),
+            stall_prev_sq: 0,
+            stall_prev_up: 0,
+            stall_prev_down: 0,
+            stall_progress_at: Instant::now(),
+            stall_logged: false,
         };
         // 灌 2.24MB（140×16K），超过 2MB 上限；单轮最多搬 RELAY_DRAIN_BURST 块，
         // 循环搬到滞回暂停为止。
@@ -4248,7 +4514,8 @@ mod tests {
             stx.send(vec![7u8; 16384]).await.unwrap();
         }
         let mut moved = false;
-        while drain_relay_to_pending(&mut conn, &mut usize::MAX) {
+        let mut budget = usize::MAX;
+        while drain_relay_to_pending(&mut conn, &mut budget) {
             moved = true;
         }
         assert!(moved);
@@ -4264,19 +4531,19 @@ mod tests {
                 .is_ok()
         );
         // 暂停期间继续搬运无效：通道里还有数据但 pending 未到低水位。
-        assert!(!drain_relay_to_pending(&mut conn, &mut usize::MAX));
+        assert!(!drain_relay_to_pending(&mut conn, &mut budget));
         // 滞回：只排空到 1.5MB（高于 1MB 恢复水位）不得恢复搬运，
         // 单阈值实现会在这里立刻恢复→门槛处振荡。
         while conn.pending_bytes > 1_500_000 {
             let f = conn.pending.pop_front().unwrap();
             conn.pending_bytes -= f.len();
         }
-        assert!(!drain_relay_to_pending(&mut conn, &mut usize::MAX));
+        assert!(!drain_relay_to_pending(&mut conn, &mut budget));
         assert!(conn.relay_paused);
         // 模拟发送 loop 把 pending 写进 smoltcp 排空到低水位以下，下一轮恢复搬运。
         conn.pending.clear();
         conn.pending_bytes = 0;
-        assert!(drain_relay_to_pending(&mut conn, &mut usize::MAX));
+        assert!(drain_relay_to_pending(&mut conn, &mut budget));
         assert!(!conn.relay_paused);
         assert!(conn.pending_bytes > 0);
     }
@@ -4617,16 +4884,46 @@ mod tests {
         let now = Instant::now();
         // 复刻现场：同一地址每分钟换一个高端口重试。
         assert!(!ip_breaker_record(&mut f, ip, 63861, now));
-        assert!(!ip_breaker_record(&mut f, ip, 23861, now + Duration::from_secs(60)));
+        assert!(!ip_breaker_record(
+            &mut f,
+            ip,
+            23861,
+            now + Duration::from_secs(60)
+        ));
         // 第 3 个不同端口才触发，前两次仍真实拨号
         assert!(!ip_breaker_armed(&f, ip, 53861, now));
-        assert!(ip_breaker_record(&mut f, ip, 13861, now + Duration::from_secs(120)));
-        assert!(ip_breaker_armed(&f, ip, 53861, now + Duration::from_secs(120)));
+        assert!(ip_breaker_record(
+            &mut f,
+            ip,
+            13861,
+            now + Duration::from_secs(120)
+        ));
+        assert!(ip_breaker_armed(
+            &f,
+            ip,
+            53861,
+            now + Duration::from_secs(120)
+        ));
         // 冷却期内换任何高端口都直接命中
-        assert!(ip_breaker_armed(&f, ip, 63861, now + Duration::from_secs(170)));
+        assert!(ip_breaker_armed(
+            &f,
+            ip,
+            63861,
+            now + Duration::from_secs(170)
+        ));
         // 业务端口不受 IP 级熔断影响，仍由 key 级单独判定
-        assert!(!ip_breaker_armed(&f, ip, 443, now + Duration::from_secs(120)));
-        assert!(!ip_breaker_armed(&f, ip, 80, now + Duration::from_secs(120)));
+        assert!(!ip_breaker_armed(
+            &f,
+            ip,
+            443,
+            now + Duration::from_secs(120)
+        ));
+        assert!(!ip_breaker_armed(
+            &f,
+            ip,
+            80,
+            now + Duration::from_secs(120)
+        ));
         // 冷却到期自动解除
         assert!(!ip_breaker_armed(
             &f,
@@ -4663,7 +4960,12 @@ mod tests {
             50003,
             now + Duration::from_secs(IP_BREAKER_WINDOW_SECS + 10)
         ));
-        assert!(!ip_breaker_armed(&f, b, 50001, now + Duration::from_secs(130)));
+        assert!(!ip_breaker_armed(
+            &f,
+            b,
+            50001,
+            now + Duration::from_secs(130)
+        ));
     }
 
     #[test]
@@ -4732,11 +5034,187 @@ mod tests {
 
     #[test]
     fn udp_target_tables_share_a_bounded_budget() {
-        // 普通表和 DNS 表各自都不该再单独无界增长；合起来最多 512 个目标，
-        // 每目标 rx+tx 预分配 128K，容量上限 64MiB（物理页懒提交）。
-        assert!(MAX_UDP_TARGETS <= 512);
-        assert!(MAX_UDP_TARGETS * UDP_DST_BUF * 2 <= 64 * 1024 * 1024);
+        // 4.0：普通表和 DNS 表合起来最多 256 个目标，每目标 rx+tx 预分配 128K，
+        // 容量上限 32MiB（物理页懒提交）；空闲阈值 25s 覆盖 QUIC 心跳间隔。
+        assert_eq!(MAX_UDP_TARGETS, 256);
+        assert!(MAX_UDP_TARGETS * UDP_DST_BUF * 2 <= 32 * 1024 * 1024);
         assert!(UDP_DST_BUF >= 8 * 1024);
+        assert_eq!(UDP_TARGET_IDLE_SECS, 25);
+    }
+
+    /// 占位 sender：本组单测只看会话存在性，不真正转发。
+    fn dummy_tx() -> mpsc::Sender<(Target, Vec<u8>)> {
+        let (tx, _rx) = mpsc::channel::<(Target, Vec<u8>)>(1);
+        tx
+    }
+
+    /// 造一个绑定到指定目标的 udp socket，供 UDP 目标表单测复用。
+    fn test_udp_socket(addr: Ipv4Address, port: u16) -> udp::Socket<'static> {
+        let mut s = udp::Socket::new(
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
+                vec![0u8; UDP_DST_BUF],
+            ),
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
+                vec![0u8; UDP_DST_BUF],
+            ),
+        );
+        s.bind(IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(addr)),
+            port,
+        })
+        .unwrap();
+        s
+    }
+
+    #[test]
+    fn stale_dns_reply_is_dropped_and_counted() {
+        // 缩容后旧绑定会更快消失：迟到回包必须被丢弃并计入 dnsStaleReply，
+        // 绝不错投到同 key 复用槽位；generation 对得上的新回包正常投递。
+        let mut sockets = SocketSet::new(vec![]);
+        let ip = Ipv4Address::new(8, 8, 4, 4);
+        let handle = sockets.add(test_udp_socket(ip, 53));
+        let key = (IpAddress::Ipv4(ip), 53);
+        let mut dynamic = HashMap::new();
+        dynamic.insert(
+            key,
+            UdpTarget {
+                handle,
+                last: Instant::now(),
+                generation: 2,
+            },
+        );
+        let (tx, mut rx) = mpsc::channel::<DnsUdpPacket>(8);
+        let endpoint = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 40000);
+        // 旧代回包（generation=1）先入队，新代（generation=2）随后。
+        tx.try_send((
+            DnsReplyTarget::Dynamic {
+                key,
+                generation: 1,
+            },
+            endpoint,
+            vec![1u8; 24],
+        ))
+        .unwrap();
+        tx.try_send((
+            DnsReplyTarget::Dynamic {
+                key,
+                generation: 2,
+            },
+            endpoint,
+            vec![2u8; 24],
+        ))
+        .unwrap();
+        let stats = Stats::default();
+        let mut pending = VecDeque::new();
+        flush_udp_dns_replies(&mut sockets, &mut dynamic, &mut rx, &mut pending, &stats);
+        assert_eq!(
+            stats.dns_stale_reply.load(Ordering::Relaxed),
+            1,
+            "旧代回包应丢弃并计数"
+        );
+        assert!(pending.is_empty(), "两个回包都在本轮处理完");
+        // 新代回包已排进目标 socket 的发送队列（DNS 回包走 send_slice 直接发出），
+        // 队列字节数正好是这一个 24 字节回包，旧代没有进去。
+        let socket = sockets.get_mut::<udp::Socket>(handle);
+        assert_eq!(socket.send_queue(), 24, "只应有新代回包入队");
+    }
+
+    #[test]
+    fn active_session_survives_idle_reap_then_expires() {
+        // QUIC 有会话但静默超过 25s：只按时间空转不能回收（会话还活着）；
+        // 会话本身 180s 过期后，静默目标才允许清掉。
+        let mut sockets = SocketSet::new(vec![]);
+        let ip = Ipv4Address::new(142, 250, 80, 46);
+        let handle = sockets.add(test_udp_socket(ip, 443));
+        let key = (IpAddress::Ipv4(ip), 443);
+        let now = Instant::now();
+        let mut targets = HashMap::new();
+        targets.insert(
+            key,
+            UdpTarget {
+                handle,
+                last: now - Duration::from_secs(UDP_TARGET_IDLE_SECS + 5),
+                generation: 3,
+            },
+        );
+        let mut clients = HashMap::new();
+        clients.insert(
+            (
+                IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)),
+                50000,
+                key.0,
+                key.1,
+            ),
+            UdpClient { tx: dummy_tx(), last: now },
+        );
+        reap_udp_targets(&mut sockets, &mut targets, now, |k| {
+            !udp_target_has_session(&clients, k.0, k.1)
+        });
+        assert_eq!(targets.len(), 1, "有会话的目标不能按空闲时间踢掉");
+
+        // 会话过期（>180s 未活动，调用方会先清 map）后：静默目标正常回收。
+        clients.clear();
+        reap_udp_targets(&mut sockets, &mut targets, now, |k| {
+            !udp_target_has_session(&clients, k.0, k.1)
+        });
+        assert!(targets.is_empty(), "会话消失后静默目标应被回收");
+    }
+
+    #[test]
+    fn full_target_table_evicts_idle_and_still_creates() {
+        // 两张表共用 256 预算：满载时先淘汰最久空闲的目标，新连接仍能建起来；
+        // 全部目标都忙时返回 None（宁可丢包也不挤掉活跃目标）。
+        let mut sockets = SocketSet::new(vec![]);
+        let mut normal = HashMap::new();
+        let mut dns = HashMap::new();
+        let now = Instant::now();
+        for i in 0..MAX_UDP_TARGETS {
+            let ip = Ipv4Address::new(1, 2, (i / 250) as u8, (i % 250 + 1) as u8);
+            let handle = sockets.add(test_udp_socket(ip, 9000));
+            normal.insert(
+                (IpAddress::Ipv4(ip), 9000),
+                UdpTarget {
+                    handle,
+                    last: now - Duration::from_secs(UDP_TARGET_IDLE_SECS + i as u64),
+                    generation: i as u64,
+                },
+            );
+        }
+        let clients = HashMap::new();
+        let created = ensure_udp_target(
+            &mut sockets,
+            &mut normal,
+            &mut dns,
+            &clients,
+            IpAddress::Ipv4(Ipv4Address::new(9, 9, 9, 9)),
+            9001,
+            now,
+            false,
+        );
+        assert!(created.is_some(), "满载但有空闲目标时应淘汰后新建");
+        assert_eq!(normal.len(), MAX_UDP_TARGETS, "总数始终不超过预算");
+
+        // 全部目标都处活跃会话：不能再淘汰，新建返回 None。
+        let mut busy_clients = HashMap::new();
+        for key in normal.keys() {
+            busy_clients.insert(
+                (IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 50000, key.0, key.1),
+                UdpClient { tx: dummy_tx(), last: now },
+            );
+        }
+        let denied = ensure_udp_target(
+            &mut sockets,
+            &mut normal,
+            &mut dns,
+            &busy_clients,
+            IpAddress::Ipv4(Ipv4Address::new(9, 9, 9, 10)),
+            9002,
+            now,
+            false,
+        );
+        assert!(denied.is_none(), "活跃目标不可被挤掉");
     }
 
     #[test]
@@ -4791,6 +5269,7 @@ mod tests {
             tx: tx.clone(),
             pool: pool.clone(),
             cap: MAX_TX_QUEUE,
+            pkt_cap: MAX_TUN_PACKET,
             stats: stats.clone(),
         };
         let len = token.consume(4, |buf| {
@@ -4820,6 +5299,7 @@ mod tests {
             tx: tx.clone(),
             pool,
             cap: MAX_TX_QUEUE,
+            pkt_cap: MAX_TUN_PACKET,
             stats: stats.clone(),
         };
         let _ = token.consume(4, |buf| {
@@ -4883,5 +5363,37 @@ mod tests {
         device.drain_tx_into(&mut pending, 3);
         assert_eq!(pending.len(), 3);
         assert_eq!(device.tx.lock().unwrap_or_else(|p| p.into_inner()).len(), 2);
+    }
+
+    #[test]
+    fn connection_filter_rejects_only_without_explicit_route() {
+        let mut cfg = Config::default();
+        cfg.rules = vec![crate::config::RuleConf {
+            kind: "DOMAIN".into(),
+            value: "ads.example".into(),
+            action: "REJECT".into(),
+            source: Some("模块A".into()),
+            meta: None,
+            no_resolve: false,
+        }];
+        let filter = Arc::new(crate::engine::build_filter(&cfg));
+        let (blocked, _, identity) = connection_filter_overlay(
+            Action::Direct,
+            "FINAL".into(),
+            false,
+            Some("ads.example"),
+            &filter,
+        );
+        assert_eq!(blocked, Action::Block);
+        assert!(identity.is_some());
+        let (allowed, _, identity) = connection_filter_overlay(
+            Action::Direct,
+            "本地白名单".into(),
+            true,
+            Some("ads.example"),
+            &filter,
+        );
+        assert_eq!(allowed, Action::Direct);
+        assert!(identity.is_none());
     }
 }

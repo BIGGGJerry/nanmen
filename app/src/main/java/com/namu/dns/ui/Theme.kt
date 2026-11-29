@@ -115,14 +115,14 @@ object NamuTokens {
     val Brand = Color(0xFF007AFF)
     val BrandOrange = Color(0xFFC54F00)
     val Ink = Color(0xFF151B25)
-    val Sub = Color(0xFF606773)
-    val Tertiary = Color(0xFF6B7280)
+    val Sub = Color(0xFF6E727A)
+    val Tertiary = Color(0xFF8E8E93)
     val Bg = Color(0xFFF2F2F7)
     val Card = Color(0xFFFFFFFF)
-    val Border = Color(0xFFE9E9F0)
+    val Border = Color(0xFFE4E4E9)
     /** 首页运行卡的极浅灰层级；深色模式不用，沿用现有卡色。 */
     val CardSoft = Color.White
-    val Success = Color(0xFF187A42)
+    val Success = Color(0xFF34C759)
     val Warning = Color(0xFFC77700)
     val Danger = Color(0xFFD92D20)
 
@@ -138,25 +138,25 @@ object NamuTokens {
     val Space24 = 24.dp
     val Space32 = 32.dp
 
-    val RadiusCard = 24.dp
-    val RadiusRunCard = 30.dp
-    val RadiusDataCard = 26.dp
-    val RadiusRow = 16.dp
-    val RadiusControl = 14.dp
-    val RadiusMenu = 22.dp
-    val RadiusDialog = 30.dp
+    val RadiusCard = 20.dp
+    val RadiusRunCard = 24.dp
+    val RadiusDataCard = 22.dp
+    val RadiusRow = 14.dp
+    val RadiusControl = 12.dp
+    val RadiusMenu = 20.dp
+    val RadiusDialog = 28.dp
 
-    /** 20dp / 2px 线性图标；新页面统一走 NamuIcon。 */
-    val IconSize = 20.dp
+    /** 功能图标统一使用 18dp 圆角实心图形。 */
+    val IconSize = 18.dp
     val IconStroke = 2.dp
 
     object Type {
         val PageTitle = TextStyle(fontSize = 32.sp, lineHeight = 40.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
-        val NavigationTitle = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold)
+        val NavigationTitle = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold)
         val Display = TextStyle(fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold)
         val Title = TextStyle(fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.SemiBold)
-        val Body = TextStyle(fontSize = 16.sp, lineHeight = 24.sp)
-        val Caption = TextStyle(fontSize = 12.sp, lineHeight = 17.sp)
+        val Body = TextStyle(fontSize = 15.sp, lineHeight = 22.sp)
+        val Caption = TextStyle(fontSize = 11.sp, lineHeight = 15.sp)
     }
 }
 
@@ -178,7 +178,7 @@ object NamuColors {
     val CardSoft: Color get() = if (isDark) Color(0xFF1C1C1E) else NamuTokens.CardSoft
     val CardPressed: Color get() = if (isDark) Color(0xFF2C2C2E) else Color(0xFFF1F2F7)
     val Separator: Color get() = if (isDark) Color(0xFF38383A) else NamuTokens.Border
-    val Fill: Color get() = if (isDark) Color(0xFF303036) else Color(0xFFF0F0F6)
+    val Fill: Color get() = if (isDark) Color(0xFF303036) else Color(0xFFE9E9EE)
     val FillPressed: Color get() = if (isDark) Color(0xFF2C2C2E) else Color(0xFFE8E8ED)
     val Blue: Color get() = Brand
     /** 浅色采用系统蓝，深色提高亮度；绿色只表达运行状态。 */
@@ -197,7 +197,7 @@ object NamuColors {
     val TextMain: Color get() = if (isDark) Color(0xFFEDF1F6) else NamuTokens.Ink
     val TextSub: Color get() = if (isDark) Color(0xFFAEAEB2) else NamuTokens.Sub
     val TextTertiary: Color get() = if (isDark) Color(0xFF8E8E93) else NamuTokens.Tertiary
-    val TrackOff: Color get() = if (isDark) Color(0xFF3A3A3C) else Color(0xFFE9E9EA)
+    val TrackOff: Color get() = if (isDark) Color(0xFF3A3A3C) else Color(0xFFE9E9EE)
 }
 
 @Composable
@@ -251,7 +251,7 @@ fun NamuTheme(
     )
 }
 
-/** U0：新页面统一入口，20dp / 2px 线性图标。 */
+/** 统一功能图标入口，默认 18dp；具体页面使用圆角实心图标。 */
 @Composable
 fun NamuIcon(
     icon: ImageVector,
@@ -286,15 +286,35 @@ fun SectionHeader(text: String, trailing: @Composable (() -> Unit)? = null) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 20.dp, end = 16.dp, top = 24.dp, bottom = 10.dp),
+            .padding(start = 22.dp, end = 18.dp, top = 18.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = NamuColors.TextMain,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = NamuColors.TextSub,
             modifier = Modifier.weight(1f).semantics { heading() },
+        )
+        trailing?.invoke()
+    }
+}
+
+/** 小火箭式分区小标题：灰色小字，用于通用页这类多分区密集设置页。 */
+@Composable
+fun SectionLabel(text: String, trailing: @Composable (() -> Unit)? = null) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 22.dp, end = 18.dp, top = 16.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = NamuColors.TextSub,
+            modifier = Modifier.weight(1f),
         )
         trailing?.invoke()
     }
@@ -552,9 +572,13 @@ internal fun FloatingMenu(
 fun ShadowTopBar(
     title: String,
     left: @Composable () -> Unit,
+    /** 折叠进度 0~1：0=大标题仍在屏幕上（栏内标题隐藏），1=已滚过大标题（栏内标题完全显示）。 */
+    collapse: Float? = null,
     right: @Composable () -> Unit = {},
 ) {
-    val scroll = LocalDetailScroll.current
+    val detailScroll = LocalDetailScroll.current
+    val scroll = collapse ?: detailScroll
+    val titleAlpha = if (collapse == null) 1f else collapse.coerceIn(0f, 1f)
     val surface = lerp(NamuColors.GlassSurface, NamuColors.Floating, scroll * 0.70f)
     Column(
         Modifier.fillMaxWidth().background(
@@ -576,7 +600,7 @@ fun ShadowTopBar(
             Text(
                 title,
                 style = NamuTokens.Type.NavigationTitle,
-                color = NamuColors.TextMain,
+                color = NamuColors.TextMain.copy(alpha = titleAlpha),
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
@@ -636,11 +660,14 @@ fun SettingsRow(
     showDivider: Boolean = true,
     rightContent: (@Composable RowScope.() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
-    minHeight: Dp = 56.dp,
+    minHeight: Dp? = null,
+    leadingIcon: ImageVector? = null,
+    leadingTint: Color = NamuColors.Blue,
+    titleFontWeight: FontWeight? = null,
 ) {
-    // U5：带 chevron 的整行只负责导航；switch / 右侧按钮独占命中区；
-    // 无 chevron 且右侧有控件/数字的状态行不可点。
-    val compact = minHeight <= 52.dp
+    // 单行 48dp、双行 56dp；右侧控件保留独立命中区，整行点击行为不变。
+    val resolvedMinHeight = minHeight ?: if (subtitle == null) 48.dp else 56.dp
+    val compact = resolvedMinHeight <= 52.dp
     val rowClickable = onClick != null && (chevron || rightContent == null)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -650,6 +677,11 @@ fun SettingsRow(
         tween(120),
         label = "row-press",
     )
+    val verticalPadding = when {
+        rightContent != null -> 2.dp
+        compact -> 6.dp
+        else -> 7.dp
+    }
     Column(
         Modifier
             .fillMaxWidth()
@@ -666,21 +698,36 @@ fun SettingsRow(
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = minHeight)
-                .padding(horizontal = 16.dp, vertical = if (compact) 6.dp else 9.dp),
+                .heightIn(min = resolvedMinHeight)
+                .padding(
+                    start = if (leadingIcon == null) 16.dp else 22.dp,
+                    end = 16.dp,
+                    top = verticalPadding,
+                    bottom = verticalPadding,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = leadingTint,
+                    modifier = Modifier.size(NamuTokens.IconSize),
+                )
+                Spacer(Modifier.width(20.dp))
+            }
             Column(Modifier.weight(1f).padding(end = 8.dp)) {
                 Text(
                     title,
-                    style = if (compact) NamuTokens.Type.Body.copy(lineHeight = 20.sp) else NamuTokens.Type.Body.copy(
-                        fontWeight = if (rowClickable) FontWeight.Medium else FontWeight.Normal,
+                    style = NamuTokens.Type.Body.copy(
+                        lineHeight = if (compact) 20.sp else 22.sp,
+                        fontWeight = titleFontWeight ?: if (rowClickable) FontWeight.Medium else FontWeight.Normal,
                     ),
                     color = NamuColors.TextMain,
                 )
                 if (subtitle != null) {
                     Spacer(Modifier.height(1.dp))
-                    Text(subtitle, fontSize = 12.sp, color = NamuColors.TextSub, lineHeight = 16.sp)
+                    Text(subtitle, fontSize = 11.sp, color = NamuColors.TextSub, lineHeight = 15.sp)
                 }
             }
             if (rightContent != null) {
@@ -693,7 +740,7 @@ fun SettingsRow(
                         color = valueColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 144.dp),
+                        modifier = Modifier.widthIn(max = 132.dp),
                     )
                 }
                 if (chevron) {
@@ -702,12 +749,12 @@ fun SettingsRow(
                 }
             }
         }
-        if (showDivider) RowDivider()
+        if (showDivider) RowDivider(startInset = if (leadingIcon == null) 16.dp else 60.dp)
     }
 }
 
 @Composable
-fun Chevron(color: Color = NamuColors.TextTertiary) {
+fun Chevron(color: Color = if (NamuColors.isDark) NamuColors.TextTertiary else Color(0xFFB0B0B6)) {
     Canvas(Modifier.size(9.dp, 15.dp)) {
         val w = size.width
         val h = size.height
@@ -749,7 +796,7 @@ fun IosSwitch(
         label = "switch-press",
     )
     val haptic = LocalHapticFeedback.current
-    // 外层 51x48 是实际触控区；内层 51x31 才是视觉开关，保证 TalkBack/手指都够得着。
+    // 外层 51x48 保持实际触控区；内层 46x28 是视觉开关，兼顾紧凑布局与无障碍。
     Box(
         Modifier
             .size(51.dp, 48.dp)
@@ -775,11 +822,11 @@ fun IosSwitch(
     ) {
         Box(
             Modifier
-                .size(51.dp, 31.dp)
+                .size(46.dp, 28.dp)
                 .graphicsLayer { val scale = 1f - .03f * press; scaleX = scale; scaleY = scale }
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(14.dp))
                 .background(track)
-                .padding(2.dp),
+                .padding(3.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             Canvas(Modifier.matchParentSize()) {
@@ -798,9 +845,9 @@ fun IosSwitch(
             }
             Box(
                 Modifier
-                    .offset { IntOffset((20.dp * progress).roundToPx(), 0) }
-                    .size(27.dp)
-                    .shadow(1.5.dp, CircleShape)
+                    .offset { IntOffset((18.dp * progress).roundToPx(), 0) }
+                    .size(22.dp)
+                    .shadow(1.25.dp, CircleShape)
                     .clip(CircleShape)
                     .background(Color.White)
                     .graphicsLayer {
@@ -818,12 +865,16 @@ fun SwitchRow(
     subtitle: String? = null,
     checked: Boolean,
     showDivider: Boolean = true,
+    leadingIcon: ImageVector? = null,
+    leadingTint: Color = NamuColors.Blue,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     SettingsRow(
         title = title,
         subtitle = subtitle,
         showDivider = showDivider,
+        leadingIcon = leadingIcon,
+        leadingTint = leadingTint,
         rightContent = {
             IosSwitch(checked = checked, onCheckedChange = onCheckedChange)
         },

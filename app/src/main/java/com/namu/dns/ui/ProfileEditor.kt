@@ -4,6 +4,13 @@ import android.content.Context
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Https
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -19,6 +26,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.namu.dns.Actions
+import com.namu.dns.ConfigStore
 import com.namu.dns.GlobalRuleStore
 import com.namu.dns.App
 import com.namu.dns.AppConfig
@@ -29,41 +37,32 @@ import com.namu.dns.core.LocalAppContainer
 import com.namu.dns.core.config.ConfigFile
 import com.namu.dns.ui.viewmodel.MitmViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-internal class ProfileEditor(val name: String, private val container: AppContainer, initial: AppConfig) {
-    private var snapshot by mutableStateOf(initial)
-    val isActive: Boolean get() = name == container.config.activeName()
+/** 单配置编辑器：始终读写当前唯一配置，不再保留非激活快照分支。 */
+internal class ProfileEditor(val name: String, private val container: AppContainer) {
+    val isActive: Boolean get() = true
 
-    fun current(): AppConfig = if (isActive) container.settings.config.value else snapshot
+    fun current(): AppConfig = container.settings.config.value
 
     fun update(transform: (AppConfig) -> AppConfig): Boolean {
-        val saved = container.config.saveProfile(name, transform)
+        val saved = container.config.saveCurrent(transform)
         if (saved == null) {
             container.messages.show("保存失败：$name")
             return false
         }
-        snapshot = saved
         return true
     }
 
-    fun refresh() {
-        container.config.loadProfile(name)?.let { snapshot = it }
-    }
+    fun refresh() = Unit
 }
 
 @Composable
-internal fun rememberProfileEditor(name: String): ProfileEditor? {
+internal fun rememberProfileEditor(name: String): ProfileEditor {
     val container = LocalAppContainer.current
-    val deviceConfig by container.settings.config.collectAsStateWithLifecycle()
-    // Navigate back from a section with the latest on-disk information for inactive profiles.
-    val editor = remember(name) { container.config.loadProfile(name)?.let { ProfileEditor(name, container, it) } }
-    LaunchedEffect(editor, deviceConfig) { editor?.refresh() }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { editor?.refresh() }
-    if (editor == null) {
-        GroupCard { SettingsRow("配置无法读取", value = name, showDivider = false) }
-    }
-    return editor
+    return remember(name, container) { ProfileEditor(name, container) }
 }
 
 internal suspend fun prepareProfileCa(config: AppConfig, context: Context): Boolean =
@@ -72,7 +71,7 @@ internal suspend fun prepareProfileCa(config: AppConfig, context: Context): Bool
 internal suspend fun exportProfile(name: String) {
     val container = App.container
     try {
-        val config = container.config.loadProfile(name) ?: error("配置无法读取")
+        val config = container.config.current()
         val location = Actions.exportText(container.context, name, ConfigFile.fromAppConfig(config).toJson())
         container.messages.show("已导出到 $location")
     } catch (e: CancellationException) {
@@ -157,6 +156,86 @@ internal fun ConfigRewriteScreen(editor: ProfileEditor, kind: String) {
 }
 
 @Composable
+internal fun ConfigScriptsScreen(editor: ProfileEditor) {
+    val scripts = editor.current().mitm.scripts
+    var showArgs by remember { mutableStateOf(false) }
+    val context = LocalAppContainer.current.context
+    var moduleScripts by remember {
+        mutableStateOf<List<Pair<String, com.namu.dns.core.config.ScriptConfig>>>(emptyList())
+    }
+    LaunchedEffect(context) {
+        moduleScripts = withContext(Dispatchers.IO) { collectModuleScripts(context) }
+    }
+    DetailList {
+        SectionHeader("脚本", trailing = { TextAction("参数") { showArgs = true } })
+        GroupCard {
+            if (scripts.isEmpty()) {
+                SettingsRow(
+                    "暂无脚本",
+                    subtitle = "随配置或模块导入；可在编辑纯文本中修改",
+                    showDivider = false,
+                )
+            }
+            scripts.forEachIndexed { index, script ->
+                SettingsRow(
+                    title = script.name.ifBlank { script.pattern.ifBlank { script.source } },
+                    subtitle = script.phase +
+                        (if (script.cron.isNotBlank()) " · cron" else "") +
+                        (if (!script.enabled) " · 已停用" else ""),
+                    showDivider = index != scripts.lastIndex,
+                    rightContent = {
+                        IosSwitch(checked = script.enabled, onCheckedChange = { on ->
+                            editor.update { current ->
+                                current.copy(
+                                    mitm = current.mitm.copy(
+                                        scripts = current.mitm.scripts.mapIndexed { i, old ->
+                                            if (i == index) old.copy(enabled = on) else old
+                                        },
+                                    ),
+                                )
+                            }
+                        })
+                    },
+                )
+            }
+        }
+        if (moduleScripts.isNotEmpty()) {
+            Spacer(Modifier.height(18.dp))
+            SectionHeader("模块脚本")
+            GroupCard {
+                moduleScripts.forEachIndexed { index, (moduleName, script) ->
+                    SettingsRow(
+                        title = script.name.ifBlank { script.pattern.ifBlank { script.source } },
+                        subtitle = moduleName + " · " + script.phase +
+                            (if (!script.enabled) " · 已停用" else ""),
+                        showDivider = index != moduleScripts.lastIndex,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+    if (showArgs) {
+        val cfg = editor.current()
+        ScriptArgumentsDialog(
+            scripts = scripts,
+            saved = cfg.mitm.scriptArguments,
+            onSave = { script, values ->
+                editor.update { current ->
+                    current.copy(
+                        mitm = current.mitm.copy(
+                            scriptArguments = current.mitm.scriptArguments +
+                                (ConfigStore.scriptArgumentKey(script) to values),
+                        ),
+                    )
+                }
+            },
+            onDismiss = { showArgs = false },
+        )
+    }
+}
+
+@Composable
 internal fun HttpsScopeSection(onOpenCertificate: () -> Unit) {
     val scope = GlobalRuleStore.state.scope
     val container = LocalAppContainer.current
@@ -176,7 +255,7 @@ internal fun HttpsScopeSection(onOpenCertificate: () -> Unit) {
 
     SectionHeader("HTTPS 解密")
     GroupCard {
-        SwitchRow("启用 HTTPS 解密", subtitle = if (preparing) "正在准备证书" else "设备级总开关；模块声明的解密域名仍受此控制", checked = scope.enabled) { enabled ->
+        SwitchRow("启用 HTTPS 解密", subtitle = if (preparing) "正在准备证书" else "设备级总开关；模块声明的解密域名仍受此控制", checked = scope.enabled, leadingIcon = Icons.Rounded.Https) { enabled ->
             if (preparing) return@SwitchRow
             coroutine.launch {
                 preparing = true
@@ -189,13 +268,13 @@ internal fun HttpsScopeSection(onOpenCertificate: () -> Unit) {
                 }
             }
         }
-        SettingsRow("手动解密域名", value = "${scope.hostnames.size} 个", chevron = true, onClick = {
+        SettingsRow("手动解密域名", value = "${scope.hostnames.size} 个", leadingIcon = Icons.Rounded.Public, chevron = true, onClick = {
             field = "手动解密域名"; text = scope.hostnames.joinToString("\n")
         })
-        SettingsRow("排除域名", value = "${scope.skipHostnames.size} 个", chevron = true, onClick = {
+        SettingsRow("排除域名", value = "${scope.skipHostnames.size} 个", leadingIcon = Icons.Rounded.Block, leadingTint = NamuColors.Orange, chevron = true, onClick = {
             field = "排除域名"; text = scope.skipHostnames.joinToString("\n")
         })
-        SettingsRow("应用范围", value = when (scope.appMode) {
+        SettingsRow("应用范围", leadingIcon = Icons.Rounded.Apps, value = when (scope.appMode) {
             "allow" -> "仅 ${scope.apps.size} 个应用"
             "deny" -> "排除 ${scope.apps.size} 个应用"
             else -> "全部应用"
@@ -204,11 +283,13 @@ internal fun HttpsScopeSection(onOpenCertificate: () -> Unit) {
     SectionHeader("证书")
     GroupCard {
         SettingsRow("MITM 证书", value = if (ready) "已生效" else "未核验生效",
+            leadingIcon = Icons.Rounded.VerifiedUser,
+            leadingTint = if (ready) NamuColors.Green else NamuColors.Blue,
             chevron = true, showDivider = false, onClick = onOpenCertificate)
     }
     SectionHeader("高级")
     GroupCard {
-        SwitchRow("上游连接复用（实验）", checked = scope.poolEnabled, showDivider = false) { enabled ->
+        SwitchRow("上游连接复用（实验）", checked = scope.poolEnabled, showDivider = false, leadingIcon = Icons.Rounded.Link) { enabled ->
             coroutine.launch { Actions.setMitmPoolEnabled(enabled) }
         }
     }

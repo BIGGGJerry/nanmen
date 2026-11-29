@@ -437,7 +437,13 @@ pub fn serialize_request(req: &Request) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + req.body.len());
     out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, req.path).as_bytes());
     for (k, v) in &req.headers {
-        out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+        if k.eq_ignore_ascii_case("accept-encoding") {
+            out.extend_from_slice(
+                format!("{}: {}\r\n", k, strip_unsupported_accept_encoding(v)).as_bytes(),
+            );
+        } else {
+            out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+        }
     }
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(&req.body);
@@ -449,7 +455,13 @@ pub fn serialize_request_head(req: &RequestHead) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, req.path).as_bytes());
     for (k, v) in &req.headers {
-        out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+        if k.eq_ignore_ascii_case("accept-encoding") {
+            out.extend_from_slice(
+                format!("{}: {}\r\n", k, strip_unsupported_accept_encoding(v)).as_bytes(),
+            );
+        } else {
+            out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+        }
     }
     out.extend_from_slice(b"\r\n");
     out
@@ -656,9 +668,110 @@ pub fn decode_content_limited(body: &[u8], encoding: &str, limit: usize) -> Opti
     }
 }
 
+/// h2 专用：区分「真正的解码失败」与「成功解码但超过上限」。
+/// 后者保留 limit 前缀并标记 Truncated，由调用方修正响应头，不再原样直通。
+#[derive(Debug, PartialEq, Eq)]
+pub enum CappedContent {
+    Complete(Vec<u8>),
+    Truncated(Vec<u8>),
+}
+
+pub fn decode_content_capped(
+    body: &[u8],
+    encoding: &str,
+    limit: usize,
+) -> Result<CappedContent, ()> {
+    use std::io::Read;
+    fn read_capped<R: Read>(reader: R, limit: usize) -> std::io::Result<CappedContent> {
+        let mut out = Vec::new();
+        reader
+            .take(limit.saturating_add(1) as u64)
+            .read_to_end(&mut out)?;
+        if out.len() > limit {
+            out.truncate(limit);
+            Ok(CappedContent::Truncated(out))
+        } else {
+            Ok(CappedContent::Complete(out))
+        }
+    }
+    let enc = encoding.trim().to_ascii_lowercase();
+    match enc.as_str() {
+        "" | "identity" => {
+            if body.len() > limit {
+                Ok(CappedContent::Truncated(body[..limit].to_vec()))
+            } else {
+                Ok(CappedContent::Complete(body.to_vec()))
+            }
+        }
+        "gzip" => read_capped(flate2::read::GzDecoder::new(body), limit).map_err(|_| ()),
+        "deflate" => match read_capped(flate2::read::ZlibDecoder::new(body), limit) {
+            Ok(out) => Ok(out),
+            Err(_) => read_capped(flate2::read::DeflateDecoder::new(body), limit).map_err(|_| ()),
+        },
+        _ => Err(()),
+    }
+}
+
+/// 改写后要不要回 gzip：只有客户端明确接受（`gzip` 或 `*` 且 q>0）才重压。
+/// 与 h2 的 `accepts_gzip` 同口径：显式 `gzip` 优先于通配符——`gzip;q=0, *;q=1`
+/// 按 RFC 9110 表示客户端明确拒绝 gzip（通配符只匹配未显式列出的编码）。
+pub fn accepts_gzip_value(value: &str) -> bool {
+    let mut gzip: Option<bool> = None;
+    let mut wildcard = false;
+    for coding in value.split(',') {
+        let mut fields = coding.split(';');
+        let name = fields.next().unwrap_or("").trim();
+        let allowed = fields
+            .filter_map(|field| field.split_once('='))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case("q"))
+            .map(|(_, quality)| {
+                quality
+                    .trim()
+                    .parse::<f32>()
+                    .is_ok_and(|q| q > 0.0 && q <= 1.0)
+            })
+            .unwrap_or(true);
+        if name.eq_ignore_ascii_case("gzip") {
+            // 同一个头里 gzip 可出现多次，取交集：任一 q=0 即视为拒绝。
+            gzip = Some(gzip.unwrap_or(true) && allowed);
+        } else if name == "*" {
+            wildcard |= allowed;
+        }
+    }
+    gzip.unwrap_or(wildcard)
+}
+
+/// 从 accept-encoding 里剥掉本引擎解不了的 br/zstd，保留 gzip/deflate/identity
+/// 及其 q 值。上游因此回 gzip/deflate，正文可进改写；客户端侧仍按它原始的
+/// accept-encoding 重新编码（见 accepts_gzip），不受影响。全部被剥光时回退
+/// "gzip, deflate"，确保上游至少回一种可解码的压缩。一次剥离长期生效，
+/// 不再因 br/zstd 解码失败而整条直通漏广告。
+pub fn strip_unsupported_accept_encoding(value: &str) -> String {
+    let kept: Vec<&str> = value
+        .split(',')
+        .filter(|coding| {
+            let name = coding.split(';').next().unwrap_or("").trim();
+            !name.eq_ignore_ascii_case("br") && !name.eq_ignore_ascii_case("zstd")
+        })
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if kept.is_empty() {
+        // 空字段值或只列了 br/zstd：客户端没有声明接受 gzip/deflate，
+        // 不能反手替它协商压缩（空 Accept-Encoding 的语义就是「不要压缩」）。
+        // identity 按 RFC 9110 §12.5.3 始终可接受，请求它让上游回可读原文。
+        "identity".to_string()
+    } else {
+        kept.join(", ")
+    }
+}
+
 pub fn gzip_encode(body: &[u8]) -> io::Result<Vec<u8>> {
     use std::io::Write;
-    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    // 上游 CDN 普遍用高等级预压缩（level 9/zopfli），level 1 在大 JSON 上会大 30–60%：
+    // 改写后重压若还用 fast，流量反而比不改写更费。统一用 default(level 6) 追回差距，
+    // best(9) 的边际收益只有几个点、CPU 成本高，暂不使用（调用方在 spawn_blocking 里）。
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     e.write_all(body)?;
     e.finish()
 }
@@ -831,6 +944,45 @@ mod tests {
     }
 
     #[test]
+    fn capped_decode_distinguishes_overflow_from_failure() {
+        let body = b"abcdefgh".repeat(1024);
+        let enc = gzip_encode(&body).unwrap();
+        assert_eq!(
+            decode_content_capped(&enc, "gzip", 4096).unwrap(),
+            CappedContent::Truncated(body[..4096].to_vec())
+        );
+        assert_eq!(
+            decode_content_capped(&enc, "gzip", body.len()).unwrap(),
+            CappedContent::Complete(body)
+        );
+        assert!(decode_content_capped(b"not gzip", "gzip", 4096).is_err());
+        assert!(decode_content_capped(b"plain", "br", 4096).is_err());
+    }
+
+    #[test]
+    fn strip_unsupported_accept_encoding_keeps_decodable() {
+        // 剥 br/zstd，保留 gzip/deflate 及 q 值。
+        assert_eq!(
+            strip_unsupported_accept_encoding("gzip, deflate, br, zstd"),
+            "gzip, deflate"
+        );
+        assert_eq!(
+            strip_unsupported_accept_encoding("br;q=1.0, gzip;q=0.8, zstd;q=0.9"),
+            "gzip;q=0.8"
+        );
+        // 大小写不敏感。
+        assert_eq!(strip_unsupported_accept_encoding("BR, ZSTD, gzip"), "gzip");
+        // 全被剥光或原本为空：按客户端口径回 identity，不替它协商压缩。
+        assert_eq!(strip_unsupported_accept_encoding("br, zstd"), "identity");
+        assert_eq!(strip_unsupported_accept_encoding(""), "identity");
+        // 本来就没有 br/zstd：原样保留（含 identity）。
+        assert_eq!(
+            strip_unsupported_accept_encoding("gzip, identity"),
+            "gzip, identity"
+        );
+    }
+
+    #[test]
     fn upgrade_helpers() {
         let h: Headers = vec![
             ("Connection".into(), "keep-alive, Upgrade".into()),
@@ -838,5 +990,23 @@ mod tests {
         ];
         assert!(is_upgrade_request(&h));
         assert!(is_upgrade_response(&h));
+    }
+
+    #[test]
+    fn accepts_gzip_value_respects_explicit_q0_over_wildcard() {
+        // 评审：`gzip;q=0, *;q=1` 被旧逻辑当成接受 gzip，改写后回 gzip 会被客户端拒收。
+        // RFC 9110：显式列出的编码优先于通配符。
+        assert!(!accepts_gzip_value("gzip;q=0, *;q=1"));
+        assert!(!accepts_gzip_value("gzip; q=0"));
+        assert!(!accepts_gzip_value("gzip;q=0.0, *"));
+        assert!(accepts_gzip_value("*"));
+        assert!(accepts_gzip_value("*;q=1"));
+        assert!(accepts_gzip_value("gzip"));
+        assert!(accepts_gzip_value("gzip;q=0.5"));
+        assert!(accepts_gzip_value("br, *;q=0.9"));
+        assert!(!accepts_gzip_value("*;q=0"));
+        // 多次出现 gzip 取交集：任一 q=0 即拒绝。
+        assert!(!accepts_gzip_value("gzip, gzip;q=0"));
+        assert!(!accepts_gzip_value("", ));
     }
 }

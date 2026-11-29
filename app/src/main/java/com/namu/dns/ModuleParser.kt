@@ -152,6 +152,7 @@ object ModuleParser {
                     acc(section).lines++
                     val parsed = parseRuleLine(line)
                     parsed.urlRewrite?.let { urlRewrites.add(it) }
+                    parsed.loonRewrite?.let { loonRewrites.add(it) }
                     parsed.ruleSet?.let { ruleSets.add(it) }
                     if (parsed.block != null) blocks.add(parsed.block)
                     if (parsed.route != null) routes.add(parsed.route)
@@ -560,6 +561,7 @@ object ModuleParser {
         val ignoredReason: String? = null,
         val lostTarget: String? = null,
         val urlRewrite: String? = null,
+        val loonRewrite: String? = null,
         val ruleSet: RuleSetRef? = null,
     )
 
@@ -650,6 +652,28 @@ object ModuleParser {
             if (runCatching { Regex(value) }.isFailure) return ParsedRule(ignoredReason = "invalid_rule")
             return ParsedRule(urlRewrite = "$value reject")
         }
+        if (type == "USER-AGENT") {
+            // USER-AGENT 不能参与连接级路由（那时还没有 HTTP 头），
+            // 与本地规则同口径下沉成 Loon user-agent-regex，在 MITM 解出请求头后判定。
+            val action = rawAction.trim().lowercase()
+            if (action != "reject" && !action.startsWith("reject-") && action != "block") {
+                return ParsedRule(ignoredReason = "unsupported_rule_target", lostTarget = rawAction.trim())
+            }
+            val effective = if (action == "block") "reject" else action
+            val regex = buildString {
+                append("(?i)^")
+                value.trim().forEach { c ->
+                    when (c) {
+                        '*' -> append(".*")
+                        '?' -> append('.')
+                        else -> append(Regex.escape(c.toString()))
+                    }
+                }
+                append('$')
+            }
+            val quoted = regex.replace("\\", "\\\\").replace("\"", "\\\"")
+            return ParsedRule(loonRewrite = "^.*\$ $effective user-agent-regex \"$quoted\"")
+        }
         if (type == "RULE-SET" || type == "DOMAIN-SET") {
             // 规则集引用：壳层拉取 URL 内容后展开为普通规则，集合策略覆盖行内策略。
             if (!value.startsWith("http://") && !value.startsWith("https://")) {
@@ -701,7 +725,7 @@ object ModuleParser {
             "DOMAIN-KEYWORD" -> v.none { it.isWhitespace() }
             "DOMAIN-REGEX" -> runCatching { Regex(v) }.isSuccess
             "DOMAIN-WILDCARD" -> v.none { it.isWhitespace() } && ('*' in v || v.contains('?'))
-            "GEOIP" -> v.equals("CN", ignoreCase = true)
+            "GEOIP" -> Regex("^(?:[A-Za-z0-9]{2}|AS\\d{1,10})$").matches(v)
             "PORT" -> v.toIntOrNull()?.let { it in 1..65535 } == true
             "PROTOCOL" -> v.equals("TCP", ignoreCase = true) || v.equals("UDP", ignoreCase = true)
             "UID" -> v.toLongOrNull()?.let { it in 0..4_294_967_295L } == true

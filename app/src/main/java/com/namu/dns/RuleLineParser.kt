@@ -28,6 +28,24 @@ object RuleLineParser {
         val trailing: List<String>,
     )
 
+    internal fun validPortExpression(value: String): Boolean {
+        fun port(text: String): Int? = text.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+
+        val text = value.trim()
+        for (prefix in listOf(">=", "<=", ">", "<")) {
+            if (!text.startsWith(prefix)) continue
+            val bound = port(text.removePrefix(prefix)) ?: return false
+            return when (prefix) {
+                ">" -> bound < 65535
+                "<" -> bound > 1
+                else -> true
+            }
+        }
+        val range = text.split('-', limit = 2)
+        val start = port(range[0]) ?: return false
+        return range.size == 1 || port(range[1])?.let { start <= it } == true
+    }
+
     fun isPolicy(token: String): Boolean {
         val t = token.trim().uppercase()
         return t in POLICIES || t.startsWith("REJECT-")

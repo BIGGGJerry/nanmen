@@ -1,0 +1,692 @@
+//! 分流规则集直读：内核按壳层下发的本地文件路径自行解析。
+//!
+//! 3.9.3 之前由 Kotlin 展开成十万级 `RuleItem` 再序列化成 JSON 下发，
+//! 十万条量级单次应用约 3 秒。现在壳层只下发「文件路径 + 类型 + 策略」，
+//! 由本模块在 `from_config` 时展开，代价只有读文件与按行扫描。
+//!
+//! 解析口径与壳层 `RuleSetExpander` 完全一致（同一份测试语料两边都跑）：
+//! - Surge/Loon 文本：`TYPE,value[,policy][,no-resolve]`，值可含逗号（正则量词）。
+//! - Clash `payload:`：`- 'DOMAIN-SUFFIX,x'`、`+.x`、`*.x`、裸域名、行内 `['a','b']`。
+//! - DOMAIN-SET：纯域名列表。
+//! - sing-box source JSON：`{"rules":[{"domain":[],"domain_suffix":[],...}]}`；
+//!   含 `ip_cidr`/`port`/`invert` 等非域名条件时整条跳过（AND 语义，避免误杀）。
+//! - `.srs` 二进制不解析，直接跳过并记一条日志。
+
+use crate::config::RuleConf;
+use crate::hits::RuleMeta;
+
+/// 参与连接级匹配的规则类型；与壳层 `RuleSetExpander.LIST_TYPES` 对齐。
+/// `URL-REGEX` / `USER-AGENT` 不在此列：它们由壳层下沉到 MITM 分区。
+const LIST_TYPES: [&str; 13] = [
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-REGEX",
+    "DOMAIN-WILDCARD",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "GEOIP",
+    "PORT",
+    "DST-PORT",
+    "DEST-PORT",
+    "SRC-PORT",
+    "PROTOCOL",
+];
+
+const POLICIES: [&str; 7] = [
+    "REJECT",
+    "REJECT-DROP",
+    "REJECT-TINYGIF",
+    "REJECT-NO-DROP",
+    "BLOCK",
+    "DIRECT",
+    "PROXY",
+];
+
+const TRAILING_OPTIONS: [&str; 6] = [
+    "no-resolve",
+    "no-drop",
+    "pre-matching",
+    "force-remote-dns",
+    "dns-failed",
+    "extended-matching",
+];
+
+/// 单次直读结果，供 `from_config` 打日志与统计。
+#[derive(Clone)]
+pub struct LoadReport {
+    pub rules: Vec<RuleConf>,
+    pub format: &'static str,
+    pub skipped: usize,
+}
+
+struct Line {
+    kind: String,
+    value: String,
+    action: String,
+    no_resolve: bool,
+}
+
+fn is_policy(token: &str) -> bool {
+    let t = token.trim().to_ascii_uppercase();
+    POLICIES.contains(&t.as_str()) || t.starts_with("REJECT-")
+}
+
+fn is_trailing(token: &str) -> bool {
+    TRAILING_OPTIONS.contains(&token.trim().to_ascii_lowercase().as_str())
+}
+
+fn unquote(text: &str) -> String {
+    text.trim().trim_matches('"').trim_matches('\'').trim().to_string()
+}
+
+/// 与壳层 `RuleLineParser.split` 同口径：策略优先取末段，其次第三段；
+/// 未写策略时只剥掉已知尾随选项，其余整段算值（正则量词里的逗号不能被切开）。
+fn split_line(raw: &str, require_action: bool) -> Option<Line> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let kind = parts[0].trim().to_ascii_uppercase();
+    if kind.is_empty() {
+        return None;
+    }
+    let last = parts.len() - 1;
+    if parts.len() < 3 {
+        if require_action {
+            return None;
+        }
+        let value = unquote(parts[1]);
+        return if value.is_empty() {
+            None
+        } else {
+            Some(Line {
+                kind,
+                value,
+                action: String::new(),
+                no_resolve: false,
+            })
+        };
+    }
+    let mut action_idx = if is_policy(parts[last]) {
+        Some(last)
+    } else if is_policy(parts[2]) {
+        Some(2)
+    } else {
+        None
+    };
+    if action_idx.is_none() {
+        if require_action {
+            action_idx = Some(last);
+        } else {
+            let mut end = parts.len();
+            let mut trailing: Vec<String> = Vec::new();
+            while end > 1 && is_trailing(parts[end - 1]) {
+                trailing.insert(0, parts[end - 1].trim().to_string());
+                end -= 1;
+            }
+            let value = unquote(&parts[1..end].join(","));
+            return if value.is_empty() {
+                None
+            } else {
+                Some(Line {
+                    kind,
+                    value,
+                    action: String::new(),
+                    no_resolve: trailing
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case("no-resolve")),
+                })
+            };
+        }
+    }
+    let idx = action_idx?;
+    if idx < 1 {
+        return None;
+    }
+    let value = unquote(&parts[1..idx].join(","));
+    if value.is_empty() {
+        return None;
+    }
+    let trailing: Vec<String> = parts[idx + 1..]
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_string())
+        .collect();
+    Some(Line {
+        kind,
+        value,
+        action: parts[idx].trim().to_string(),
+        no_resolve: trailing
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("no-resolve")),
+    })
+}
+
+/// Clash 行内写法 `payload: ['DOMAIN,a', 'DOMAIN,b']` 拆分。
+fn split_inline_list(line: &str) -> Vec<String> {
+    if !line.contains("', '") && !line.contains("\", \"") {
+        return vec![line.to_string()];
+    }
+    let text = line.replace("\", \"", "', '");
+    text.split("', '")
+        .map(|p| p.trim_matches(',').trim_matches('\'').trim_matches('"').trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// `.srs` 或其它二进制内容：控制字符占比过高即判定二进制，避免把中文注释误判。
+fn looks_binary(text: &str) -> bool {
+    if text.starts_with("SRS") {
+        return true;
+    }
+    let sample: String = text.chars().take(2048).collect();
+    if sample.is_empty() {
+        return false;
+    }
+    let mut bad = 0usize;
+    let mut total = 0usize;
+    for c in sample.chars() {
+        total += 1;
+        let code = c as u32;
+        if (code < 0x20 && c != '\n' && c != '\r' && c != '\t') || code == 0x7f {
+            bad += 1;
+        }
+    }
+    bad > 8 && bad * 10 > total
+}
+
+fn meta_for(
+    base: Option<&RuleMeta>,
+    kind: &str,
+    value: &str,
+    action: &str,
+    order: i64,
+) -> RuleMeta {
+    let mut m = base.cloned().unwrap_or_else(|| RuleMeta::config_fallback("route", "", order));
+    m.section = "route".to_string();
+    m.key = format!("{kind}|{value}|{action}");
+    if m.source_type.is_empty() {
+        m.source_type = "route".to_string();
+    }
+    if m.source_id.is_empty() {
+        m.source_id = "config".to_string();
+    }
+    if m.source_name.is_empty() {
+        m.source_name = "当前配置".to_string();
+    }
+    m.order = order;
+    // rule id 在壳层由 sha256(source|section|key)[..12] 生成；内核侧用 key 本身
+    // 作为稳定标识，重载前后一致即可，不参与匹配。
+    if m.rule_id.is_empty() {
+        m.rule_id = m.key.clone();
+    }
+    m
+}
+
+struct Builder<'a> {
+    action: String,
+    source: Option<String>,
+    base_meta: Option<&'a RuleMeta>,
+    /// 壳层给规则集行分配的排序槽位；展开条目按 `slot * 1_000_000 + i` 单调递增，
+    /// 既保持与相邻手写规则的相对顺序，又不会和别的来源的 order 撞车。
+    slot: i64,
+    out: Vec<RuleConf>,
+    seq: i64,
+    skipped: usize,
+}
+
+impl<'a> Builder<'a> {
+    fn new(
+        action: &str,
+        source: Option<String>,
+        base_meta: Option<&'a RuleMeta>,
+        slot: i64,
+    ) -> Self {
+        Self {
+            action: action.to_string(),
+            source,
+            base_meta,
+            slot,
+            out: Vec::new(),
+            seq: 0,
+            skipped: 0,
+        }
+    }
+
+    fn push(&mut self, kind: &str, value: &str, no_resolve: bool) {
+        if !LIST_TYPES.contains(&kind) || value.is_empty() {
+            self.skipped += 1;
+            return;
+        }
+        let order = self.slot.saturating_mul(1_000_000).saturating_add(self.seq);
+        self.seq += 1;
+        self.out.push(RuleConf {
+            kind: kind.to_string(),
+            value: value.to_string(),
+            action: self.action.clone(),
+            source: self.source.clone(),
+            meta: Some(meta_for(self.base_meta, kind, value, &self.action, order)),
+            no_resolve,
+        });
+    }
+}
+
+fn parse_domain_list(content: &str, b: &mut Builder) {
+    for raw in content.lines() {
+        let line = unquote(raw);
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with(';') {
+            continue;
+        }
+        if line.chars().any(|c| c.is_whitespace()) {
+            b.skipped += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("*.") {
+            b.push("DOMAIN-WILDCARD", &format!("*.{rest}"), false);
+        } else if let Some(rest) = line.strip_prefix('.') {
+            b.push("DOMAIN-SUFFIX", rest, false);
+        } else {
+            b.push("DOMAIN", &line, false);
+        }
+    }
+}
+
+fn parse_text(content: &str, b: &mut Builder) {
+    for raw in content.lines() {
+        let mut line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with(';') {
+            continue;
+        }
+        // `payload:` 单独一行，或 Clash 简写的 `payload: ['DOMAIN,a', ...]`。
+        // 必须走 get()：规则行可能是中文注释/非 ASCII，`line[..8]` 在字节 8
+        // 落在多字节字符中间会 panic，整个规则集加载失败。
+        if let Some(head) = line.get(..8) {
+            if head.eq_ignore_ascii_case("payload:") {
+                line = line[8..].trim();
+                if line.is_empty() {
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = line.strip_prefix("- ") {
+            line = rest.trim();
+        }
+        if line.starts_with('[') || line.ends_with(']') {
+            line = line.trim_start_matches('[').trim_end_matches(']').trim();
+        }
+        for entry in split_inline_list(line) {
+            let e = unquote(&entry);
+            if e.is_empty() {
+                b.skipped += 1;
+                continue;
+            }
+            if let Some(rest) = e.strip_prefix("+.") {
+                if rest.is_empty() || rest.chars().any(|c| c.is_whitespace()) {
+                    b.skipped += 1;
+                } else {
+                    b.push("DOMAIN-SUFFIX", rest, false);
+                }
+                continue;
+            }
+            if e.starts_with("*.") {
+                if e.chars().any(|c| c.is_whitespace()) {
+                    b.skipped += 1;
+                } else {
+                    b.push("DOMAIN-WILDCARD", &e, false);
+                }
+                continue;
+            }
+            if !e.contains(',') {
+                // Clash 允许裸域名，按精确匹配处理。
+                if e.chars().any(|c| c.is_whitespace()) {
+                    b.skipped += 1;
+                } else {
+                    b.push("DOMAIN", &e, false);
+                }
+                continue;
+            }
+            match split_line(&e, false) {
+                Some(l) => b.push(&l.kind, &l.value, l.no_resolve),
+                None => b.skipped += 1,
+            }
+        }
+    }
+}
+
+fn parse_singbox(content: &str, b: &mut Builder) -> Option<&'static str> {
+    let v: serde_json::Value = serde_json::from_str(content).ok()?;
+    let rules = v.get("rules")?.as_array()?;
+    let supported = ["domain", "domain_suffix", "domain_keyword", "domain_regex"];
+    for rule in rules {
+        let Some(obj) = rule.as_object() else {
+            b.skipped += 1;
+            continue;
+        };
+        // sing-box 条件之间是 AND：有非域名条件就整条跳过，绝不只留域名条件误杀。
+        if obj.keys().any(|k| !supported.contains(&k.as_str())) {
+            b.skipped += 1;
+            continue;
+        }
+        let before = b.out.len();
+        for key in supported {
+            let Some(arr) = obj.get(key).and_then(|a| a.as_array()) else {
+                continue;
+            };
+            let kind = match key {
+                "domain" => "DOMAIN",
+                "domain_suffix" => "DOMAIN-SUFFIX",
+                "domain_keyword" => "DOMAIN-KEYWORD",
+                _ => "DOMAIN-REGEX",
+            };
+            for item in arr {
+                if let Some(val) = item.as_str() {
+                    let val = val.trim();
+                    if !val.is_empty() {
+                        b.push(kind, val, false);
+                    }
+                }
+            }
+        }
+        if b.out.len() == before {
+            b.skipped += 1;
+        }
+    }
+    Some("sing-box-json")
+}
+
+/// 读文件并展开成可下发的规则行（带进程内缓存）。
+///
+/// 分流引擎（`RuleEngine::from_config`）和 DNS 过滤器（`build_filter` 的 REJECT
+/// 引用行）读的是同一份规则集文件。缓存让「只解析一次」成立，避免为了补 DNS
+/// 拦截把十万条规则再扫一遍、把启动时间翻倍。
+pub fn load_shared(
+    path: &str,
+    domain_set: bool,
+    action: &str,
+    source: Option<String>,
+    base_meta: Option<&RuleMeta>,
+    slot: i64,
+    no_resolve: bool,
+) -> LoadReport {
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        path,
+        stamp,
+        domain_set as u8,
+        action,
+        source.as_deref().unwrap_or(""),
+        slot,
+        no_resolve as u8,
+        base_meta
+            .map(|m| format!("{}:{}", m.source_name, m.order))
+            .unwrap_or_default()
+    );
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((_, hit)) = cache.iter().find(|(k, _)| k == &key) {
+            return hit.clone();
+        }
+    }
+    let report = load(path, domain_set, action, source, base_meta, slot, no_resolve);
+    if let Ok(mut cache) = CACHE.lock() {
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((key, report.clone()));
+    }
+    report
+}
+
+static CACHE: std::sync::Mutex<Vec<(String, LoadReport)>> = std::sync::Mutex::new(Vec::new());
+
+/// 读文件并展开成可下发的规则行。
+pub fn load(    path: &str,
+    domain_set: bool,
+    action: &str,
+    source: Option<String>,
+    base_meta: Option<&RuleMeta>,
+    slot: i64,
+    no_resolve: bool,
+) -> LoadReport {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            crate::logging::warn(
+                "rule",
+                format!("规则集直读失败 {}：{}（该规则集本次不生效）", file_name(path), e),
+            );
+            return LoadReport {
+                rules: Vec::new(),
+                format: "missing",
+                skipped: 1,
+            };
+        }
+    };
+    // UTF-8 BOM 会让首行（可能是 `# NAME` 或第一条规则）识别不到，读入即去掉。
+    let text = text.strip_prefix('\u{feff}').map(|t| t.to_string()).unwrap_or(text);
+    if text.trim().is_empty() {
+        return LoadReport {
+            rules: Vec::new(),
+            format: "empty",
+            skipped: 1,
+        };
+    }
+    if looks_binary(&text) {
+        crate::logging::warn(
+            "rule",
+            format!("规则集 {} 是二进制格式，端上不解析", file_name(path)),
+        );
+        return LoadReport {
+            rules: Vec::new(),
+            format: "binary",
+            skipped: 1,
+        };
+    }
+    let mut b = Builder::new(action, source, base_meta, slot);
+    let format = if text.trim_start().starts_with('{') {
+        match parse_singbox(&text, &mut b) {
+            Some(f) => f,
+            None => {
+                b.skipped += 1;
+                "json-invalid"
+            }
+        }
+    } else if domain_set {
+        parse_domain_list(&text, &mut b);
+        "domain-set"
+    } else {
+        parse_text(&text, &mut b);
+        "text"
+    };
+    if no_resolve {
+        // 集合整体带 no-resolve（Clash `RULE-SET,...,no-resolve`）时对 IP 类整体生效。
+        for r in b.out.iter_mut() {
+            r.no_resolve = true;
+        }
+    }
+    LoadReport {
+        rules: b.out,
+        format,
+        skipped: b.skipped,
+    }
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surge_text_with_regex_comma_and_no_resolve() {
+        let c = "\
+# NAME: 测试
+DOMAIN-SUFFIX,example.com,PROXY
+DOMAIN-REGEX,^ads{1,3}\\.foo\\.com$,REJECT
+IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+URL-REGEX,^https://x,REJECT
+";
+        let r = load_from_text(c, false, "proxy", 3);
+        assert_eq!(r.format, "text");
+        let kinds: Vec<String> = r.rules.iter().map(|x| x.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec!["DOMAIN-SUFFIX", "DOMAIN-REGEX", "IP-CIDR"],
+            "URL-REGEX 不在连接级规则内"
+        );
+        assert_eq!(r.rules[1].value, "^ads{1,3}\\.foo\\.com$", "正则量词里的逗号不能被切走");
+        assert!(r.rules[2].no_resolve);
+        assert!(r.skipped >= 1, "URL-REGEX 计为跳过");
+    }
+
+    #[test]
+    fn clash_payload_and_short_forms() {
+        let c = "\
+payload:
+  - 'DOMAIN-SUFFIX,apple.com'
+  - '+.google.com'
+  - '*.wild.io'
+  - 'bare.example'
+  - DOMAIN,inline.example
+";
+        let r = load_from_text(c, false, "proxy", 1);
+        let kinds: Vec<String> = r.rules.iter().map(|x| x.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "DOMAIN-SUFFIX",
+                "DOMAIN-SUFFIX",
+                "DOMAIN-WILDCARD",
+                "DOMAIN",
+                "DOMAIN"
+            ]
+        );
+        assert_eq!(r.rules[1].value, "google.com");
+        assert_eq!(r.rules[2].value, "*.wild.io");
+    }
+
+    #[test]
+    fn clash_inline_list_line() {
+        let c = "payload: ['DOMAIN,a.com', 'DOMAIN,b.com']\n";
+        let r = load_from_text(c, false, "block", 1);
+        assert_eq!(r.rules.len(), 2);
+        assert_eq!(r.rules[0].value, "a.com");
+        assert_eq!(r.rules[1].action, "block");
+    }
+
+    #[test]
+    fn domain_set_list() {
+        let c = "\
+# comment
+example.com
+.foo.com
+*.bar.com
+bad line
+";
+        let r = load_from_text(c, true, "direct", 1);
+        assert_eq!(r.format, "domain-set");
+        let kinds: Vec<String> = r.rules.iter().map(|x| x.kind.clone()).collect();
+        assert_eq!(kinds, vec!["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-WILDCARD"]);
+        assert_eq!(r.skipped, 1);
+    }
+
+    #[test]
+    fn singbox_json_and_non_domain_condition_skipped() {
+        let c = r#"{"version":3,"rules":[
+            {"domain":["exact.foo.com"],"domain_suffix":["suffix.foo.com"],"domain_keyword":["adserv"],"domain_regex":["^ads\\d+\\.foo\\.com$"]},
+            {"domain":["portonly.example"],"port":[443]}
+        ]}"#;
+        let r = load_from_text(c, false, "block", 1);
+        assert_eq!(r.format, "sing-box-json");
+        assert_eq!(r.rules.len(), 4);
+        assert_eq!(r.skipped, 1, "带端口条件的整条跳过");
+        assert!(!r.rules.iter().any(|x| x.value == "portonly.example"));
+    }
+
+    #[test]
+    fn utf8_bom_does_not_swallow_first_rule() {
+        let r = load_from_text("\u{feff}DOMAIN-SUFFIX,bom.example\nDOMAIN,a.example\n", false, "block", 9);
+        assert_eq!(r.rules.len(), 2);
+        assert_eq!(r.rules[0].value, "bom.example");
+    }
+
+    #[test]
+    fn binary_and_empty_are_reported() {
+        let r = load_from_text("SRS\u{0}\u{1}\u{2}binary", false, "block", 1);
+        assert_eq!(r.format, "binary");
+        assert!(r.rules.is_empty());
+        let r = load_from_text("   \n", false, "block", 1);
+        assert_eq!(r.format, "empty");
+    }
+
+    #[test]
+    fn meta_order_is_monotonic_inside_slot() {
+        let meta = RuleMeta {
+            section: "route".into(),
+            key: "x".into(),
+            rule_id: "abc".into(),
+            source_type: "route".into(),
+            source_id: "mod_1".into(),
+            source_name: "广告拦截".into(),
+            order: 7,
+        };
+        let b = {
+            let mut b = Builder::new("block", Some("广告拦截".into()), Some(&meta), meta.order);
+            b.push("DOMAIN", "a.com", false);
+            b.push("DOMAIN", "b.com", false);
+            b
+        };
+        assert_eq!(b.out[0].meta.as_ref().unwrap().order, 7_000_000);
+        assert_eq!(b.out[1].meta.as_ref().unwrap().order, 7_000_001);
+        assert_eq!(b.out[0].meta.as_ref().unwrap().source_id, "mod_1");
+        assert_eq!(b.out[0].meta.as_ref().unwrap().source_name, "广告拦截");
+    }
+
+    #[test]
+    fn non_ascii_lines_do_not_panic_on_payload_probe() {
+        // 评审 R6：`line[..8]` 在字节 8 落在多字节字符内部会 panic，整个规则集加载失败。
+        // 这里用全中文注释/规则行（每字 3 字节）压边界：只要不 panic、正常规则仍被
+        // 解析出来即可（中文行本身按宽松口径当裸域名收，不在本测试的断言范围）。
+        let content = "广告域名广告\n中文中文中文\nDOMAIN-SUFFIX,ok.example\n";
+        let report = load_from_text(content, false, "REJECT", 0);
+        assert!(
+            report.rules.iter().any(|r| r.value == "ok.example"),
+            "正常规则应仍然解析出来"
+        );
+    }
+
+    fn load_from_text(content: &str, domain_set: bool, action: &str, slot: i64) -> LoadReport {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "namu-ruleset-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("set.txt");
+        std::fs::write(&path, content).expect("write");
+        load(
+            path.to_str().expect("utf8 path"),
+            domain_set,
+            action,
+            Some("测试规则集".into()),
+            None,
+            slot,
+            false,
+        )
+    }
+}

@@ -32,10 +32,11 @@ class ConfigFileTest {
     }
 
     @Test
-    fun filterOnlyRemainsASelectedDirectScope() {
+    fun legacyFilterOnlyParsesAsDirectAndNormalizesOnReselect() {
         val mode = RoutingMode.fromConfig("filter_only")
         assertEquals(RoutingMode.Direct, mode)
-        assertEquals("filter_only", mode.modeFor("filter_only"))
+        // 3.8.6：过滤范围入口退役；旧 filter_only 配置仍识别为直连，重选直连归一 dns_only。
+        assertEquals("dns_only", mode.modeFor("filter_only"))
         assertEquals(DirectFilterScope.Connections, DirectFilterScope.fromConfig("filter_only", false))
     }
 
@@ -162,10 +163,8 @@ class ConfigFileTest {
         val text = file.toJson()
         val decoded = ConfigFile.fromJson(text)
         assertEquals(cfg.proxyGroups, decoded.proxyGroups)
-        // S1 起组选择属于 Profile，随 .conf 保存。
-        assertEquals(cfg.groupSelections, JSONObject(text).optJSONObject("groupSelections")?.let { o ->
-            o.keys().asSequence().associateWith { o.getString(it) }
-        })
+        // S1 的选择字段只作旧数据识别，不再写入配置。
+        assertFalse(JSONObject(text).has("groupSelections"))
         val applied = decoded.toAppConfig(cfg)
         assertEquals(cfg.groupSelections, applied.groupSelections)
     }

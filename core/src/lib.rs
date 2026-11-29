@@ -7,6 +7,7 @@ pub mod dns;
 pub mod dns_log;
 pub mod engine;
 pub mod finance;
+pub mod geoip;
 pub mod hits;
 pub mod logging;
 pub mod mitm;
@@ -14,6 +15,7 @@ pub mod netstack;
 pub mod outbound;
 pub mod proto;
 pub mod quic;
+pub mod ruleset;
 pub mod script;
 pub mod sniff;
 pub mod stats;
@@ -116,11 +118,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeValidateConfig<'local>
             Err(e) => {
                 logging::error(
                     "core",
-                    format!(
-                        "配置校验失败: {} {}",
-                        e,
-                        config::error_context(&json, &e)
-                    ),
+                    format!("配置校验失败: {} {}", e, config::error_context(&json, &e)),
                 );
                 false
             }
@@ -141,28 +139,43 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             Some(s) => s,
             None => return false,
         };
+        let t_parse = std::time::Instant::now();
         let cfg: Config = match config::parse_lenient(&json) {
             Ok(c) => c,
             Err(e) => {
                 logging::error(
                     "core",
-                    format!(
-                        "配置解析失败: {} {}",
-                        e,
-                        config::error_context(&json, &e)
-                    ),
+                    format!("配置解析失败: {} {}", e, config::error_context(&json, &e)),
                 );
                 return false;
             }
         };
+        logging::info(
+            "core",
+            format!(
+                "配置解析 {} ms（{} 字节）",
+                t_parse.elapsed().as_millis(),
+                json.len()
+            ),
+        );
         if fd <= 0 {
             logging::error("core", "无效的 TUN fd");
             return false;
         }
         stop_engine();
 
+        let t_build = std::time::Instant::now();
         let filter: Arc<FilterEngine> = Arc::new(build_filter(&cfg));
         let rules: Arc<RuleEngine> = Arc::new(RuleEngine::from_config(&cfg));
+        logging::info(
+            "core",
+            format!(
+                "规则编译 分流 {} 条 / 广告 {} 条，耗时 {} ms",
+                rules.rule_count,
+                filter.rule_count(),
+                t_build.elapsed().as_millis()
+            ),
+        );
         let strategy = Arc::new(strategy::StrategySet::from_config(&cfg));
         if strategy.has_errors() {
             for issue in strategy.issues() {
@@ -186,9 +199,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             }
         }
         let stats: Arc<Stats> = Arc::new(Stats::new());
-        stats
-            .hits
-            .set_history_path(cfg.hit_history_file.clone());
+        stats.hits.set_history_path(cfg.hit_history_file.clone());
         stats.hits.set_persist_enabled(cfg.hit_history_enabled);
         crate::outbound::set_tuning(cfg.bbr, stats.clone());
         stats
@@ -197,6 +208,16 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         stats
             .filter_skipped
             .store(filter.skipped as u64, Ordering::Relaxed);
+        *stats.rule_sources.lock().unwrap_or_else(|p| p.into_inner()) = rules
+            .loaded_by_source
+            .iter()
+            .map(|(k, v)| (k.clone(), *v as u64))
+            .collect();
+        *stats.ads_sources.lock().unwrap_or_else(|p| p.into_inner()) = filter
+            .loaded_by_file
+            .iter()
+            .map(|(k, v)| (k.clone(), *v as u64))
+            .collect();
         let mut dns_cfg = cfg.dns.clone();
         dns_cfg.block_aaaa = cfg.dns.block_aaaa || !cfg.ipv6;
         let mut dns = DnsEngine::new(
@@ -386,10 +407,20 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStats<'local>(
                     .ctx
                     .strategy_snapshot()
                     .health_json(&engine.ctx.health);
+                let (cache_hits, cache_misses, cache_len) = engine
+                    .ctx
+                    .rules
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .decision_cache_snapshot();
                 match serde_json::from_str::<serde_json::Value>(&stats_json) {
                     Ok(mut value) => {
                         if let Some(obj) = value.as_object_mut() {
                             obj.insert("groups".to_string(), groups);
+                            obj.insert(
+                                "decisionCache".to_string(),
+                                serde_json::json!({"hits": cache_hits, "misses": cache_misses, "entries": cache_len}),
+                            );
                         }
                         serde_json::to_string(&value).unwrap_or(stats_json)
                     }
@@ -537,36 +568,57 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeProbeNodes<'local>(
             let nodes: Vec<config::Node> = serde_json::from_value(v["nodes"].clone())?;
             let url = v["url"]
                 .as_str()
-                .unwrap_or("https://www.gstatic.com/generate_204")
+                .unwrap_or("http://www.gstatic.com/generate_204")
                 .to_string();
             let timeout_ms = v["timeoutMs"].as_u64().unwrap_or(5000).clamp(500, 15000);
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(4)
                 .enable_all()
                 .build()?;
             let results = rt.block_on(async move {
-                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(10));
                 let mut set = tokio::task::JoinSet::new();
                 for node in nodes {
                     let sem = sem.clone();
                     let url = url.clone();
                     set.spawn(async move {
                         let _permit = sem.acquire().await.ok();
-                        let start = std::time::Instant::now();
-                        let r = outbound::probe_node(
-                            &node,
-                            &url,
-                            std::time::Duration::from_millis(timeout_ms),
-                        )
-                        .await;
-                        let ms = start.elapsed().as_millis() as u64;
+                        // 总 deadline 仍是 timeoutMs：http 拿 2/3，回退 https 只花剩余时间，
+                        // 不再对半切（旧法慢节点第二轮 TLS 没握完就被判死）。
+                        let total = std::time::Duration::from_millis(timeout_ms);
+                        let deadline = std::time::Instant::now() + total;
+                        let mut via = "direct";
+                        // 只计「最后一段」耗时：回退节点不再把第一轮死等算进显示延迟。
+                        let mut attempt_start = std::time::Instant::now();
+                        let mut r = outbound::probe_node(&node, &url, total * 2 / 3).await;
+                        if let Err(e) = &r {
+                            // 仅连接层错误才回退；4xx/解析失败直接出结果，不白跑第二轮。
+                            if e.connect_layer() && url.starts_with("http://") {
+                                let remain =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if remain > std::time::Duration::from_millis(200) {
+                                    let alt = url.replacen("http://", "https://", 1);
+                                    via = "https-fallback";
+                                    attempt_start = std::time::Instant::now();
+                                    r = outbound::probe_node(&node, &alt, remain).await;
+                                }
+                            }
+                        }
+                        let ms = attempt_start.elapsed().as_millis() as u64;
                         match r {
                             Ok(_) => serde_json::json!({
-                                "name": node.name, "ok": true, "ms": ms, "error": "",
+                                "name": node.name, "ok": true, "ms": ms, "error": "", "via": via, "reason": "",
                             }),
-                            Err(e) => serde_json::json!({
-                                "name": node.name, "ok": false, "ms": ms, "error": e.to_string(),
-                            }),
+                            Err(e) => {
+                                crate::logging::info(
+                                    "health",
+                                    format!("{} 失败 {} ({})", node.name, e.kind.as_str(), e.msg),
+                                );
+                                serde_json::json!({
+                                    "name": node.name, "ok": false, "ms": ms,
+                                    "error": e.msg, "via": via, "reason": e.kind.as_str(),
+                                })
+                            }
                         }
                     });
                 }
@@ -578,7 +630,17 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeProbeNodes<'local>(
                 }
                 out
             });
-            Ok(serde_json::json!({ "results": results }).to_string())
+            let mut fail_by_reason = serde_json::Map::new();
+            for r in &results {
+                if !r["ok"].as_bool().unwrap_or(false) {
+                    let reason = r["reason"].as_str().unwrap_or("connect");
+                    let e = fail_by_reason
+                        .entry(reason.to_string())
+                        .or_insert(serde_json::Value::from(0u64));
+                    *e = serde_json::json!(e.as_u64().unwrap_or(0) + 1);
+                }
+            }
+            Ok(serde_json::json!({ "results": results, "failByReason": fail_by_reason }).to_string())
         },
     ))
     .unwrap_or_else(|_| Ok("{\"results\":[]}".to_string()))
@@ -671,6 +733,78 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeClearQuicBlackhole(
     }
 }
 
+/// 选择槽热切换：只替换指定组的出口快照，规则、DNS、TUN 和既有连接均保持原样。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    group: JString<'local>,
+    node_id: JString<'local>,
+) -> jboolean {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let (Some(group), Some(node_id)) = (
+            read_string(&mut env, &group),
+            read_string(&mut env, &node_id),
+        ) else {
+            return false;
+        };
+        let guard = ENGINE.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(engine) = guard.as_ref() else {
+            return false;
+        };
+        if !engine
+            .ctx
+            .nodes_snapshot()
+            .iter()
+            .any(|n| n.node_id == node_id)
+        {
+            return false;
+        }
+        let _decision = engine
+            .ctx
+            .decision
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if group.is_empty() || group == "PROXY" {
+            *engine
+                .ctx
+                .selected
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Some(node_id.clone());
+            engine
+                .ctx
+                .cfg
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .selected = Some(node_id);
+            return true;
+        }
+        let current = engine
+            .ctx
+            .strategy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(next) = current.with_node_selection(&group, &node_id) else {
+            return false;
+        };
+        *engine
+            .ctx
+            .strategy
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+        engine
+            .ctx
+            .cfg
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .group_selections
+            .insert(group, node_id);
+        true
+    }));
+    matches!(result, Ok(true)) as jboolean
+}
+
 /// 规则热重载（sing-box serviceReload 同款）：只换过滤/分流引擎，TUN 与连接不中断。
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
@@ -712,7 +846,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         let new_mitm = if reuse_mitm {
             old_mitm
         } else {
-            let candidate = mitm::MitmState::build_with_stats(&cfg.mitm, Some(engine.stats.clone()));
+            let candidate =
+                mitm::MitmState::build_with_stats(&cfg.mitm, Some(engine.stats.clone()));
             if candidate.ca_unavailable() {
                 logging::warn("mitm", "热重载未应用：无法加载 MITM CA，继续使用原配置");
                 return -1;
@@ -776,6 +911,24 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .stats
             .filter_skipped
             .store(filter.skipped as u64, Ordering::Relaxed);
+        *engine
+            .stats
+            .rule_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = rules
+            .loaded_by_source
+            .iter()
+            .map(|(k, v)| (k.clone(), *v as u64))
+            .collect();
+        *engine
+            .stats
+            .ads_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = filter
+            .loaded_by_file
+            .iter()
+            .map(|(k, v)| (k.clone(), *v as u64))
+            .collect();
         if let Ok(mut d) = engine.ctx.dns.write() {
             *d = Arc::new(new_dns);
         }
@@ -956,8 +1109,8 @@ fn resolve_rule_transport(
         let selected = cfg
             .selected
             .as_ref()
-            .filter(|name| cfg.nodes.iter().any(|n| n.name == **name))
-            .cloned()
+            .and_then(|id| cfg.nodes.iter().find(|n| n.node_id == *id || n.name == *id))
+            .map(|n| n.name.clone())
             .or_else(|| cfg.nodes.first().map(|n| n.name.clone()));
         match selected {
             Some(node) => {
@@ -1152,13 +1305,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.13.38".into())
+    to_jstring(&mut env, "1.16.8".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
-/// libnanmen_core.so 里读到 `nanmen_core-1.13.38`，不必只信清单文件。
+/// libnanmen_core.so 里读到 `nanmen_core-1.16.8`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.13.38";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.16.8";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

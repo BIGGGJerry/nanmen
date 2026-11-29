@@ -709,9 +709,21 @@ impl MitmEngine {
                 skipped += 1;
                 continue;
             }
-            let section = if action == RewriteAction::Header { "header" } else { "url" };
+            let section = if action == RewriteAction::Header {
+                "header"
+            } else {
+                "url"
+            };
             let identity = rule_meta
-                .get(&format!("{}|{}", section, if r.raw.is_empty() { r.pattern.trim() } else { r.raw.trim() }))
+                .get(&format!(
+                    "{}|{}",
+                    section,
+                    if r.raw.is_empty() {
+                        r.pattern.trim()
+                    } else {
+                        r.raw.trim()
+                    }
+                ))
                 .or_else(|| rule_meta.get(&format!("{}|{}", section, r.pattern.trim())))
                 .map(|m| m.identity());
             rules.push(RewriteRule {
@@ -881,9 +893,13 @@ impl MitmEngine {
 
     /// 命中该 URL 的全部规则（reject 优先判断，body 可叠加）。
     pub fn rules_for(&self, url: &str) -> Vec<&RewriteRule> {
-        let hits: Vec<&RewriteRule> =
-            self.rules.iter().filter(|r| r.url.is_match(url)).collect();
-        self.record_first(url, "url", hits.iter().filter_map(|r| r.identity.clone()), "rewrite");
+        let hits: Vec<&RewriteRule> = self.rules.iter().filter(|r| r.url.is_match(url)).collect();
+        self.record_first(
+            url,
+            "url",
+            hits.iter().filter_map(|r| r.identity.clone()),
+            "rewrite",
+        );
         hits
     }
 
@@ -1349,7 +1365,10 @@ mod tests {
         assert!(!engine.should_mitm("api.bilibili.com"));
         assert_eq!(
             engine.scope_dropped,
-            vec!["api.bilibili.com".to_string(), "grpc.biliapi.net".to_string()]
+            vec![
+                "api.bilibili.com".to_string(),
+                "grpc.biliapi.net".to_string()
+            ]
         );
         assert!(!engine.scope_global);
         assert_eq!(engine.scope_rules, 1);
@@ -1436,7 +1455,8 @@ mod tests {
     fn surge_json_rejects_compile_and_match() {
         use crate::mitm::loon::{LoonAction, RejectKind};
 
-        let dict = r"^https?:\/\/api\.example\.com\/x\/vip\/ads\/materials(?:[\/?]|$) - reject-dict";
+        let dict =
+            r"^https?:\/\/api\.example\.com\/x\/vip\/ads\/materials(?:[\/?]|$) - reject-dict";
         let array = r"^https://api\.example\.com/ads/list reject-array";
         let text = format!("[URL Rewrite]\n{dict}\n{array}");
         let parsed = parse_surge_module(&text);
@@ -1449,11 +1469,23 @@ mod tests {
         });
         assert!(engine.loon_unsupported.is_empty());
         assert_eq!(engine.loon_rules.len(), 2);
-        assert!(engine.loon_rules[0].url.is_match("https://api.example.com/x/vip/ads/materials?test=1"));
-        assert!(!engine.loon_rules[0].url.is_match("https://api.example.com/x/vip/ads/materials_extra"));
-        assert!(matches!(engine.loon_rules[0].action, LoonAction::Reject(RejectKind::JsonObject)));
-        assert!(engine.loon_rules[1].url.is_match("https://api.example.com/ads/list"));
-        assert!(matches!(engine.loon_rules[1].action, LoonAction::Reject(RejectKind::JsonArray)));
+        assert!(engine.loon_rules[0]
+            .url
+            .is_match("https://api.example.com/x/vip/ads/materials?test=1"));
+        assert!(!engine.loon_rules[0]
+            .url
+            .is_match("https://api.example.com/x/vip/ads/materials_extra"));
+        assert!(matches!(
+            engine.loon_rules[0].action,
+            LoonAction::Reject(RejectKind::JsonObject)
+        ));
+        assert!(engine.loon_rules[1]
+            .url
+            .is_match("https://api.example.com/ads/list"));
+        assert!(matches!(
+            engine.loon_rules[1].action,
+            LoonAction::Reject(RejectKind::JsonArray)
+        ));
     }
 
     #[test]

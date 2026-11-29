@@ -21,5 +21,6 @@ object App {
         this.context = context.applicationContext
         this.container = AppContainer(this.context)
         UiPrefs.init(this.context)
+        PresetStore.load(this.context)
     }
 }

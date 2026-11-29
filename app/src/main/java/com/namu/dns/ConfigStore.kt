@@ -1,19 +1,16 @@
 package com.namu.dns
 
+import com.namu.dns.core.config.REMOTE_RULE_SOURCE
+
 import android.content.Context
 import android.os.Build
 import com.namu.dns.core.config.ScriptConfig
+import com.namu.dns.core.repository.NodeIdentity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
 object ConfigStore {
-    /** S3：模块顺序以显式 order 为准；旧模块 order=-1 时按列表下标兜底，不重排。 */
-    fun orderedModules(cfg: AppConfig): List<ModuleSource> =
-        cfg.moduleSources.withIndex()
-            .sortedWith(compareBy({ if (it.value.order >= 0) it.value.order else Int.MAX_VALUE / 2 + it.index }, { it.index }))
-            .map { it.value }
-
     internal fun scriptNodeEnvironment(node: NodeInfo): Map<String, String> = mapOf(
         "nodeName" to node.name,
         "nodeType" to node.type,
@@ -37,7 +34,13 @@ object ConfigStore {
             global.localRules.filter { it.enabled && it.type !in NON_ROUTING_TYPES }
         } else emptyList()
         val seen = local.mapTo(HashSet()) { routingRuleKey(it) }
-        val profile = profileRoutingRules(cfg).filter { seen.add(routingRuleKey(it)) }
+        // 引用行可能写 URL，也可能写规则集 id：前置过滤与展开必须共用同一套解析口径，
+        // 只认 URL 会把按 id 保存的引用整条跳过（规则集明明启用却不生效）。
+        val enabledRemoteKeys = global.ruleSets.filter { it.routingOnly && it.enabled }
+            .flatMap { listOf(it.url, it.id) }.toHashSet()
+        val profile = profileRoutingRules(cfg)
+            .filter { it.source != REMOTE_RULE_SOURCE || it.value in enabledRemoteKeys }
+            .filter { seen.add(routingRuleKey(it)) }
         val (subscriptions, config) = profile.partition(::isSubscriptionRoutingRule)
         var order = 0L
         return expand(local).map { rule ->
@@ -49,9 +52,32 @@ object ConfigStore {
         }
     }
 
-    private val PROFILE_RULE_SOURCES = setOf("Clash 导入", "[Rule]")
+    private val PROFILE_RULE_SOURCES = setOf("Clash 导入", "[Rule]", REMOTE_RULE_SOURCE)
     private val NON_ROUTING_TYPES = setOf("URL-REGEX", "USER-AGENT")
     private val FINAL_RULE_TYPES = setOf("FINAL", "MATCH")
+
+    /**
+     * 3.8.4：规则源重排同步重排 cfg.rules 里的 RULE-SET/DOMAIN-SET 引用行。
+     * 只交换引用行自身占的槽位，手写/订阅规则位置不动；纯函数便于单测。
+     */
+    internal fun reorderRuleSetReferences(rules: List<RuleItem>, sourceOrder: List<RuleSource>): List<RuleItem> {
+        val position = HashMap<String, Int>()
+        sourceOrder.forEachIndexed { i, s ->
+            position[s.id] = i
+            position[s.url] = i
+        }
+        fun refIndex(rule: RuleItem): Int? {
+            if (rule.type != "RULE-SET" && rule.type != "DOMAIN-SET") return null
+            if (rule.source != REMOTE_RULE_SOURCE) return null
+            return position[rule.value]
+        }
+        val slots = rules.withIndex().filter { refIndex(it.value) != null }.map { it.index }
+        if (slots.size < 2) return rules
+        val sorted = slots.map { rules[it] }.sortedBy { refIndex(it) ?: Int.MAX_VALUE }
+        val out = rules.toMutableList()
+        slots.forEachIndexed { i, slot -> out[slot] = sorted[i] }
+        return out
+    }
 
     private fun isSubscriptionRoutingRule(rule: RuleItem): Boolean =
         rule.subscriptionSource.isNotBlank() || rule.source == "订阅"
@@ -203,7 +229,7 @@ object ConfigStore {
             }
             File(target.parentFile, target.name + ".tmp").delete()
         }
-        val names = listOf("cn_domains.txt", "cnip.txt")
+        val names = listOf("cn_domains.txt", "cnip.txt", "geoip_v4.bin", "asn_v4.bin")
         val needCopy = stamp != BuildConfig.VERSION_CODE ||
             names.any { !File(dir, it).exists() }
         if (!needCopy) return
@@ -224,10 +250,17 @@ object ConfigStore {
     fun buildNative(context: Context, cfg: AppConfig, profileName: String = ConfigFileStore.activeName(context)): String {
         val dir = context.filesDir
         val ads = mutableListOf<File>()
+        // 规则文件 → 归属名，只用于 DNS 命中归因（日志显示「哪份规则集命中」），不改匹配。
+        val adsLabels = LinkedHashMap<String, String>()
         // 有远端 manifest 的多规则源时，以 manifest 为准；否则兼容旧的单 rulesUrl。
-        GlobalRuleStore.enabledRuleSets().forEach { src ->
+        GlobalRuleStore.enabledRuleSets().filterNot { it.routingOnly }.forEach { src ->
             val f = globalRuleSetFile(context, src.url)
-            if (f.exists() && f.length() > 0) ads.add(f)
+            if (f.exists() && f.length() > 0) {
+                ads.add(f)
+                adsLabels[f.absolutePath] = src.displayName.ifBlank {
+                    src.url.substringAfterLast('/').ifBlank { "规则集" }.take(36)
+                }
+            }
         }
         // 手动维护的本地广告域名，与服务器 URL 规则相互独立。
         val custom = File(dir, "ads_custom.txt")
@@ -237,12 +270,16 @@ object ConfigStore {
                 .distinct()
                 .joinToString("\n") { "||$it^" },
         )
-        if (custom.length() > 0) ads.add(custom)
+        if (custom.length() > 0) {
+            ads.add(custom)
+            adsLabels[custom.absolutePath] = "本地广告域名"
+        }
 
         // 小火箭式模块：启用中的模块规则合并到本地过滤/分流。
         val moduleBlock = moduleBlockFile(context)
         if (GlobalRuleStore.enabledModules().isNotEmpty() && moduleBlock.exists() && moduleBlock.length() > 0) {
             ads.add(moduleBlock)
+            adsLabels[moduleBlock.absolutePath] = "模块拦截"
         }
 
         val root = JSONObject()
@@ -266,9 +303,13 @@ object ConfigStore {
         // 仅过滤/DNS-only 全部直连，节点不参与转发：不下发节点表，
         // 节点表的问题（重名、坏字段、订阅残留）不再拖累这两种模式的启动。
         val nodelessMode = cfg.mode == "filter_only" || cfg.mode == "dns_only"
-        root.put("selected", if (nodelessMode) "" else cfg.selected ?: "")
+        val defaultNodeId = cfg.selectionIds[NodeIdentity.DEFAULT_GROUP]
+            ?: NodeIdentity.idForReference(cfg.nodes, cfg.selected)
+            ?: cfg.selected.orEmpty()
+        root.put("selected", if (nodelessMode) "" else defaultNodeId)
         root.put("final_policy", cfg.finalPolicy)
-        root.put("block_enabled", cfg.blockEnabled)
+        // 3.9.8：广告过滤总闸删除，拦截全由规则/模块定义；内核恒装广告规则源。
+        root.put("block_enabled", true)
         root.put("block_mode", cfg.blockMode)
         root.put("cn_direct", cfg.cnDirect)
         root.put("block_when_no_node", cfg.blockWhenNoNode)
@@ -407,23 +448,82 @@ object ConfigStore {
             }
         })
         root.put("group_selections", JSONObject().apply {
-            cfg.groupSelections.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) put(k, v) }
+            if (nodelessMode) return@apply
+            cfg.proxyGroups.forEach { group ->
+                val id = cfg.selectionIds[group.name]
+                    ?: NodeIdentity.idForReference(cfg.nodes, cfg.groupSelections[group.name])
+                if (!id.isNullOrBlank()) put(group.name, id)
+            }
         })
+        // ⑩ 规则源里的 URL-REGEX/USER-AGENT 不进连接级路由，收集后下沉 MITM 分区。
+        val ruleSetHttpSinks = mutableListOf<Pair<RuleItem, RuleSource?>>()
+        // 3.9.3：规则集展开结果按正文哈希落盘缓存，正文没变就不再重新解析一遍。
+        val expandCache = RuleSetExpandCache.directory(context)
+        // ② 规则源展开条目自带归因 meta：否则 prepareRoutingRule 兜底归到 config，
+        // 内核 per-source 计数拿不到规则源 id，UI 条数绑不上。
+        var ruleSetMetaOrder = 0L
         root.put("rules", JSONArray().apply {
             val modules = (0 until (moduleRules?.length() ?: 0)).mapNotNull { i ->
                 moduleRules?.optJSONObject(i)?.let(RuleItem::fromJson)
             }
-            routingRules(cfg, GlobalRuleStore.state, modules) { rules ->
+            val global = GlobalRuleStore.state
+            routingRules(cfg, global, modules) { rules ->
                 val routed = rules.flatMap { rule ->
                     if (rule.type != "RULE-SET" && rule.type != "DOMAIN-SET") return@flatMap listOf(rule)
-                    val source = GlobalRuleStore.state.ruleSets.firstOrNull { it.id == rule.value || it.url == rule.value }
-                    val file = if (source != null) globalRuleSetFile(context, source.url) else ruleSetFile(context, rule.value)
-                    val content = runCatching { file.readText() }.getOrDefault("")
-                    if (content.isBlank()) {
+                    val remote = rule.source == REMOTE_RULE_SOURCE
+                    val source = global.ruleSets.firstOrNull {
+                        it.routingOnly == remote && (it.id == rule.value || it.url == rule.value)
+                    }
+                    if (remote && source?.enabled != true) return@flatMap emptyList()
+                    // 模块重建时已把模块自带规则集换成绝对文件路径，直接复用；
+                    // 否则按规则源 / 旧单文件约定定位本地缓存。
+                    val fileBacked = rule.value.startsWith("/")
+                    val file = when {
+                        fileBacked -> java.io.File(rule.value)
+                        source != null -> globalRuleSetFile(context, source.url)
+                        else -> ruleSetFile(context, rule.value)
+                    }
+                    if (!file.exists() || file.length() == 0L) {
                         android.util.Log.w("NamuRules", "规则集尚无本地缓存：${rule.value}")
-                        emptyList()
-                    } else RuleSetExpander.expand(rule.type, content, rule.action, "规则集 ${rule.value}")
-                        .map { it.copy(extendedMatch = rule.extendedMatch, preMatch = rule.preMatch, noResolve = it.noResolve || rule.noResolve) }
+                        return@flatMap emptyList()
+                    }
+                    val label = source?.name?.ifBlank { rule.value }?.let { "规则集 $it" }
+                        ?: rule.source.ifBlank { "规则集 ${file.name}" }
+                    val content = runCatching { file.readText() }.getOrNull()
+                    if (content.isNullOrBlank()) {
+                        android.util.Log.w("NamuRules", "规则集内容为空：${rule.value}")
+                        return@flatMap emptyList()
+                    }
+                    // 3.9.3：分流规则集不再在壳层展开成十万条再序列化（十万条约 3 秒），
+                    // 只把本地缓存文件路径下发，内核按同一套口径自行直读。
+                    // 仍需扫一遍正文：URL-REGEX / USER-AGENT 在连接级判不了，要下沉 MITM。
+                    // 模块自带规则集沿用旧语义（只参与分流），只有订阅/配置里的
+                    // 规则源才把 HTTP 两类下沉 MITM，避免顺手改变模块行为。
+                    if (!fileBacked) {
+                        RuleSetExpander.expandHttpSinks(rule.type, content, label, expandCache).forEach {
+                            ruleSetHttpSinks.add(it to source)
+                        }
+                    }
+                    listOf(
+                        rule.copy(
+                            value = file.absolutePath,
+                            source = label,
+                            noResolve = rule.noResolve,
+                            // 全局规则集把归因绑到规则集 id（界面条数直接读内核 per-source
+                            // 计数）；模块行保留模块自己的 meta，不能改归属。
+                            meta = if (source != null) {
+                                makeMeta(
+                                    "route",
+                                    "${rule.type}|${rule.value}|${rule.action}",
+                                    source.id,
+                                    source.name.ifBlank { label },
+                                    ruleSetMetaOrder++,
+                                )
+                            } else {
+                                rule.meta
+                            },
+                        ),
+                    )
                 }
                 val (expanded, unresolved) = AppUidResolver.expand(context, routed)
                 if (unresolved.isNotEmpty()) {
@@ -474,23 +574,42 @@ object ConfigStore {
                 c.scripts.forEach { sc -> scripts.putIfAbsent(scriptKey(sc), sc) }
             }
             val mitmLocalRules = if (g.localRulesEnabled) g.localRules else emptyList()
-            mitmLocalRules.filter { it.enabled && it.type == "URL-REGEX" }.forEach { rule ->
-                loon.add("${rule.value} ${rule.action}")
-            }
-            mitmLocalRules.filter { it.enabled && it.type == "USER-AGENT" }.forEach { rule ->
-                val regex = buildString {
-                    append("(?i)^")
-                    rule.value.forEach { c ->
-                        when (c) {
-                            '*' -> append(".*")
-                            '?' -> append('.')
-                            else -> append(Regex.escape(c.toString()))
+            fun addHttpRule(rule: RuleItem): String {
+                val action = rule.action.trim().lowercase().let { if (it == "block") "reject" else it }
+                val line = if (rule.type == "URL-REGEX") {
+                    "${rule.value} $action"
+                } else {
+                    val regex = buildString {
+                        append("(?i)^")
+                        rule.value.forEach { c ->
+                            when (c) {
+                                '*' -> append(".*")
+                                '?' -> append('.')
+                                else -> append(Regex.escape(c.toString()))
+                            }
                         }
+                        append('$')
                     }
-                    append('$')
+                    val quoted = regex.replace("\\", "\\\\").replace("\"", "\\\"")
+                    "^.*$ $action user-agent-regex \"$quoted\""
                 }
-                val quoted = regex.replace("\\", "\\\\").replace("\"", "\\\"")
-                loon.add("^.*$ ${rule.action} user-agent-regex \"$quoted\"")
+                loon.add(line)
+                return line
+            }
+            // 本地规则 + 订阅 [Rule] 里的 HTTP 类型：连接级无法判定，统一延后到 MITM 请求阶段。
+            mitmLocalRules.filter { it.enabled }.forEach(::addHttpRule)
+            cfg.rules.filter {
+                it.enabled && it.type in NON_ROUTING_TYPES && isImportedRoutingRule(it)
+            }.forEach(::addHttpRule)
+            // ⑩ 规则源展开出的 HTTP 类型同口径下沉，归因到规则源本身。
+            ruleSetHttpSinks.forEach { (rule, src) ->
+                val line = addHttpRule(rule)
+                mitmMeta["loon|$line"] = makeMeta(
+                    "loon", line,
+                    src?.id ?: GlobalRuleStore.ID_LOCAL_RULES,
+                    src?.name ?: "规则集",
+                    mitmMetaOrder++,
+                )
             }
             scripts.values.toList().forEach { sc ->
                 val key = scriptKey(sc)
@@ -555,7 +674,7 @@ object ConfigStore {
             put("rule_meta", JSONArray(mitmMeta.values.map { it.toJson() }))
             // CA 必须与 MitmManager.caFile 保持一致；未导出前内核会自行生成。
             put("ca_file", File(File(dir, "mitm"), "ca.pem").absolutePath)
-            put("body_limit", 2 * 1024 * 1024)
+            put("body_limit", 8 * 1024 * 1024)
             put("fail_open_ttl", 300)
             put("upstream_insecure", false)
             // 按 App MITM：配置里保留包名（可读、换机可重解析），下发前才展开成 UID。
@@ -578,8 +697,15 @@ object ConfigStore {
             "ads_files",
             JSONArray().apply { ads.forEach { put(it.absolutePath) } },
         )
+        root.put(
+            "ads_file_labels",
+            JSONObject().apply { adsLabels.forEach { (path, label) -> put(path, label) } },
+        )
         root.put("cn_domains_file", File(dir, "cn_domains.txt").absolutePath)
         root.put("cn_ip_file", File(dir, "cnip.txt").absolutePath)
+        // 离线国家/ASN 段表；文件缺失时内核只保留 CN（cnip 兜底）并在日志说明。
+        root.put("geoip_db_file", File(dir, "geoip_v4.bin").absolutePath)
+        root.put("asn_db_file", File(dir, "asn_v4.bin").absolutePath)
         return root.toString()
     }
 
@@ -638,6 +764,34 @@ object ConfigStore {
         return File(File(context.filesDir, "scripts"), "script_${digest.take(32)}.js")
     }
 
+    /**
+     * 只读本地脚本缓存补正文，不联网。
+     *
+     * 模块原文里 script-path 只是一个 URL，正文要靠同步单独下载落盘。装配内核配置和
+     * 模块详情页都必须走这里：详情页只 `ModuleParser.parse` 的话正文永远是空的，
+     * 已缓存的脚本会全部显示成「不可用 · 脚本正文未缓存」。
+     */
+    fun cachedScriptBody(context: Context, scriptPath: String): String {
+        if (scriptPath.isBlank()) return ""
+        val cache = scriptCacheFile(context, scriptPath)
+        if (!cache.exists() || cache.length() == 0L) return ""
+        return runCatching { cache.readText() }.getOrDefault("")
+    }
+
+    /** 按本地缓存补全模块里所有脚本正文（不联网），供展示与装配共用。 */
+    fun fillScriptBodiesFromCache(context: Context, parsed: ParsedModule): ParsedModule {
+        if (parsed.scripts.isEmpty()) return parsed
+        return parsed.copy(
+            scripts = parsed.scripts.map { rule ->
+                if (rule.source.isNotBlank()) {
+                    rule
+                } else {
+                    rule.copy(source = cachedScriptBody(context, rule.scriptPath))
+                }
+            },
+        )
+    }
+
     fun scriptKey(rule: ScriptConfig): String =
         "${rule.phase}|${rule.pattern}|${rule.name}|${rule.scriptPath}"
 
@@ -650,6 +804,8 @@ object ConfigStore {
      * 模块被关闭/删除时，旧聚合文件会被清空，不会继续生效。
      */
     fun rebuildModules(context: Context, cfg: AppConfig) {
+        // 规则集展开缓存目录（3.9.3）：正文哈希命中就跳过重新解析。
+        val expandCache = RuleSetExpandCache.directory(context)
         val blocks = LinkedHashSet<String>()
         val allows = LinkedHashSet<String>()
         val routes = mutableListOf<RuleItem>()
@@ -707,24 +863,30 @@ object ConfigStore {
                     return@rsLoop
                 }
                 val content = runCatching { cache.readText() }.getOrDefault("")
+                val ruleSetLabel = src.name.ifBlank { "模块" } + "·规则集"
+                // 3.9.3：模块附带的规则集同样只下发文件路径、由内核直读，
+                // 展开结果只用来算诊断条数（走内容哈希缓存，正文没变不重复解析）。
                 val res = RuleSetExpander.expandDetailed(
                     rs.kind,
                     content,
                     rs.action,
-                    src.name.ifBlank { "模块" } + "·规则集",
+                    ruleSetLabel,
+                    expandCache,
                 )
-                routes.addAll(
-                    res.items.map { rule ->
-                        rule.copy(
-                            meta = rule.meta ?: makeMeta(
-                                "route",
-                                "${rule.type}|${rule.value}|${rule.action}",
-                                src.id,
-                                src.name.ifBlank { "模块" } + "·规则集",
-                                ruleOrder++,
-                            ),
-                        )
-                    },
+                routes.add(
+                    RuleItem(
+                        type = rs.kind,
+                        value = cache.absolutePath,
+                        action = rs.action,
+                        source = ruleSetLabel,
+                        meta = makeMeta(
+                            "route",
+                            "${rs.kind}|${rs.url}|${rs.action}",
+                            src.id,
+                            ruleSetLabel,
+                            ruleOrder++,
+                        ),
+                    ),
                 )
                 if (res.note != null || res.items.isEmpty()) {
                     ruleSetIssues.add(
@@ -777,12 +939,10 @@ object ConfigStore {
             val legacyChain = parsed.generalOptions["legacy-chain"]
                 ?.let { it.equals("true", ignoreCase = true) || it == "1" } ?: false
             parsed.scripts.forEach { rule ->
-                var body = rule.source
-                if (body.isBlank() && rule.scriptPath.isNotBlank()) {
-                    val cache = scriptCacheFile(context, rule.scriptPath)
-                    if (cache.exists() && cache.length() > 0) {
-                        body = runCatching { cache.readText() }.getOrDefault("")
-                    }
+                val body = if (rule.source.isNotBlank()) {
+                    rule.source
+                } else {
+                    cachedScriptBody(context, rule.scriptPath)
                 }
                 if (body.isBlank()) {
                     scriptIssues.add("${src.name.ifBlank { "模块" }}｜${rule.name}: 脚本正文未缓存，不会执行")
@@ -901,7 +1061,7 @@ object ConfigStore {
     /** 所有当前会参与本地过滤的规则文件。 */
     fun ruleFiles(context: Context, cfg: AppConfig): List<File> {
         val files = mutableListOf<File>()
-        GlobalRuleStore.enabledRuleSets().forEach { src ->
+        GlobalRuleStore.enabledRuleSets().filterNot { it.routingOnly }.forEach { src ->
             globalRuleSetFile(context, src.url).takeIf { it.exists() && it.length() > 0 }?.let { files.add(it) }
         }
         File(context.filesDir, "ads_custom.txt").takeIf { it.exists() && it.length() > 0 }?.let { files.add(it) }

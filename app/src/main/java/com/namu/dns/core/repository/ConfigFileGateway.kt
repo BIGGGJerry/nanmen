@@ -5,6 +5,15 @@ import com.namu.dns.AppConfig
 import com.namu.dns.ConfigFileStore
 import com.namu.dns.ConfigStore
 
+/** 配置文件元信息，仅用于迁移与展示。 */
+data class ConfigEntry(
+    val name: String,
+    val size: Long,
+    val modified: Long,
+    val active: Boolean,
+    val isDefault: Boolean,
+)
+
 /** 配置文件磁盘访问抽象：仓库只关心“读/写/删/列”，单测可用内存实现。 */
 interface ConfigFileGateway {
     fun ensureDefault(cfg: AppConfig)
@@ -13,8 +22,6 @@ interface ConfigFileGateway {
     fun save(name: String, cfg: AppConfig): Boolean
     fun exists(name: String): Boolean
     fun delete(name: String): Boolean
-    fun importedNodes(name: String): List<com.namu.dns.NodeInfo> = emptyList()
-    fun saveImportedNodes(name: String, nodes: List<com.namu.dns.NodeInfo>): Boolean = false
 }
 
 class AndroidConfigFileGateway(private val context: Context) : ConfigFileGateway {
@@ -34,9 +41,4 @@ class AndroidConfigFileGateway(private val context: Context) : ConfigFileGateway
     override fun exists(name: String): Boolean = ConfigFileStore.exists(context, name)
 
     override fun delete(name: String): Boolean = ConfigFileStore.delete(context, name)
-
-    override fun importedNodes(name: String) = ConfigFileStore.importedNodes(context, name)
-
-    override fun saveImportedNodes(name: String, nodes: List<com.namu.dns.NodeInfo>) =
-        ConfigFileStore.saveImportedNodes(context, name, nodes)
 }

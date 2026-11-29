@@ -1,3 +1,125 @@
+# 南门DNS 4.0 正式版（内核 1.16.8，versionCode 186）
+
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-source.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+
+> 2026-11-29 4.0 正式版：iOS27 风格 UI 全量落地 + 三项内核/启动优化，正式包改走 release 变体。
+> ① 视觉层：GlassDock 收窄至 340×64，卡片圆角 24dp / 对话框 30dp，Success 色统一 0xFF34C759，设置页改彩色图标 + 分区标题（路由 / 重写与脚本 / 配置管理 / 诊断与恢复）。
+> ② 交互收尾：模块页大标题左对齐、滚过 40dp 折叠为栏内居中标题（`ShadowTopBar` 新增 `collapse` 参数）；方案胶囊显示「方案 · X」，四处「FINAL」统一叫「最终策略」（规则类型关键字不变）。
+> ③ UDP 目标表缩容：上限 512→256、空闲回收 90s→25s，静态缓冲上限 64MB→32MB，单目标 64K 收发缓冲不动（QUIC 需要）；补 3 条验收单测（迟到回包丢弃计数、有会话静默超 25s 不被误收、表满淘汰后仍能建连）。
+> ④ 熔断只补诊断：新增「120s 窗口内有端口失败记账的 IP 数」「当前冷却中 IP 数」，抑制次数为 0 不再等于没记录。
+> ⑤ Baseline Profile：手写 `baseline-prof.txt` 覆盖 `NamuApp` / `MainActivity` / 主导航与各主页面、配置与节点存储；引入 `profileinstaller`，侧载也进后台编译队列；release 包内含 `assets/dexopt/baseline.prof`。
+> ⑥ 16KB 对齐核对：双 ABI 三个 LOAD 段 `align=0x4000`。内核升级为 nanmen_core-1.16.8，内核单测 384/384。
+
+# 南门DNS 3.9.3 正式版（内核 1.16.0，versionCode 176）
+
+> 2026-11-28 3.9.3 正式版：规则集改为内核直读文件，并给展开结果加内容哈希缓存。分流规则集不再由壳层展开成十万级条目再序列化成 JSON 下发（十万条单次应用约 3 秒），壳层只下发「本地缓存文件路径 + 类型 + 策略」，内核在加载配置时按同一套口径自行解析，规则位置、pre-matching / extended-matching、no-resolve 与 per-source 归因都不变；实测十万条约百余毫秒。壳层仍要扫一遍正文，但只为把 URL-REGEX / USER-AGENT 下沉 MITM，并加了正文预筛。同步计数、模块诊断、HTTP 两类下沉的结果按「格式版本 + 类型 + 策略 + 正文 SHA-256」落盘缓存，正文没变直接复用，变了自然换 key。内核升级为 nanmen_core-1.16.0。
+
+> 2026-11-28 3.9.3 兼容性与一致性修复：① 前置过滤、展开与热重载共用同一套规则集引用解析，用 id 保存的引用不再被跳过；② HTTP/2 上游断连不再被误判成客户端弃流，错误串带 `upstream/` 来源标记，只有确认是客户端取消才跳过 502 分支；③ 规则文件读入时去掉 UTF-8 BOM，首行 `# NAME: 中文名` 与首条规则不再漏识别，并补了导入 / 200 同步 / 304 读缓存的回归用例；④ 换源改为「先下载校验成功，再一次性提交缓存 + 规则源 + 引用行」，新地址超时或 404 时保留上一版，不再让旧分流规则失效；⑤ 规则集内容真的更新后一律触发热重载，DNS 过滤源同步成功也会立即生效，日志统一为「规则集已更新」；⑥ HTTP/2 解压后超限改为跳过正文改写、按原头有界转发完整原始压缩数据，不再返回「能解压但解析不了」的截断 JSON；⑦ 后台同步合并时用途以当前状态为准，同步期间把同一 URL 从 DNS 过滤改成分流不会被旧快照写回 `routingOnly`。
+
+> 2026-11-28 3.9.2 正式版：规则集支持服务器声明中文名称，并修复 h2 两处数据面问题。规则集正文任意注释行可写 `# NAME: 广告拦截`（`NAME` 不区分大小写，最长 80 字符），导入、普通同步和 HTTP 304 读取缓存时都会解析；服务器声明优先，没有声明时保留已有名称，首次导入仍回退 URL 文件名。h2 普通文本响应将「真正解码失败」与「成功解压但输出超限」分开：前者仍原样直通，后者保留上限内前缀并重建 Content-Encoding / Content-Length，不再因解压后超限放行完整正文；原始压缩正文超限仍走有界流式直通。客户端在响应送达前弃流的日志补充经过脱敏的 host+path，便于定位未送达请求。内核升级为 nanmen_core-1.15.1。
+
+# 南门DNS 3.9.1 正式版（内核 1.15.0，versionCode 174）
+
+> 2026-11-28 3.9.1 正式版：规则集显示与页面归属收口。规则集标题不再回退到 `mod_...` 哈希 id：新导入按 URL 最后一段文件名生成可读名称（去扩展名、解码 URL 转义），旧数据即使没有保存名称也会即时显示推导名；已有自定义名称保持不变。例如 `mintleaf-rules-ads-lite.txt` 显示为 `mintleaf-rules-ads-lite`。模块页不再显示规则集条目，只保留模块、额外重写与本地重写；规则集的开关、排序、同步、换源仍统一在「分流 → 规则集」。同步修正模块页隐藏规则集后的拖拽排序下标。规则、方案与内核数据面不变。
+
+# 南门DNS 3.9.0 正式版（内核 1.15.0，versionCode 173）
+
+> 2026-11-28 3.9.0 正式版：新增「方案」。单配置下不改回多 Profile，而是在全局规则库之上加一层开关快照：一个方案记录分流模式、FINAL、广告过滤开关、本地规则开关，以及模块 / 规则集 / 额外 MITM 的启用状态与相对顺序，不存规则内容和节点。入口放在分流页顶部「方案」行（原模块页菜单里的「状态预设」升级并移走，模块页不再保留该入口），对话框内可存为方案、应用、改名、删除。不单独保存「当前方案 id」，按当前状态反推命中哪个方案，改动任何一项即显示「自定义」；方案未记录的新条目可自由开关，方案里已删除的条目不参与比较并在下次保存时清理；应用时若分流模式变化走 VPN 重启，否则热应用。旧预设文件兼容（无分流段的旧方案只恢复开关与顺序）。备份文件新增 `presets` 段，旧备份没有该段时保留本机方案。内核与数据面不变。
+
+# 南门DNS 3.8.9 正式版（内核 1.15.0，versionCode 172）
+
+> 2026-11-28 3.8.9 正式版：规则集导入边界修复 + 模块页入口收口。规则集改为「一 URL 一源」：同一列表先按 REJECT 再按代理导入时复用原条目并切换语义，不再生成两条同 id（id 是 URL 哈希）的源导致开关/排序/换源串台；存量同 URL 双源在读取时自动去重（优先保留分流源）。同 URL 换策略再导入会更新引用行，不再静默忽略；源切回 DNS 过滤时同步删除引用行；换源改写同时覆盖写 url 与写 id 的引用行。模块页导入菜单删除「导入规则集」（统一走规则页添加规则对话框），「同步全部已启用模块」只同步模块，不再顺带同步规则集（规则集同步保留在规则集页右上角）；删除失去调用方的旧 `importRuleSet` 与无 composable 的死路由 `ConfigRoute`。内核与数据面不变。
+
+# 南门DNS 3.8.8 正式版（内核 1.15.0，versionCode 171）
+
+> 2026-11-28 3.8.8 正式版：规则集导入收口。规则集页删除全部导入入口（页内＋、空态点击、手动规则 URL 行），只保留管理（开关/排序/换源/删除）与右上角同步；导入统一走「规则」页添加规则对话框的类型+策略选择：RULE-SET/DOMAIN-SET+URL 导入后归规则集页管理（REJECT→DNS 过滤源；DIRECT/PROXY/策略组→分流源+cfg.rules 引用行插在 FINAL 前），不再落本地规则行；其余类型仍留本地规则。规则集行新增语义徽标（DNS 过滤/直连/代理/分流）。换源保留引用行策略（replaceRuleSetUrl）。内核与数据面不变。
+
+# 南门DNS 3.8.7 正式版（内核 1.15.0，versionCode 170）
+
+> 2026-11-28 3.8.7 正式版：配置页按 Shadowrocket 配置详情格局重排为四卡（分区计数卡：通用/规则/Hosts/URL 重写/头部重写/正文重写/脚本/代理分组；规则集 URL 卡；编辑纯文本/校验/导出卡；测试规则/恢复快照/恢复默认卡）。原「连接与路由」并入通用页：IPv6/首选 IPv6/Fake-IP 应答/DNS 覆写/备用 DNS/跳过代理/嗅探，红减绿加列表样式，解析策略/按域名 DNS/高级 DNS 保留在后；新增配置级脚本页（启停+参数）。远端配置 URL 入口退役（与规则集/通用页重复，解析兼容保留）。删除内置规则随包快照（assets/snapshot 与播种逻辑），首装不再自带规则/模块/脚本缓存，全部由用户 URL/模块导入。清理 lint UnusedResources：删 ic_tab_config/ic_tab_data/ic_tab_nodes 三个未引用 Dock 图标。内核与数据面不变。
+
+# 南门DNS 3.8.3–3.8.6（补记，据代码注释回溯）
+
+> 这几版未在 README 留档，以下按源码注释可核实的内容补记，不代表完整变更清单：3.8.4 节点页并入首页（小火箭格局），`NodesRoute` 退役，通知「切换节点」直达首页；规则源 / 规则集改为 `GlobalRuleStore` 单一事实源，`cfg.ruleSources` 仅作内核条数镜像；规则源上移/下移与重排同步重排 `cfg.rules` 里的 RULE-SET / DOMAIN-SET 引用行。3.8.6 规则集增删改 / 开关 / 排序全走 `Actions`，规则集 id 为 URL 哈希；规则集页右上角新增同步动作（原分流页「立即同步规则源」收敛到此）；证书与 HTTPS 解密配置归设置页，模块页不再放入口；本地文件格局参考小火箭，规则 / 规则集各一个二级入口。3.8.3 与 3.8.5 在源码中没有可核实的改动注释，不补写。
+
+# 南门DNS 3.8.2 正式版（内核 1.15.0，versionCode 165）
+
+> 2026-11-28 3.8.2 正式版：按《南门DNS 解耦重构方案 v2.3》完成 **P2 三页替换**。底部 Dock 收敛为「首页 / 节点 / 分流 / 模块 / 设置」：节点页直接承载多订阅源（启停、筛选、重命名入口）与节点列表/延迟/选择、策略组入口；分流页直接承载运行模式与 FINAL、规则来源列表（开关 + 上移/下移排序 + 内核实际条数）、本地规则与规则源管理入口；模块页保留模块开关/拖拽排序，并新增「HTTPS 解密与 MITM 域名」入口。数据统计与配置管理移入设置，详情路由保留用于深链；内核与 P1 数据面不变，应用版本 3.8.2 / 165，内核仍为 nanmen_core-1.15.0。
+
+> P2 验证：Kotlin 327/327、Rust 主套件 364/364 通过；`verifyKernel`、`lintVitalRelease`、`assembleRelease` 通过，APK 16KB 对齐与 v3 验签正常，证书与 3.7.1 基线一致；无真机回归，页面在 Android 12+ 实机上的滚动与 Dock 安全区需装机复核。
+
+# 南门DNS 3.8.0 正式版（内核 1.15.0，versionCode 163）
+
+> 2026-11-27 3.8.0 正式版：按《南门DNS 解耦重构方案 v2.3》完成 P1 六项。模块管线收口到 `GlobalRuleStore.state.modules` 单一事实来源，模块页计数、备份/恢复与排序不再读配置里的旧 `moduleSources`；Loon 脚本按清单内 API 兼容（`$request/$response/$persistentStore/$httpClient/$notification/$argument` 等），未支持能力在模块页明确标注并带脚本名；`USER-AGENT` / `URL-REGEX` 不再被静默丢弃，本地规则、订阅规则与模块规则统一下沉 MITM，在解出请求头/URL 后判定；`GEOIP` 支持任意两位国家/地区码与 `AS+数字`（内置 DB-IP Lite IPv4 段表，CN 仍保留 cnip 兜底，IPv6 不命中）；每个订阅源可单独设置节点筛选（`-关键词`、`re:正则`）与重命名（前缀、`{name}`、`s/旧/新/`），筛掉的节点会同步从组/规则引用中安全摘除；`url-test` 按运行时健康探测自动选最优并遵守 30 秒切换门限，组页显示当前出口。仍未承诺 Loon 全生态、ECH/QUIC v2/0-RTT。
+
+> 数据面延续 3.7.2：节点全局库 + 永久 nodeId、单配置、连接层 REJECT、全端口嗅探、规则源实际条数绑定。GEOIP 数据来自 DB-IP Lite（CC BY 4.0，见 `docs/THIRD_PARTY_DATA.md`），脚本兼容清单见 `docs/LOON_SCRIPT_API.md`。
+
+> 自动化验收：Rust 457/457 通过（363 主套件 + 94 集成/协议，另有 1 项性能基准单独执行）；Kotlin 325/325 通过。1 万 DOMAIN-SUFFIX 规则决策基准（release）：冷 P95 11.652μs、热 P95 0.210μs，热命中 2000 次。`verifyKernel`、`lintVitalRelease`、`assembleRelease` 均通过；双 ABI 包内 `.so` 与 Release 构建产物逐字节一致并含 `nanmen_core-1.15.0` 标记，APK 通过 16KB 对齐和 v3 验签，签名证书与 3.7.1 基线一致。GEOIP/ASN 为 IPv4 离线库；真机安装、节点热切换与 GEOIP 实际命中仍需设备复核，不以 JVM/主机测试替代真机结论。
+
+# 南门DNS 3.7.2 正式版（内核 1.14.0，versionCode 162）
+
+> 2026-11-27 3.7.2 正式版：按《南门DNS 解耦重构方案 v2.3》完成节点、配置与运行状态解耦。节点进入全局独立节点库，以永久 `nodeId` 定位，SID 仅用于订阅刷新继承；改名、重排与唯一三元组凭证轮换保留选择，SID 冲突不自动继承并在节点页提示。配置只保存分流、去广告与策略组定义，导入直接应用到当前单配置，不创建第二份日常 Profile；节点、订阅和各组选择不随配置导入、导出、恢复或重置改变。切节点通过 JNI 只替换运行时出口，不改配置、不清规则决策缓存、不重启 VPN。配置变更前自动保留最近 10 份不可变快照。
+
+> 数据面补齐连接层 REJECT 与全端口 TLS/HTTP 首包嗅探：显式本地/模块路由优先，未命中显式路由时才由模块/DNS 过滤补齐拦截；没有域名或超过 60ms 预算仍进入 IP/端口/FINAL 判定。规则引擎增加 4096 容量 LRU、域名哈希候选和 IPv4/IPv6 CIDR 区间索引，缓存只保存 Action/说明/归因，不冻结具体节点出口；修复索引合并与 `filter_only` 模式顺序，保持 pre-matching、普通规则、IP 延后及 FINAL 的既有优先级。Loon 兼容仍限方案清单内能力，不宣称全生态或 ECH/QUIC v2/0-RTT 已支持。
+
+> 自动化验收：Rust 454/454 通过（361 主套件 + 93 集成/协议，另有 1 项性能基准单独执行）；Kotlin 320/320 通过。1 万 DOMAIN-SUFFIX 规则决策基准：冷 P95 68.414μs、热 P95 1.358μs，热命中 2000 次、缓存容量 501/4096。`verifyKernel`、`lintVitalRelease`、`assembleRelease` 均通过；双 ABI 包内 `.so` 与 Release 构建产物逐字节一致并含 `nanmen_core-1.14.0` 标记，APK 通过 16KB 对齐和 v3 验签，签名证书与 3.7.1 基线一致。真机安装后的节点热切换、配置迁移与嗅探开/关连接延迟仍需在设备上复核，不以 JVM 测试替代真机结论。
+
+# 南门DNS 3.7.1 正式版（内核 1.13.47，versionCode 161）
+
+> 2026-11-27 3.7.1 正式版：补齐 REALITY/uTLS 与 `flow=xtls-rprx-vision`。VLESS/Trojan 支持 `security=reality`、`pbk`、`sid`、`client-fingerprint`；客户端用 shaped-rustls 塑形 ClientHello，首包带真实的 X25519MLKEM768 混合 key share 与 32 字节会话 ID，按 REALITY 规范完成 X25519 + HKDF-SHA256 + AES-256-GCM 认证，并用服务端 Ed25519 证书的 HMAC 校验目标站点。Vision 按 Xray 的 `[UUID][cmd][contentLen][paddingLen][content][padding]` 帧封装上行、解包下行，服务端不再报 `client flow is empty`。已用官方 Xray 26.11.9 REALITY 服务端完成握手与 VLESS 回显互操作。保留 3.7.0 的 Hysteria2 Gecko、3.6.9 的 Salamander 及更早能力；内核 `nanmen_core-1.13.47` 双 ABI 重编。
+
+> 验收：Rust 448/448、Kotlin 309/309、lintVitalRelease 通过；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.47` 标记。源码包已剔除 `keystore/`、`keystore.properties`、`local.properties` 与构建产物。
+
+## 南门DNS 3.7.0 正式版（内核 1.13.46，versionCode 160）
+
+> 2026-11-27 3.7.0 正式版：按“10 进 1”把 3.6.9 进位到 3.7.0，并补齐 Hysteria2 Gecko 混淆。Gecko 包在 Salamander 外面再加一层握手整形：短头 QUIC 包原样走 Salamander；长头握手包拆成 2–8 个随机长度分片，每片写成 `[0x80][msgID][chunkIdx:4|totalChunks:4][padLen u16][random padding][chunk]`，再把最终 UDP 包填充到 512–1200 字节，最后逐片做 Salamander。客户端中继按 `msgID` 重组乱序/重复到达的分片，30 秒 TTL、64 个并发包上限；短头包直接透传。订阅支持 `obfs=salamander|gecko`、Clash `obfs`、Loon `obfs`/`obfs-password`；手动节点可切换 Salamander/Gecko，分享链接与标签同步（`Hysteria2·Gecko`）。其他混淆算法仍明确拒绝。除本地双中继 e2e 外，已用官方 Hysteria 2 服务端（真实 Gecko、min/max 512/1200）完成 UDP 回显互操作验证。保留 3.6.9 的 Salamander、3.6.8 的 AnyTLS/远程规则集/本地模块同步；内核 `nanmen_core-1.13.46` 双 ABI 重编。
+
+> 验收：Rust 446/446（358 主套件 + 88 集成/协议，含 Gecko 分片/乱序重组单测、Salamander/Gecko 双中继 UDP e2e、官方 Hysteria 服务端互操作）、Kotlin 302/302、lintVitalRelease 通过；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.46` 标记。
+
+# 南门DNS 3.6.9 正式版（内核 1.13.45，versionCode 159）
+
+> 2026-11-27 3.6.9 正式版：补齐 Hysteria2 Salamander 混淆。内核按官方算法处理每个 QUIC 包：附加 8 字节随机 salt，计算 `BLAKE2b-256(psk + salt)`，载荷逐字节异或哈希前 32 字节；客户端在本地 `127.0.0.1`/`[::1]` 起 UDP 中继，quinn 只连中继，真实服务器地址由中继转发并自动加/解混淆，TCP 与 UDP relay 共用同一条混淆路径。`Node.method=salamander`、`Node.flow=obfs-password` 走现有节点 JSON/配置链路，不新增字段。订阅支持 `hysteria2://...?obfs=salamander&obfs-password=...`、Clash `obfs`/`obfs-password`、Loon `[Proxy] Hysteria2` 的 `obfs`/`obfs-password`；手动节点新增“Salamander 混淆”开关与密码输入，分享链接回写 `obfs`/`obfs-password`，节点标签显示 `Hysteria2·Salamander`。非 Salamander（如 Gecko）继续明确拒绝，不导入必然连不上的节点。新增 Salamander 加解混淆纯函数单测与“客户端中继 + 服务端解混淆代理 + 本地 h3 QUIC 服务端”的双向 UDP 端到端验收。保留 3.6.8 的 AnyTLS TCP、远程规则集与本地模块同步修复；内核 `nanmen_core-1.13.45` 双 ABI 重编。
+
+> 验收：Rust 442/442（355 主套件 + 87 集成/协议，含 Salamander 单测与双中继 UDP e2e、AnyTLS、Loon 远程规则集、Hysteria2 UDP 分片重组）、Kotlin 300/300、lintVitalRelease 通过；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.45` 标记。
+
+# 南门DNS 3.6.8 正式版（内核 1.13.44，versionCode 158）
+
+> 2026-11-27 3.6.8 正式版：在 3.6.7 的 Loon `[Remote Rule]` 远程规则集与 Hysteria2 UDP 基础上，补齐 AnyTLS TCP 出站。内核新增 `core/src/proto/anytls.rs`：TCP + TLS 建连后发送 `SHA256(password)` 32 字节、padding 长度 `u16` 与 30 字节随机 padding 完成认证；随后发送 `cmdSettings`（`v=1`、`client=南门DNS-3.6.8`、默认 padding scheme 的 MD5）与 `cmdSYN`（streamId 1，SOCKS5 地址支持域名/IPv4/IPv6 + 2 字节大端端口）。会话帧为 `[command u8][streamId u32 BE][data length u16 BE][data]`，已处理 PSH、FIN、Alert、SYNACK；TLS 会话层与应用侧通过 `tokio::io::duplex` 解耦，读写半独立循环。订阅支持 `anytls://password@host:port?sni=...&insecure=1`、Clash `type: anytls`，Loon `[Proxy]` 支持 `AnyTLS` 类型，手动节点、分享链接与节点标签同步开放。AnyTLS 协议本身不做 UDP，节点按 `udp: false` 下发；当前每个目标 TCP 连接新建一个 AnyTLS 会话，未做跨连接复用。新增本地受控 TLS 服务端端到端验收：校验密码哈希、padding、Settings 与 SYN 目标，并回显 PSH。保留 3.6.7 的远程规则集/Hysteria2 UDP、3.6.6 的 Loon `[Plugin]`/TUIC UDP、3.6.5 的 Loon 端口规则等全部改动；内核 `nanmen_core-1.13.44` 双 ABI 重编。
+
+> 验收：Rust 437/437（351 主套件 + 86 集成/协议，含 AnyTLS TLS 认证/Settings/SYN/PSH 回显、Clash/Loon/URI 导入、Hysteria2 UDP 分片重组、Loon `[Remote Rule]` 注册回滚）、Kotlin 297/297、lintVitalRelease 通过；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.44` 标记。
+
+# 南门DNS 3.6.7 正式版（内核 1.13.43，versionCode 157）
+
+> 2026-11-27 3.6.7 正式版：合入 3.6.3-Loon远程规则集累计源码增量，并保留 3.6.6 的 Loon `[Plugin]` 导入、TUIC TCP/UDP 与 Hysteria2 TCP。规则侧新增 Loon `[Remote Rule]`：仅接受 HTTPS URL，`tag` 作为模块名，`enabled` 缺省 true（`false`/`0` 停用），`policy` 可为节点、策略组或 `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；同一 URL 的启用状态冲突时沿用首条并告警。远程规则集以 `RuleSource(name, routingOnly=true)` 保存，`[Remote Rule]` 生成的 `RULE-SET` 规则保留原顺序和策略，只有引用它的配置启用对应规则集时才参与匹配；规则集不混入全局 DNS 过滤文件。配置保存成功后才把插件与规则集注册到 `GlobalRuleStore`，注册失败回滚刚保存的 profile。`syncRuleSources` 增加互斥、304 空缓存校验、`RuleSetExpander` 可解析性校验，并在已连接且规则集实际更新时请求重下发；模块页显示自定义名称。
+
+> 协议侧新增 Hysteria2 UDP relay：认证后读取 `Hysteria-UDP` 响应头，只有为 true 才建立 UDP；使用 QUIC DATAGRAM 承载 `UDPMessage`（4B Session ID + 2B Packet ID + 1B Fragment ID + 1B Fragment Count + QUIC varint 地址长度 + `host:port` + 载荷），按当前 datagram 上限自动分片，接收端按 `(Session ID, Packet ID, Addr)` 重组；4096 字节载荷分片往返已通过本地 h3 服务端验收。TUIC v5 UDP relay 继续保留（`CMD_PACKET=2` 单向流、`CMD_DISSOCIATE=3`）。
+
+> 验收：Rust 433/433（348 主套件 + 85 集成/协议，含 Loon `[Remote Rule]` 解析/注册回滚、Hysteria2 UDP datagram 分片重组）、Kotlin 296/296、lintVitalRelease 通过；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.43` 标记。
+
+# 南门DNS 3.6.6 正式版（内核 1.13.42，versionCode 156）
+
+> 2026-11-27 3.6.6 正式版：在 3.6.5 的 Loon 规则兼容与 TUIC v5 TCP 基础上，补齐 Loon `[Plugin]` 配置导入与 TUIC UDP relay。配置侧 `[Plugin]` 只接受 HTTPS URL，`tag` 映射模块名、`enabled` 缺省为 true（`false`/`0` 停用），重复 URL 告警并跳过；配置保存成功后才注册为全局模块，注册失败会回滚刚保存的 profile，避免“配置已落盘但插件没注册”。TUIC 新增 `CMD_PACKET=2` 单向流 relay：客户端不声明 QUIC DATAGRAM 能力，每条 UDP 报文开一个单向流写 `assoc_id`、递增 `pkt_id`、`frag_total=1`、`frag_id=0`、载荷长度、地址与载荷，服务端按同一形态回包；退出发送 `CMD_DISSOCIATE=3`。TUIC 节点默认 `udp: true`，仍支持 `?udp=false` 显式关闭；`Node::udp_supported()`、`UdpMode::Tuic` 与 netstack UDP 分派已接通。内核 `nanmen_core-1.13.42` 双 ABI 重编。
+
+> 验收：Rust 429/429（345 主套件 + 84 集成/协议，含 Loon `[Plugin]` 回滚、TUIC Packet 帧布局与本地 QUIC UDP 单向流往返）、Kotlin 295/295、lintVitalRelease 通过；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.42`、`src/proto/tuic.rs` 与 `src/proto/hysteria2.rs` 标记。
+
+# 南门DNS 3.6.5 正式版（内核 1.13.41，versionCode 155）
+
+> 2026-11-27 3.6.5 正式版：合入 3.6.3-Loon规则兼容累计源码增量，同时保留 3.6.4 的 TUIC v5 TCP 出站。规则侧新增 Loon `DEST-PORT` / `SRC-PORT` / `PROTOCOL`，端口值支持单端口、`80-443` 闭区间以及 `>=443` / `<=443` / `>443` / `<443` 比较表达式；`[Rule]` 行尾的 `no-resolve`、`extended-matching`、`pre-matching` 现在随 `RuleItem` 一并保存并下发，不再被当成规则值或动作。内核 `RuleKind::Port` 改为端口范围，新增 `SourcePort`，由 netstack 把 TCP/UDP 真实源端口传入；`rule` 模式下按域名/地址规则分阶段稳定排序，保留 pre-matching 拦截优先、普通规则顺序和 `FINAL` 兜底。修复 SNI/Host 嗅探结果写回 DNS 反查表导致下一条同 IP 连接误把嗅探名当成原始域名的问题，嗅探结果只作用于当前连接。TUIC 的 URI/Clash/Loon 导入、手动节点、分享链接与本地 QUIC/TCP 端到端验收全部保留；TUIC UDP relay 仍未接入，节点保持 `udp: false`。内核 `nanmen_core-1.13.41` 双 ABI 重编。
+
+> 验收：Rust 426/426（343 主套件 + 83 集成/协议，含端口范围、源端口、no-resolve/pre-matching、嗅探域名隔离与 TUIC 端到端）、Kotlin 293/293、lintVitalRelease 无问题；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.41`、`src/proto/tuic.rs` 与 `src/proto/hysteria2.rs` 标记。
+
+# 南门DNS 3.6.4 正式版（内核 1.13.40，versionCode 154）
+
+> 2026-11-27 3.6.4 正式版：TUIC v5 从“能力矩阵不支持”改为真实 TCP 出站。内核新增 `core/src/proto/tuic.rs`：用 quinn 建 QUIC/TLS（ALPN `h3`），认证走单向流 `[5,0] + UUID(16) + TOKEN(32)`，TOKEN 取当前 TLS 会话 RFC5705 exporter（label 为 UUID 16 字节、context 为明文密码）；认证后在同一 QUIC 连接新开双向流，发送 `[5,1] + 地址`，支持域名（1 字节长度）、IPv4、IPv6 与 2 字节大端端口。TLS/SNI/跳过证书校验复用现有 rustls 策略。订阅支持 `tuic://uuid:password@host:port`（兼容 `?password=` 旧写法）、Clash `type: tuic`、Loon `[Proxy] TUIC`；UUID 非法或缺密码会落到 `invalid` 诊断，不会静默导入必然连不上的节点。手动添加节点开放 TUIC（UUID、密码、SNI、允许不安全证书），分享链接与节点标签同步支持；TUIC UDP relay（CMD=2/3/4）仍未接入，节点按 `udp: false` 下发。新增本地受控 QUIC 服务端端到端验收：真实 TLS 握手、exporter 认证、Connect 帧与 TCP 回显。保留 3.6.3 的 Hysteria2 TCP、3.6.2 多订阅来源/Clash 规则集、3.6.1 代理页精简与一键测速等全部改动；内核 `nanmen_core-1.13.40` 双 ABI 重编。
+
+> 验收：Rust 422/422（339 主套件 + 83 集成/协议，含 TUIC 协议帧、URI/Clash/Loon/缺密码用例与 QUIC/TCP 回显）、Kotlin 292/292、lintVitalRelease 通过；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.40` 与 `src/proto/tuic.rs` 标记。
+
+# 南门DNS 3.6.3 正式版（内核 1.13.39，versionCode 153）
+
+> 2026-11-27 3.6.3 正式版：Hysteria2 从“能力矩阵不支持”改为真实 TCP 出站。内核新增 `core/src/proto/hysteria2.rs`：用 quinn 建 QUIC，按官方协议 `POST https://hysteria/auth`（`:host: hysteria`、`Hysteria-Auth`、`Hysteria-CC-RX`、`Hysteria-Padding`），仅状态码 233 继续；认证后在同一 QUIC 连接新开双向流，发送 QUIC varint `0x401` + `host:port` + padding，逐字段校验服务端 status/message/padding，失败原因回到连接日志。TLS/SNI/跳过证书校验复用现有 rustls 策略，QUIC ALPN 固定 `h3`。订阅支持 `hysteria2://` / `hy2://`、Clash `type: hysteria2`、Loon `[Proxy] Hysteria2`；Salamander/Gecko 混淆明确拒绝并给 `unsupported_param`，不会静默导入必然连不上的节点。手动添加节点开放 Hysteria2（认证密码、SNI、允许不安全证书），分享链接与节点标签同步支持；Hysteria2 UDP/datagram 仍未接入，节点按 `udp: false` 下发。保留 3.6.2 的多订阅来源/Clash 规则集/基础默认值/A1 统计自适应、3.6.1 代理页精简与一键测速、3.6 的 `FINAL` 空值代理与 3.5.8/3.5.7 全部修复；内核 `nanmen_core-1.13.39` 双 ABI 重编。
+
+> 验收：Rust 412/412（330 主套件 + 82 集成/协议，含 Hysteria2 varint/URI/Clash/Loon/缺密码用例）、Kotlin 290/290、lint 0 error / 0 warning；release 构建通过，APK v3 签名，双 ABI `.so` 均含 `nanmen_core-1.13.39` 与 `src/proto/hysteria2.rs` 标记。
+
 # 南门DNS 3.6.2 正式版（内核 1.13.38，versionCode 152）
 
 > 2026-11-27 3.6.2 正式版：订阅来源管理与 Clash 规则集兼容。订阅入口不再用“追加/清空”开关覆盖全部节点，URL 导入按来源独立保存：同一份配置可保留多条订阅，各自启用/暂停、单独刷新或全部刷新；刷新失败只记录该来源的失败信息并保留上一份节点/规则/策略组，成功后才替换。新增“管理订阅”列表和单来源详情，移除来源会一并清理它的节点、规则、策略组和 `FINAL` 归属，仍有规则引用时拒绝移除；旧版单订阅地址会自动迁移成一条来源。Clash 订阅支持 `rule-providers` / `RULE-SET` / `DOMAIN-SET`：内核解析声明，壳层下载并按 `behavior=domain/ipcidr/classical` 展开，落盘缓存支持 `ETag` / `Last-Modified`，304 或网络失败时使用上一份缓存；`no-resolve` 从引用行和 `classical` 内联规则传入内核，域名目标不会先解析成 IP 再被 IP/GEOIP 规则截胡。非 CN 的 `GEOIP` 会明确提示当前不会命中；导入/刷新前新增整份路由校验，空组、循环、失效成员、规则或 `FINAL` 指向已删除目标都会拒绝写入并保留上一版。导入诊断会展开规则集逐项状态。基础配置默认值同步调整：新建/恢复默认配置时 `fallbackFilter=false`、`cnDirect=false`、`FINAL=proxy`，已有配置文件仍按旧解码默认值保留原行为。统计轮询随前后台自适应：前台 1s、后台 5s，回前台立即补一帧；实时连接新增实际出站节点/策略链/选路原因。保留 3.6.1 的代理页精简/一键测速、3.6 的 `FINAL` 空值默认代理、3.5.8 订阅归属与 3.5.7 的 TCP/配置宽容解析；内核 `nanmen_core-1.13.38` 重编，新增 `no_resolve` 与实时连接出站字段。

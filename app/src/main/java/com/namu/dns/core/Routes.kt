@@ -15,8 +15,9 @@ import kotlin.reflect.KClass
 @Serializable
 data object HomeRoute
 
+/** P2：分流页（模式 / FINAL / 规则来源 / 本地规则）。 */
 @Serializable
-data object ConfigRoute
+data object RoutingRoute
 
 @Serializable
 data object DataRoute
@@ -41,8 +42,7 @@ enum class DataSection(val title: String) {
 @Serializable
 data class DataAnalyticsRoute(val section: DataSection)
 
-@Serializable
-data object NodesRoute
+// 3.8.4：节点页并入首页（小火箭格局），NodesRoute 退役；通知「切换节点」直达首页。
 
 @Keep
 @Serializable
@@ -66,13 +66,13 @@ data class QuickEditRoute(val name: String)
 enum class ConfigSection(val title: String) {
     General("通用"),
     Rules("规则"),
-    Sources("规则来源"),
+    Sources("规则集"),
     Hosts("Hosts"),
     UrlRewrite("URL 重写"),
     HeaderRewrite("头部重写"),
     BodyRewrite("正文重写"),
+    Scripts("脚本"),
     Https("HTTPS 解密"),
-    Advanced("连接与路由"),
 }
 
 @Serializable
@@ -101,8 +101,8 @@ enum class MainTab(
     val route: Any,
 ) {
     Home("首页", R.drawable.ic_tab_home, HomeRoute),
-    Config("配置", R.drawable.ic_tab_config, ConfigRoute),
-    Data("数据", R.drawable.ic_tab_data, DataRoute),
+    Routing("配置", R.drawable.ic_tab_routing, RoutingRoute),
+    Modules("模块", R.drawable.ic_tab_modules, ModulesRoute),
     Settings("设置", R.drawable.ic_tab_settings, SettingsRoute),
 }
 

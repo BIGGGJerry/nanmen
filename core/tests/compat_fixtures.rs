@@ -59,14 +59,16 @@ fn ss_legacy_imports() {
 }
 
 #[test]
-fn vmess_imports_while_hysteria_is_diagnosed() {
+fn vmess_and_hysteria2_are_imported() {
     let vmess = parse("nodes/vmess.txt");
     assert_eq!(nodes(&vmess), 1);
     assert_eq!(unsupported(&vmess), 0);
     assert_eq!(vmess["nodes"][0]["type"], "vmess");
     let hy2 = parse("nodes/hysteria2.txt");
-    assert_eq!(nodes(&hy2), 0);
-    assert_eq!(unsupported(&hy2), 1);
+    assert_eq!(nodes(&hy2), 1);
+    assert_eq!(unsupported(&hy2), 0);
+    assert_eq!(hy2["nodes"][0]["type"], "hysteria2");
+    assert_eq!(hy2["nodes"][0]["udp"], true);
 }
 
 #[test]
@@ -84,15 +86,17 @@ fn ssr_and_wireguard_are_diagnosed() {
 }
 
 #[test]
-fn vless_reality_and_grpc_are_rejected_with_diagnosis() {
+fn vless_reality_is_imported_and_grpc_is_rejected() {
     let v = parse("nodes/vless-reality.txt");
-    assert_eq!(nodes(&v), 0);
-    assert_eq!(unsupported(&v), 1);
-    assert_eq!(diag_count(&v, "unsupported_param"), 1);
-    assert!(diagnostics(&v)[0]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("Reality"));
+    assert_eq!(nodes(&v), 1);
+    assert_eq!(unsupported(&v), 0);
+    assert_eq!(v["nodes"][0]["type"], "vless");
+    assert_eq!(
+        v["nodes"][0]["reality_public_key"],
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
+    assert_eq!(v["nodes"][0]["reality_short_id"], "0123456789abcdef");
+    assert_eq!(v["nodes"][0]["client_fingerprint"], "chrome");
 
     let v = parse("nodes/vless-grpc.txt");
     assert_eq!(nodes(&v), 0);
@@ -101,15 +105,18 @@ fn vless_reality_and_grpc_are_rejected_with_diagnosis() {
 }
 
 #[test]
-fn tuic_and_anytls_are_diagnosed() {
+fn tuic_and_anytls_are_imported() {
     let tuic = parse("nodes/tuic.txt");
-    assert_eq!(nodes(&tuic), 0);
-    assert_eq!(unsupported(&tuic), 1);
-    assert_eq!(diag_count(&tuic, "unsupported_protocol"), 1);
+    assert_eq!(nodes(&tuic), 1);
+    assert_eq!(unsupported(&tuic), 0);
+    assert_eq!(tuic["nodes"][0]["type"], "tuic");
+    assert_eq!(tuic["nodes"][0]["password"], "demo-pass");
+
     let anytls = parse("nodes/anytls.txt");
-    assert_eq!(nodes(&anytls), 0);
-    assert_eq!(unsupported(&anytls), 1);
-    assert_eq!(diag_count(&anytls, "unsupported_protocol"), 1);
+    assert_eq!(nodes(&anytls), 1);
+    assert_eq!(unsupported(&anytls), 0);
+    assert_eq!(anytls["nodes"][0]["type"], "anytls");
+    assert_eq!(anytls["nodes"][0]["password"], "demo-pass");
 }
 
 #[test]
@@ -117,12 +124,14 @@ fn mixed_valid_and_unknown_nodes_are_all_counted() {
     let base = std::fs::read_to_string("../compat/fixtures/nodes/ss-sip002.txt")
         .or_else(|_| std::fs::read_to_string("compat/fixtures/nodes/ss-sip002.txt"))
         .unwrap();
-    let text = format!("{base}\ntuic://u:p@example.com:443#T\nfoo://bar#X\n");
+    let text = format!(
+        "{base}\ntuic://11111111-1111-4111-8111-111111111111:p@example.com:443#T\nfoo://bar#X\n"
+    );
     let v: Value = serde_json::from_str(&parse_to_json(&text)).unwrap();
-    assert_eq!(nodes(&v), 1);
+    assert_eq!(nodes(&v), 2);
     assert_eq!(v["total_lines"].as_u64().unwrap(), 3);
-    assert_eq!(unsupported(&v), 2);
-    assert_eq!(diag_count(&v, "unsupported_protocol"), 1);
+    assert_eq!(unsupported(&v), 1);
+    assert_eq!(diag_count(&v, "unsupported_protocol"), 0);
     assert_eq!(diag_count(&v, "unknown_scheme"), 1);
 }
 

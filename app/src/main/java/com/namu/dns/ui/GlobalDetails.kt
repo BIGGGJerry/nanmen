@@ -186,7 +186,8 @@ internal fun RuleSetDetailScreen(id: String) {
     DetailList {
         SectionHeader("规则集")
         GroupCard {
-            SwitchRow("启用", subtitle = "全局共享的 DNS 过滤规则集", checked = source.enabled) { on ->
+            val usage = if (source.routingOnly) "由引用它的配置决定分流策略" else "全局共享的 DNS 过滤规则集"
+            SwitchRow("启用", subtitle = usage, checked = source.enabled) { on ->
                 scope.launch { Actions.setRuleSetEnabled(id, on) }
             }
             SettingsRow("来源", subtitle = source.url, showDivider = true)

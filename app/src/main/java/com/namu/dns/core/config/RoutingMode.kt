@@ -5,8 +5,8 @@ enum class RoutingMode(val key: String, val title: String) {
     Rules("rule", "规则分流"),
     Proxy("global", "全局代理");
 
-    fun modeFor(currentMode: String): String =
-        if (this == Direct && currentMode == DirectFilterScope.Connections.mode) currentMode else key
+    /** 3.8.6：全局直连固定 dns_only + 全量接管仅过滤 DNS，不再保留 filter_only 子模式。 */
+    fun modeFor(currentMode: String): String = key
 
     companion object {
         fun fromConfig(mode: String): RoutingMode = when (mode) {

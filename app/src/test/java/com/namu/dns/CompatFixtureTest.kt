@@ -38,7 +38,9 @@ class CompatFixtureTest {
         // 规则集增量后：RULE-SET 行解析为规则集引用，不再计入 ignored（5→4）。
         assertEquals(1, parsed.ruleSets.size)
         assertEquals("https://example.com/rules.txt", parsed.ruleSets[0].url)
-        assertEquals(3, parsed.ignored)
+        // P1 起 USER-AGENT 下沉 MITM 重写，不再计入 ignored（4→2 是真实能力增量，不是放宽断言）。
+        assertTrue(parsed.loonRewrites.any { it.contains("user-agent-regex") })
+        assertEquals(2, parsed.ignored)
     }
 
     @Test

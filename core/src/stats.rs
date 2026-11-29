@@ -27,6 +27,10 @@ pub struct Stats {
     pub tcp_packets: AtomicU64,
     pub filter_rules: AtomicU64,
     pub filter_skipped: AtomicU64,
+    /// 分流规则按来源实际加载条数（sourceId → count），壳层 UI 绑内核真实条数用。
+    pub rule_sources: Mutex<std::collections::HashMap<String, u64>>,
+    /// DNS 广告规则按文件实际加载条数（path → count）。
+    pub ads_sources: Mutex<std::collections::HashMap<String, u64>>,
     pub dns_cached: AtomicU64,
     /// 进入缓存查询路径的次数（不含本地拦截/AAAA 过滤/DoT 阻断），
     /// 用于计算真实缓存命中率，避免被大量本地拦截拉低。
@@ -44,6 +48,15 @@ pub struct Stats {
     pub dns_aaaa_blocked: AtomicU64,
     pub dns_ms_sum: AtomicU64,
     pub dns_ms_count: AtomicU64,
+    /// TCP 首包嗅探：等待样本（微秒，最多 2048 个）及成功/超时计数。
+    pub sniff_wait_us: Mutex<VecDeque<u64>>,
+    pub sniff_success: AtomicU64,
+    pub sniff_timeout: AtomicU64,
+    /// ⑦ 嗅探验收：超时且客户端一个字节都没发（server-first 协议被白等）的次数。
+    pub sniff_server_first: AtomicU64,
+    /// ① UDP/QUIC 嗅探：解析出 Initial SNI 的包数 / 用嗅探域名参与分流的判定数。
+    pub udp_sniff_hits: AtomicU64,
+    pub udp_sniff_routed: AtomicU64,
     /// 本地拦截/缓存/过滤应答耗时，和上游往返分开统计。
     pub dns_local_ms_sum: AtomicU64,
     pub dns_local_ms_count: AtomicU64,
@@ -126,12 +139,17 @@ pub struct Stats {
     pub tcp_send_stalled: AtomicU64,
     /// 当前占着 512K 大档的 socket 数（并发口径，关闭即释放，新连接可补位）。
     pub big_tier_in_use: AtomicI64,
+    /// 存活 smoltcp TCP socket 总数（含 listener/降级档/关闭中），内存归因用。
+    pub tcp_sockets: AtomicI64,
     /// QUIC 假活判为黑洞的目标累计数（与丢弃包数 quicFallback 区分）。
     pub quic_blackholed: AtomicU64,
     /// TCP 缓冲预算不足被拒绝的新连接数（水位守卫兜底）。
     pub tcp_buffer_denied: AtomicU64,
-    /// 半开堆积触发的入场小档次数（区别于大档名额耗尽的 tcpBufferDenied）。
+    /// 半开小档入场次数：含「超出半开大档预算 32」与「堆积≥128 且真实传输
+    /// 占用≥64」两种触发。口径变更后计数上涨是预期（风暴半开被隔离到小档）。
     pub tcp_halfopen_downgrade: AtomicU64,
+    /// 大档名额紧张（≥96/128）时快清的陈旧半开数（accept 后 5s 无首包）。
+    pub tcp_halfopen_reaped: AtomicU64,
     /// 无进展告警次数（未确认队列不缩短且上行不增长 ≥20s，一个停滞期计一次）。
     pub tcp_unacked_stall: AtomicU64,
     /// 半开连接当前占用的大档名额数（仪表，500ms 刷新；大档全局上限 128）。
@@ -151,6 +169,10 @@ pub struct Stats {
     pub dial_breaker_rejected: AtomicU64,
     /// IP 级熔断：同一地址多端口轮番超时后被整体抑制的拨号数。
     pub dial_breaker_ip_rejected: AtomicU64,
+    /// 诊断：120s 窗口内有有效端口失败记账的 IP 数（不是抑制次数）。
+    pub dial_breaker_ips_tracked: AtomicI64,
+    /// 诊断：当前处于 IP 级冷却中的 IP 数。
+    pub dial_breaker_ips_cooling: AtomicI64,
     /// App 归属解析：成功查到 UID 的 TCP 连接数 / 有 UID 规则但查不到归属的连接数。
     /// 后者持续增长通常意味着无 root 或壳层轮询没跟上。
     pub uid_resolved: AtomicU64,
@@ -234,6 +256,36 @@ impl Stats {
         self.conn_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    pub fn record_sniff(&self, wait_us: u64, success: bool, timed_out: bool) {
+        if success {
+            self.sniff_success.fetch_add(1, Ordering::Relaxed);
+        }
+        if timed_out {
+            self.sniff_timeout.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut samples = self.sniff_wait_us.lock().unwrap_or_else(|p| p.into_inner());
+        if samples.len() >= 2048 {
+            samples.pop_front();
+        }
+        samples.push_back(wait_us);
+    }
+
+    pub fn sniff_wait_p95_ms(&self) -> u64 {
+        let mut samples = self
+            .sniff_wait_us
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        if samples.is_empty() {
+            return 0;
+        }
+        samples.sort_unstable();
+        let index = ((samples.len() - 1) * 95) / 100;
+        samples[index] / 1000
+    }
+
     pub fn new() -> Self {
         let s = Self::default();
         s.started_at.store(now_ms() as i64, Ordering::Relaxed);
@@ -275,6 +327,8 @@ impl Stats {
             "totalConns": self.total_conns.load(Ordering::Relaxed),
             "filterRules": self.filter_rules.load(Ordering::Relaxed),
             "filterSkipped": self.filter_skipped.load(Ordering::Relaxed),
+            "ruleSources": self.rule_sources.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            "adsSources": self.ads_sources.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "dnsCached": self.dns_cached.load(Ordering::Relaxed),
             "dnsCacheLookups": self.dns_cache_lookups.load(Ordering::Relaxed),
             "dnsStale": self.dns_stale.load(Ordering::Relaxed),
@@ -290,6 +344,12 @@ impl Stats {
             "dnsAaaaBlocked": self.dns_aaaa_blocked.load(Ordering::Relaxed),
             "dnsAvgMs": avg,
             "dnsLocalAvgMs": local_avg,
+            "sniffSuccess": self.sniff_success.load(Ordering::Relaxed),
+            "sniffTimeout": self.sniff_timeout.load(Ordering::Relaxed),
+            "sniffWaitP95Ms": self.sniff_wait_p95_ms(),
+            "sniffServerFirst": self.sniff_server_first.load(Ordering::Relaxed),
+            "udpSniffHits": self.udp_sniff_hits.load(Ordering::Relaxed),
+            "udpSniffRouted": self.udp_sniff_routed.load(Ordering::Relaxed),
             "dnsLatency": {
                 "lt10": self.dns_lat_lt10.load(Ordering::Relaxed),
                 "lt50": self.dns_lat_lt50.load(Ordering::Relaxed),
@@ -348,15 +408,19 @@ impl Stats {
             "tcpSendStalled": self.tcp_send_stalled.load(Ordering::Relaxed),
             "tcpBufferDenied": self.tcp_buffer_denied.load(Ordering::Relaxed),
             "tcpHalfOpenDowngrade": self.tcp_halfopen_downgrade.load(Ordering::Relaxed),
+            "tcpHalfOpenReaped": self.tcp_halfopen_reaped.load(Ordering::Relaxed),
             "tcpUnackedStall": self.tcp_unacked_stall.load(Ordering::Relaxed),
             "tcpHalfOpenBigTier": self.tcp_halfopen_big_tier.load(Ordering::Relaxed),
             "tcpTopSlow": crate::netstack::top_slow_json(),
             "quicFallback": self.quic_fallback.load(Ordering::Relaxed),
             "quicBlackholed": self.quic_blackholed.load(Ordering::Relaxed),
             "bigTierInUse": self.big_tier_in_use.load(Ordering::Relaxed),
+            "tcpSockets": self.tcp_sockets.load(Ordering::Relaxed),
             "tcpLimitEvicted": self.tcp_limit_evicted.load(Ordering::Relaxed),
             "dialBreakerRejected": self.dial_breaker_rejected.load(Ordering::Relaxed),
             "dialBreakerIpRejected": self.dial_breaker_ip_rejected.load(Ordering::Relaxed),
+            "dialBreakerIpsTracked": self.dial_breaker_ips_tracked.load(Ordering::Relaxed),
+            "dialBreakerIpsCooling": self.dial_breaker_ips_cooling.load(Ordering::Relaxed),
             "uidResolved": self.uid_resolved.load(Ordering::Relaxed),
             "uidUnknown": self.uid_unknown.load(Ordering::Relaxed),
             "dnsAnySplit": self.dns_any_split.load(Ordering::Relaxed),

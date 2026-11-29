@@ -61,11 +61,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import org.json.JSONObject
 import com.namu.dns.Actions
+import com.namu.dns.PresetStore
 import com.namu.dns.AppConfig
 import com.namu.dns.ConfigFileStore
 import com.namu.dns.ConfigStore
 import com.namu.dns.ruleLogicValueOk
 import com.namu.dns.ruleLogicKinds
+import com.namu.dns.core.LocalAppContainer
 import com.namu.dns.core.config.ConfigIssueLevel
 import com.namu.dns.core.config.ConfigSourceRegistry
 import com.namu.dns.NativeCore
@@ -73,6 +75,7 @@ import com.namu.dns.App
 import com.namu.dns.NodeInfo
 import com.namu.dns.RuleItem
 import com.namu.dns.RuleSource
+import com.namu.dns.SubscriptionNodeRules
 import com.namu.dns.ProxyGroup
 import com.namu.dns.StatsData
 import com.namu.dns.core.config.ProxyGroupValidation
@@ -259,8 +262,13 @@ fun SubscriptionSourceDialog(
     onRefresh: () -> Unit,
     onToggle: (Boolean) -> Unit,
     onRemove: () -> Unit,
+    onSaveRules: (filter: String, rename: String) -> Unit,
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
+    var filter by remember(source.id) { mutableStateOf(source.nodeFilter) }
+    var rename by remember(source.id) { mutableStateOf(source.nodeRename) }
+    val filterError = SubscriptionNodeRules.validateFilter(filter)
+    val renameError = SubscriptionNodeRules.validateRename(rename)
     if (confirmRemove) {
         NamuDialog(
             title = "移除 ${source.displayName}？",
@@ -303,6 +311,31 @@ fun SubscriptionSourceDialog(
             color = if (source.lastError.isBlank()) NamuColors.TextSub else NamuColors.Red,
         )
         Spacer(Modifier.height(10.dp))
+        Text("节点筛选", fontSize = 12.sp, color = NamuColors.TextSub)
+        NamuTextField(
+            filter,
+            { filter = it },
+            "例：-剩余流量；-过期；re:IEPL|专线",
+            singleLine = false,
+        )
+        filterError?.let { Text(it, fontSize = 11.sp, color = NamuColors.Red) }
+        Spacer(Modifier.height(8.dp))
+        Text("节点重命名", fontSize = 12.sp, color = NamuColors.TextSub)
+        NamuTextField(
+            rename,
+            { rename = it },
+            "例：🇭🇰 {name} 或 s/香港/HK/",
+            singleLine = false,
+        )
+        renameError?.let { Text(it, fontSize = 11.sp, color = NamuColors.Red) }
+        Spacer(Modifier.height(6.dp))
+        SettingsRow(
+            title = "保存筛选与重命名",
+            subtitle = "下次刷新此来源时生效；失败会保留上一份可用节点",
+            onClick = {
+                if (filterError == null && renameError == null) onSaveRules(filter, rename)
+            },
+        )
         SettingsRow(
             title = "立即刷新此来源",
             subtitle = "只替换这个来源的数据，失败时保留上一份",
@@ -314,7 +347,7 @@ fun SubscriptionSourceDialog(
         )
         SettingsRow(
             title = "移除此来源",
-            subtitle = "删除其节点、规则、策略组与 FINAL 归属",
+            subtitle = "删除其节点、规则、策略组与最终策略归属",
             showDivider = false,
             onClick = { confirmRemove = true },
         )
@@ -354,6 +387,8 @@ fun SubscriptionDialog(
                     }
                     val skipped = if (result.skipped > 0) "，跳过 ${result.skipped} 个节点" else ""
                     uiMessages.show("已导入 ${result.nodes} 个节点、${result.rules} 条规则$skipped")
+                    // 导入成功后输入框立刻清空：不把刚粘贴的链接/订阅正文继续挂在对话框上。
+                    text = ""
                     if (result.diagnostics.isEmpty() && result.warnings.isEmpty()) {
                         onDone()
                     } else {
@@ -404,6 +439,7 @@ fun SubscriptionDialog(
             result.diagnosticCounts["unsupported_protocol"]?.takeIf { it > 0 }?.let { "已知不支持协议 $it" },
             result.diagnosticCounts["unsupported_param"]?.takeIf { it > 0 }?.let { "不支持参数 $it" },
             result.diagnosticCounts["invalid"]?.takeIf { it > 0 }?.let { "无效条目 $it" },
+            result.diagnosticCounts["info_line"]?.takeIf { it > 0 }?.let { "订阅信息行 $it" },
         ).joinToString("，")
         val shown = result.diagnostics.take(8).joinToString("\n") {
             "${it.line}. ${it.scheme} · ${diagnosticCategoryLabel(it.category)}：${it.reason}\n${it.raw}"
@@ -452,12 +488,11 @@ internal fun ruleValueError(type: String, raw: String): String? {
             onSuccess = { null },
             onFailure = { "正则无效：${it.message ?: "无法编译"}" },
         )
-        "GEOIP" -> if (v.equals("CN", true)) null else "当前内置中国 IP 库，请填写 CN"
+        "GEOIP" -> if (Regex("^(?:[A-Za-z0-9]{2}|AS\\d{1,10})$").matches(v)) null
+        else "请填写两位国家/地区码（如 CN、US）或 AS 号（如 AS13335）"
         "FINAL" -> if (v.equals("MATCH", true)) null else "FINAL 的值固定为 MATCH"
-        "DST-PORT", "PORT" -> {
-            val p = v.toIntOrNull()
-            if (p == null || p !in 1..65535) "端口必须是 1–65535" else null
-        }
+        "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT" ->
+            if (com.namu.dns.RuleLineParser.validPortExpression(v)) null else "请输入 1–65535 的端口、范围或比较条件"
         "IP-CIDR" -> if (validCidrValue(v, ipv6 = false)) null else "请输入合法 IPv4 CIDR（前缀 0–32）"
         "IP-CIDR6" -> if (validCidrValue(v, ipv6 = true)) null else "请输入合法 IPv6 CIDR（前缀 0–128）"
         "APP", "PROCESS-NAME", "APP-NAME" -> if (validPackageName(v)) null else "请输入应用包名，如 com.bilibili.app"
@@ -498,6 +533,7 @@ internal fun diagnosticCategoryLabel(category: String): String = when (category)
     "unsupported_protocol" -> "协议不支持"
     "unsupported_param" -> "参数不支持"
     "invalid" -> "无效"
+    "info_line" -> "订阅信息行"
     else -> category
 }
 
@@ -843,7 +879,7 @@ private fun SourceRow(src: RuleSource) {
                 when {
                     src.error.isNotBlank() && src.stale -> "失败·用旧缓存"
                     src.error.isNotBlank() -> "失败"
-                    src.lines > 0 -> "${src.lines} 行"
+                    src.lines > 0 -> "${src.lines} 条"
                     else -> "待同步"
                 },
                 fontSize = 11.sp,
@@ -854,7 +890,7 @@ private fun SourceRow(src: RuleSource) {
         if (src.error.isNotBlank()) {
             Text(src.error, fontSize = 10.sp, color = NamuColors.Red, maxLines = 2)
             if (src.stale) {
-                Text("失败后继续使用上一份缓存（${src.lines} 行）", fontSize = 10.sp, color = NamuColors.TextTertiary)
+                Text("失败后继续使用上一份缓存（${src.lines} 条）", fontSize = 10.sp, color = NamuColors.TextTertiary)
             }
         } else if (src.updatedAt > 0) {
             Text("上次同步 ${formatAgo(src.updatedAt)}", fontSize = 10.sp, color = NamuColors.TextTertiary)
@@ -889,8 +925,8 @@ fun AddRuleDialog(
         "URL-REGEX" to "URL 正则",
         "RULE-SET" to "规则集",
         "DOMAIN-SET" to "域名集",
-        "DST-PORT" to "目标端口",
-        "PORT" to "端口",
+        "DEST-PORT" to "目标端口",
+        "SRC-PORT" to "源端口",
         "GEOIP" to "GEOIP",
         "FINAL" to "FINAL",
         "APP" to "按应用",
@@ -935,9 +971,9 @@ fun AddRuleDialog(
                 "URL-REGEX" -> "^https://example\\.com/ads/"
                 "USER-AGENT" -> "AdBot*"
                 "RULE-SET", "DOMAIN-SET" -> "https://example.com/rules.txt 或规则源 ID"
-                "GEOIP" -> "CN"
+                "GEOIP" -> "CN / US / AS13335"
                 "FINAL" -> "MATCH"
-                "DST-PORT", "PORT" -> "443、8443 或 1-65535"
+                "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT" -> "443、80-443 或 >=443"
                 "IP-CIDR" -> "1.2.3.0/24"
                 "IP-CIDR6" -> "2001:db8::/32"
                 "APP", "PROCESS-NAME", "APP-NAME" -> "com.bilibili.app"
@@ -968,10 +1004,10 @@ fun AddRuleDialog(
                 "DOMAIN-REGEX" -> "按正则表达式匹配域名；非法正则不能添加"
                 "URL-REGEX" -> "匹配完整 URL；需开启 HTTPS 解密，按所选 HTTP 响应拦截"
                 "USER-AGENT" -> "支持 * 通配；需开启 HTTPS 解密，按请求头匹配"
-                "RULE-SET", "DOMAIN-SET" -> "下载并缓存后展开；集合策略覆盖列表内策略"
-                "GEOIP" -> "当前内置中国 IP 库，请填写 CN"
+                "RULE-SET", "DOMAIN-SET" -> "导入后归规则集页管理：REJECT 进 DNS 过滤；DIRECT/PROXY 生成分流引用；集合策略覆盖列表内策略"
+                "GEOIP" -> "离线库覆盖 IPv4 国家/地区与 ASN；IPv6 目标不命中，AS 号写 AS+数字"
                 "FINAL" -> "最终兜底规则，值固定为 MATCH"
-                "DST-PORT", "PORT" -> "匹配目标端口，范围 1–65535"
+                "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT" -> "支持单个端口、闭区间和比较表达式"
                 "IP-CIDR" -> "匹配 IPv4 CIDR；前缀范围 0–32"
                 "IP-CIDR6" -> "匹配 IPv6 CIDR；前缀范围 0–128"
                 "APP", "PROCESS-NAME", "APP-NAME" -> "只对填写的应用生效，其他应用不受影响；识别归属需要 Root"
@@ -1197,15 +1233,13 @@ private fun configUnusableCount(preview: com.namu.dns.core.config.ConfigSourcePr
 @Composable
 fun ConfigImportDialog(
     urlMode: Boolean = false,
-    onDone: (ConfigFileStore.FileInfo) -> Unit,
+    onDone: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var name by remember { mutableStateOf("导入.conf") }
     var url by remember { mutableStateOf("") }
     var text by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var reading by remember { mutableStateOf(false) }
-    val context = uiContext
     val settings = uiSettings
     val composeContext = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1215,18 +1249,12 @@ fun ConfigImportDialog(
             reading = true
             error = null
             try {
-                val picked = withContext(Dispatchers.IO) {
-                    val display = composeContext.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                        val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
-                    }
+                val content = withContext(Dispatchers.IO) {
                     val bytes = composeContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: throw RuntimeException("无法读取该文件")
                     if (bytes.size > 2 * 1024 * 1024) throw RuntimeException("配置文件超过 2MB")
-                    (display ?: "导入.conf") to bytes.toString(Charsets.UTF_8)
+                    bytes.toString(Charsets.UTF_8)
                 }
-                val (fileName, content) = picked
-                name = fileName
                 text = content.removePrefix("\uFEFF")
             } catch (e: Exception) {
                 error = e.message ?: "读取配置文件失败"
@@ -1242,9 +1270,9 @@ fun ConfigImportDialog(
     NamuDialog(
         title = if (urlMode) "URL 导入" else "导入配置文件",
         message = "",
-        confirmText = if (preview?.canImport == true) "导入" else "仅预览",
+        confirmText = if (preview?.canImport == true) "应用到当前配置" else "仅预览",
         loading = reading,
-        confirmEnabled = name.isNotBlank() && text.isNotBlank() && preview?.canImport == true,
+        confirmEnabled = text.isNotBlank() && preview?.canImport == true,
         onConfirm = {
             error = null
             val p = preview ?: return@NamuDialog
@@ -1252,18 +1280,15 @@ fun ConfigImportDialog(
                 error = p.reason.ifBlank { "当前格式仅支持识别和预览，暂不启用" }
                 return@NamuDialog
             }
-            val n = ConfigFileStore.sanitize(name)
-            if (ConfigFileStore.exists(context, n)) {
-                error = "已存在同名配置文件"
-            } else if (App.container.config.import(n, text.trim(), url.trim().takeIf { urlMode && it.isNotBlank() })) {
-                onDone(ConfigFileStore.FileInfo(n, 0L, 0L, false, false))
+            if (App.container.config.importIntoCurrent(text.trim(), url.trim().takeIf { urlMode && it.isNotBlank() })) {
+                onDone()
             } else {
-                error = "内容不是有效的原生配置，或写入失败"
+                error = "配置校验、资产注册或原子应用失败"
             }
         },
         onDismiss = onDismiss,
     ) {
-        NamuTextField(name, { name = it }, "文件名", singleLine = true)
+        Text("导入后应用到当前配置；全局节点、订阅与各组选择保持不变。", fontSize = 12.sp, color = NamuColors.TextSub)
         Spacer(Modifier.height(8.dp))
         if (urlMode) {
             NamuTextField(url, { url = it; error = null }, "https://example.com/config.conf", maxLines = 3)
@@ -1276,7 +1301,6 @@ fun ConfigImportDialog(
                         try {
                             val content = Actions.fetchText(url.trim(), maxBytes = 2 * 1024 * 1024)
                             text = content.removePrefix("\uFEFF")
-                            name = url.substringAfterLast('/').substringBefore('?').ifBlank { "导入.conf" }
                         } catch (e: Exception) {
                             error = e.message ?: "下载失败"
                         } finally {
@@ -1295,6 +1319,12 @@ fun ConfigImportDialog(
         }
         preview?.let { p ->
             Spacer(Modifier.height(8.dp))
+            if (p.modules > 0 && p.format == com.namu.dns.core.config.ConfigFormat.LOON) {
+                Text("${p.modules} 个插件将加入全局模块，按配置中的开关下载已启用插件。", fontSize = 13.sp)
+            }
+            if (p.routingRuleSets > 0) {
+                Text("${p.routingRuleSets} 个分流规则集将加入模块页，并按配置中的策略和顺序匹配。", fontSize = 13.sp)
+            }
             val unusable = configUnusableCount(p)
             Text(
                 if (unusable == 0) "全部可用" else "有 $unusable 个不可用",
@@ -1315,12 +1345,19 @@ fun ProxyGroupsDialog(
     nodes: List<String>,
     selections: Map<String, String>,
     observeRuntime: Boolean = true,
-    onChange: (List<ProxyGroup>, Map<String, String>) -> Boolean = { next, selection ->
-        uiSettings.update { it.copy(proxyGroups = next, groupSelections = selection) }
-        true
-    },
+    onChange: ((List<ProxyGroup>, Map<String, String>) -> Boolean)? = null,
     onDismiss: () -> Unit,
 ) {
+    val container = LocalAppContainer.current
+    val applyChange: (List<ProxyGroup>, Map<String, String>) -> Boolean = onChange ?: { next, selection ->
+        uiSettings.update { it.copy(proxyGroups = next) }
+        selection.forEach { (group, selected) ->
+            if (next.any { it.name == group && it.type == "select" && it.members.contains(selected) }) {
+                container.nodes.selectGroup(group, selected)
+            }
+        }
+        true
+    }
     var editing by remember { mutableStateOf<ProxyGroup?>(null) }
     var creating by remember { mutableStateOf(false) }
     // 组页面可见时才轮询内核 stats；对话框销毁即停止，不建常驻通道。
@@ -1342,7 +1379,7 @@ fun ProxyGroupsDialog(
             groups = groups,
             nodes = nodes,
             selections = selections,
-            onChange = onChange,
+            onChange = applyChange,
             onDismiss = {
                 editing = null
                 creating = false
@@ -1698,7 +1735,7 @@ fun RuleTestDialog(
     ) {
         NamuTextField(input, { input = it; result = null }, "example.com 或 1.2.3.4", singleLine = true)
         Text(
-            "分流规则按顺序匹配、命中即停：预匹配拦截 → 普通规则 → 国内直连 → FINAL。\n" +
+            "分流规则按顺序匹配、命中即停：预匹配拦截 → 普通规则 → 国内直连 → 最终策略。\n" +
                 "GEOIP / IP-CIDR 带 no-resolve 时，域名目标不会先解析成 IP 再命中；DNS 拦截白名单在过滤层单独生效。",
             fontSize = 11.sp,
             color = NamuColors.TextSub,
@@ -1912,4 +1949,109 @@ fun AppScopeDialog(
             }
         }
     }
+}
+
+/**
+ * ⑨ 规则方案（3.9.0，原「状态预设」，入口从模块页菜单移到分流页顶部）：
+ * 保存分流四项 + 模块/规则集开关与顺序，一键应用、重命名、删除。
+ */
+@Composable
+fun StatePresetsDialog(onDismiss: () -> Unit, onRestart: () -> Unit = {}) {
+    val scope = rememberCoroutineScope()
+    val runtime = LocalAppContainer.current.runtime
+    var rev by remember { mutableStateOf(0) }
+    val presets = remember(rev) { PresetStore.state }
+    var name by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf<String?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    NamuDialog(
+        title = "方案",
+        message = "保存分流模式、最终策略与各开关的组合，一键切换",
+        confirmText = "存为方案",
+        confirmEnabled = name.isNotBlank() && !busy,
+        dismissText = "关闭",
+        loading = busy,
+        scrollContent = true,
+        onDismiss = onDismiss,
+        onConfirm = {
+            busy = true
+            scope.launch {
+                runCatching { Actions.saveStatePreset(name) }
+                    .onFailure { App.container.messages.show(it.message ?: "保存失败") }
+                name = ""
+                busy = false
+                rev++
+            }
+        },
+    ) {
+        if (presets.isEmpty()) {
+            Text("还没有方案：调好开关后输入名称保存", fontSize = 12.sp, color = NamuColors.TextTertiary)
+        }
+        presets.forEach { p ->
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (renaming == p.id) {
+                    Column(Modifier.weight(1f)) {
+                        NamuTextField(renameText, { renameText = it }, "方案名称", singleLine = true)
+                        TextButton(enabled = renameText.isNotBlank(), onClick = {
+                            scope.launch {
+                                runCatching { Actions.renameStatePreset(p.id, renameText) }
+                                    .onFailure { App.container.messages.show(it.message ?: "重命名失败") }
+                                renaming = null
+                                rev++
+                            }
+                        }) { Text("确定", fontSize = 13.sp, color = NamuColors.Blue) }
+                    }
+                } else {
+                    Column(Modifier.weight(1f)) {
+                        Text(p.name, fontSize = 14.sp, color = NamuColors.TextMain)
+                        Text(
+                            "${p.items.count { it.enabled }} 启用 / ${p.items.size} 项 · ${presetSummary(p)}",
+                            fontSize = 11.sp,
+                            color = NamuColors.TextTertiary,
+                        )
+                    }
+                    TextButton(enabled = !busy, onClick = {
+                        scope.launch {
+                            busy = true
+                            val restart = runCatching { Actions.applyStatePreset(p.id) }
+                                .onFailure { App.container.messages.show(it.message ?: "应用失败") }
+                                .getOrDefault(false)
+                            busy = false
+                            rev++
+                            if (restart && runtime.current().connected) onRestart()
+                            onDismiss()
+                        }
+                    }) { Text("应用", fontSize = 13.sp, color = NamuColors.Blue) }
+                    TextButton(enabled = !busy, onClick = {
+                        renaming = p.id
+                        renameText = p.name
+                    }) { Text("改名", fontSize = 13.sp, color = NamuColors.TextSub) }
+                    TextButton(enabled = !busy, onClick = {
+                        scope.launch {
+                            Actions.deleteStatePreset(p.id)
+                            rev++
+                        }
+                    }) { Text("删除", fontSize = 13.sp, color = NamuColors.Red) }
+                }
+            }
+        }
+        NamuTextField(name, { name = it }, "方案名称，如 日常去广告", singleLine = true)
+    }
+}
+
+private fun presetSummary(p: PresetStore.Preset): String {
+    val r = p.routing ?: return "旧方案（仅开关）"
+    val parts = mutableListOf(runningModeTitle(r.mode), "最终策略 ${finalLabel(r.finalPolicy)}")
+    if (!r.localRulesEnabled) parts += "关本地规则"
+    return parts.joinToString(" · ")
+}
+
+private fun runningModeTitle(mode: String): String = when (com.namu.dns.core.config.RoutingMode.fromConfig(mode)) {
+    com.namu.dns.core.config.RoutingMode.Rules -> "规则分流"
+    com.namu.dns.core.config.RoutingMode.Proxy -> "全局代理"
+    com.namu.dns.core.config.RoutingMode.Direct -> "仅过滤 DNS"
 }

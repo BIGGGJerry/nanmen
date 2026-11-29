@@ -76,7 +76,7 @@ object Diagnostics {
                 "${SystemDns.display(cfg.dnsFallback, context)}，查询日志=" + cfg.dnsQueryLog,
         )
         sb.appendLine(
-            "过滤：enable=${cfg.blockEnabled}，mode=${cfg.blockMode}，cnDirect=${cfg.cnDirect}，" +
+            "过滤：enable=true（3.9.8 起无总闸），mode=${cfg.blockMode}，cnDirect=${cfg.cnDirect}，" +
                 "fakeIp=${cfg.fakeIp}",
         )
         sb.appendLine("规则源：${cfg.rulesUrl.ifBlank { "（未配置）" }}")
@@ -144,7 +144,11 @@ object Diagnostics {
             )
             sb.appendLine("DoT/DoQ 拦截：${statsJson.optLong("dotBlocked")} 次")
             sb.appendLine("直连熔断抑制拨号：${statsJson.optLong("dialBreakerRejected")} 次")
-            sb.appendLine("IP 级熔断抑制拨号：${statsJson.optLong("dialBreakerIpRejected")} 次")
+            sb.appendLine(
+                "IP 级熔断：抑制 ${statsJson.optLong("dialBreakerIpRejected")} 次；" +
+                    "${statsJson.optLong("dialBreakerIpsTracked")} 个 IP 有近期端口失败，" +
+                    "${statsJson.optLong("dialBreakerIpsCooling")} 个 IP 冷却中",
+            )
             sb.appendLine(
                 "MITM：连接 ${statsJson.optLong("mitmConns")}，失败 ${statsJson.optLong("mitmFailed")}，" +
                     "改写 ${statsJson.optLong("mitmRewritten")}，请求 ${statsJson.optLong("mitmReqs")}，" +
@@ -195,8 +199,9 @@ object Diagnostics {
                     "worker 线程占用 ${statsJson.optLong("loopThreadCpuPct")}%（墙钟远大于 CPU = 轮内阻塞，持续高位 = 算力瓶颈）",
             )
             sb.appendLine(
-                "半开入场降档 ${statsJson.optLong("tcpHalfOpenDowngrade")} 次，" +
-                    "半开当前占大档 ${statsJson.optLong("tcpHalfOpenBigTier")}/128；" +
+                "半开小档入场 ${statsJson.optLong("tcpHalfOpenDowngrade")} 次（超预算32或堆积降档，上涨为预期），" +
+                    "半开占大档 ${statsJson.optLong("tcpHalfOpenBigTier")}/32 预算，" +
+                    "紧张快清 ${statsJson.optLong("tcpHalfOpenReaped")} 次；" +
                     "疑似重传超时告警 ${statsJson.optLong("tcpUnackedStall")} 次",
             )
             val topSlow = statsJson.optJSONArray("tcpTopSlow")
@@ -261,6 +266,31 @@ object Diagnostics {
                 "(total ${formatBytes(rt.totalMemory())}, free ${formatBytes(rt.freeMemory())})",
         )
         sb.appendLine("Native 堆已分配：${formatBytes(Debug.getNativeHeapAllocatedSize())}")
+        runCatching {
+            val nativeTotal = Debug.getNativeHeapSize()
+            val nativeAlloc = Debug.getNativeHeapAllocatedSize()
+            sb.appendLine(
+                "Native 堆总量：${formatBytes(nativeTotal)}（活分配 ${formatBytes(nativeAlloc)}，" +
+                    "分配器保留/碎片 ${formatBytes((nativeTotal - nativeAlloc).coerceAtLeast(0))}）",
+            )
+        }
+        if (statsJson != null) {
+            val sockets = statsJson.optLong("tcpSockets")
+            val bigTier = statsJson.optLong("bigTierInUse")
+            val downgraded = (sockets - bigTier).coerceAtLeast(0)
+            // 大档 rx512K+tx512K≈1MB；降级档 rx128K+tx512K≈640K。仅估算，定位用。
+            val sockBytes = bigTier * 1024 * 1024 + downgraded * 640 * 1024
+            sb.appendLine(
+                "内存归因（估算）：TCP socket $sockets 个（大档 $bigTier／降级 $downgraded）≈ ${formatBytes(sockBytes)}；" +
+                    "改写预算上限 48 MB；规则 ${statsJson.optLong("filterRules")} 条",
+            )
+        }
+        if (Actions.probeFailByReason.isNotEmpty()) {
+            sb.appendLine(
+                "测速失败分桶 probeFailByReason：" +
+                    Actions.probeFailByReason.entries.joinToString("｜") { "${it.key} ${it.value}" },
+            )
+        }
         runCatching {
             val dbg = Debug.MemoryInfo()
             Debug.getMemoryInfo(dbg)

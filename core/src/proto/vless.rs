@@ -2,7 +2,9 @@ use crate::config::{Node, Target};
 use crate::logging;
 use crate::outbound::{encode_vless_addr, io_err, tls_connect, BoxStream};
 use std::io;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
 /// VLESS 命令字：1=TCP，2=UDP。UDP 会话以 [2 字节长度][载荷] 分帧。
 const CMD_TCP: u8 = 0x01;
@@ -17,7 +19,12 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
     let use_tls = node.tls.unwrap_or(true);
     let network = node.method.clone().unwrap_or_else(|| "tcp".into());
 
-    let mut stream: BoxStream = if use_tls {
+    let mut stream: BoxStream = if node.reality_public_key.is_some() {
+        if network == "ws" || node.ws_path.is_some() {
+            return Err(io_err("VLESS REALITY 不支持 WebSocket 传输"));
+        }
+        Box::new(crate::proto::reality::connect(node, Some(&sni)).await?)
+    } else if use_tls {
         Box::new(tls_connect(&host, port, &sni, insecure).await?)
     } else {
         Box::new(crate::outbound::tcp_connect(&host, port).await?)
@@ -33,16 +40,139 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
 
 fn build_header(node: &Node, command: u8, target: &Target) -> io::Result<Vec<u8>> {
     let uuid = parse_uuid(node.uuid.as_deref().unwrap_or(""))?;
-    let mut header = Vec::with_capacity(24);
+    let mut header = Vec::with_capacity(48);
     header.push(0u8); // version
     header.extend_from_slice(&uuid);
-    header.push(0u8); // addons length
+    // addons 是 protobuf；Vision 的 flow 放在 Addons.Flow(1, string)。
+    let flow = if node.kind == "vless" {
+        node.flow.as_deref().filter(|f| *f == "xtls-rprx-vision")
+    } else {
+        None
+    };
+    let addons = match flow {
+        Some(flow) => {
+            let mut v = Vec::with_capacity(2 + flow.len());
+            v.push(0x0a);
+            v.push(flow.len() as u8);
+            v.extend_from_slice(flow.as_bytes());
+            v
+        }
+        None => Vec::new(),
+    };
+    header.push(addons.len() as u8);
+    header.extend_from_slice(&addons);
     header.push(command);
     encode_vless_addr(&mut header, target)?;
     Ok(header)
 }
 
 /// 读取 VLESS 响应头。黑洞服务器不回数据时必须超时，不能永久挂起任务。
+/// 去掉 VLESS 响应头（2B 固定头 + addons），但不阻塞后续数据转发。
+/// 旧实现先 `read_exact` 等响应头再启动桥接，服务端若等首个 payload 才回响应头会死等 8 秒。
+struct ResponseHeaderStream {
+    inner: BoxStream,
+    header_left: usize,
+    addons_left: usize,
+    done: bool,
+    pending: Vec<u8>,
+    net_buf: [u8; 1024],
+}
+
+impl ResponseHeaderStream {
+    fn new(inner: BoxStream) -> Self {
+        Self {
+            inner,
+            header_left: 2,
+            addons_left: 0,
+            done: false,
+            pending: Vec::new(),
+            net_buf: [0u8; 1024],
+        }
+    }
+
+    fn take_pending(&mut self, buf: &mut ReadBuf<'_>) {
+        let take = self.pending.len().min(buf.remaining());
+        buf.put_slice(&self.pending[..take]);
+        self.pending.drain(..take);
+    }
+
+    fn consume(&mut self, data: &[u8]) {
+        let mut start = 0usize;
+        if self.header_left > 0 {
+            let take = self.header_left.min(data.len());
+            if take == 2 || (take == 1 && self.header_left == 2) {
+                // 记录第二字节（addons 长度）；首字节版本忽略。
+                if take >= 2 {
+                    self.addons_left = data[1] as usize;
+                }
+            } else if take == 1 && self.header_left == 1 {
+                self.addons_left = data[0] as usize;
+            }
+            self.header_left -= take;
+            start += take;
+        }
+        if self.header_left == 0 && self.addons_left > 0 {
+            let take = self.addons_left.min(data.len() - start);
+            self.addons_left -= take;
+            start += take;
+        }
+        if self.header_left == 0 && self.addons_left == 0 {
+            self.done = true;
+        }
+        if start < data.len() && self.done {
+            self.pending.extend_from_slice(&data[start..]);
+        }
+    }
+}
+
+impl AsyncRead for ResponseHeaderStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if !this.pending.is_empty() {
+                this.take_pending(buf);
+                return Poll::Ready(Ok(()));
+            }
+            if this.done {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            let mut net = ReadBuf::new(&mut this.net_buf);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut net) {
+                Poll::Ready(Ok(())) => {
+                    let n = net.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let data = net.filled().to_vec();
+                    this.consume(&data);
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ResponseHeaderStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 pub(crate) async fn read_response_header(stream: &mut BoxStream) -> io::Result<()> {
     let mut hdr = [0u8; 2];
     match tokio::time::timeout(
@@ -65,15 +195,19 @@ pub(crate) async fn read_response_header(stream: &mut BoxStream) -> io::Result<(
 
 pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     let mut stream = open_stream(node).await?;
+    let vision = node.kind == "vless" && node.flow.as_deref() == Some("xtls-rprx-vision");
+    let uuid = parse_uuid(node.uuid.as_deref().unwrap_or(""))?;
     stream
         .write_all(&build_header(node, CMD_TCP, &target)?)
         .await?;
+    // 响应头由包装器在首次读取时剥离，桥接立即启动，避免服务端等首个 payload 时死等。
+    stream = Box::new(ResponseHeaderStream::new(stream));
+    if vision {
+        stream = crate::proto::vision::wrap(stream, uuid);
+    }
 
     let (pipe_a, pipe_b) = tokio::io::duplex(128 * 1024);
     tokio::spawn(async move {
-        if read_response_header(&mut stream).await.is_err() {
-            return;
-        }
         bridge_stream(stream, pipe_a).await;
     });
 
@@ -91,6 +225,9 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
 /// 建立 VLESS UDP 会话：只写请求头（命令 2 + 唯一目标地址），返回裸流。
 /// 响应头不在这里读：部分服务端要等第一个 UDP 包才回响应头，先读会死等。
 pub async fn udp_associate(node: &Node, target: &Target) -> io::Result<BoxStream> {
+    if node.flow.as_deref() == Some("xtls-rprx-vision") {
+        return Err(io_err("Vision 只支持 VLESS TCP，不支持 UDP"));
+    }
     let mut stream = open_stream(node).await?;
     stream
         .write_all(&build_header(node, CMD_UDP, target)?)

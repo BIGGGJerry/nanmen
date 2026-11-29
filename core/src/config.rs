@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-fn default_hit_history_enabled() -> bool { true }
+fn default_hit_history_enabled() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
@@ -25,6 +27,10 @@ pub struct Config {
     pub group_selections: BTreeMap<String, String>,
     #[serde(default)]
     pub ads_files: Vec<String>,
+    /// 规则文件（路径）→ 归属名。命中归因只用这个名，不改匹配行为；
+    /// 缺失时回退「本地规则」，避免旧配置把来源显示成空。
+    #[serde(default)]
+    pub ads_file_labels: std::collections::BTreeMap<String, String>,
     /// D3 历史桶落盘路径；空 = 仅内存。
     #[serde(default)]
     pub hit_history_file: Option<String>,
@@ -38,6 +44,12 @@ pub struct Config {
     pub cn_domains_file: Option<String>,
     #[serde(default)]
     pub cn_ip_file: Option<String>,
+    /// IPv4 国家段表（DB-IP Lite 转换的 NGDB 文件）；缺失时仅 CN 可用。
+    #[serde(default)]
+    pub geoip_db_file: Option<String>,
+    /// IPv4 ASN 段表；缺失时 `GEOIP,ASxxxx` 规则不命中。
+    #[serde(default)]
+    pub asn_db_file: Option<String>,
     #[serde(default = "default_true")]
     pub block_enabled: bool,
     #[serde(default = "default_block_mode")]
@@ -118,11 +130,14 @@ impl Default for Config {
             proxy_groups: Vec::new(),
             group_selections: BTreeMap::new(),
             ads_files: Vec::new(),
+            ads_file_labels: Default::default(),
             hit_history_file: None,
             hit_history_enabled: true,
             rule_meta: Vec::new(),
             cn_domains_file: None,
             cn_ip_file: None,
+            geoip_db_file: None,
+            asn_db_file: None,
             block_enabled: true,
             block_mode: default_block_mode(),
             quic_fallback: true,
@@ -346,6 +361,9 @@ impl Default for DnsConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Node {
+    /// 全局节点库永久身份；旧配置缺省时回退名称匹配。
+    #[serde(default, alias = "nodeId")]
+    pub node_id: String,
     #[serde(default)]
     pub name: String,
     #[serde(rename = "type", default)]
@@ -372,10 +390,44 @@ pub struct Node {
     pub ws_host: Option<String>,
     #[serde(default)]
     pub flow: Option<String>,
+    /// REALITY：服务端 X25519 公钥（base64url，32 字节）。
+    #[serde(default)]
+    pub reality_public_key: Option<String>,
+    /// REALITY：short id（十六进制，0-16 位，按 8 字节零填充）。
+    #[serde(default)]
+    pub reality_short_id: Option<String>,
+    /// REALITY/uTLS：客户端指纹名（chrome / firefox / safari 等，当前实现按 Chrome 风格塑形）。
+    #[serde(default)]
+    pub client_fingerprint: Option<String>,
     /// 节点级 UDP 开关。Clash 订阅里的 `udp: false`、分享链接的 `udp=false`
     /// 都落到这里；缺省跟随协议能力（SS/SOCKS5/Trojan/VLESS 可用）。
     #[serde(default)]
     pub udp: Option<bool>,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            node_id: String::new(),
+            name: String::new(),
+            kind: String::new(),
+            server: String::new(),
+            port: 0,
+            method: None,
+            password: None,
+            uuid: None,
+            sni: None,
+            insecure: None,
+            tls: None,
+            ws_path: None,
+            ws_host: None,
+            flow: None,
+            reality_public_key: None,
+            reality_short_id: None,
+            client_fingerprint: None,
+            udp: None,
+        }
+    }
 }
 
 impl Node {
@@ -392,7 +444,10 @@ impl Node {
         if self.udp == Some(false) {
             return false;
         }
-        matches!(self.kind.as_str(), "ss" | "socks5" | "trojan" | "vless")
+        matches!(
+            self.kind.as_str(),
+            "ss" | "socks5" | "trojan" | "vless" | "tuic" | "hysteria2"
+        )
     }
 }
 
@@ -409,7 +464,11 @@ pub struct RuleConf {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<crate::hits::RuleMeta>,
     /// Clash `no-resolve`：目标带域名时 IP/GEOIP 规则不参与匹配。
-    #[serde(default, alias = "noResolve", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        alias = "noResolve",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub no_resolve: bool,
 }
 
@@ -461,9 +520,12 @@ const STRING_PATHS: &[&str] = &[
     "proxy_groups[].lb_mode",
     "group_selections.*",
     "ads_files[]",
+    "ads_file_labels.*",
     "skip_proxy[]",
     "cn_domains_file",
     "cn_ip_file",
+    "geoip_db_file",
+    "asn_db_file",
     "fake_ip_file",
     "hit_history_file",
     "mitm.ca_file",
@@ -620,7 +682,10 @@ mod lenient_tests {
         assert_eq!(cfg.nodes[0].password.as_deref(), Some("123456"));
         assert_eq!(cfg.nodes[0].port, 443);
         assert_eq!(cfg.mtu, 9000);
-        assert_eq!(cfg.dns.hosts.get("a.example.com").map(String::as_str), Some("16648"));
+        assert_eq!(
+            cfg.dns.hosts.get("a.example.com").map(String::as_str),
+            Some("16648")
+        );
     }
 
     #[test]

@@ -74,13 +74,12 @@ object ProfileMigration {
                 return@forEach
             }
             val root = runCatching { JSONObject(text) }.getOrNull()
-            val missingSelections = root?.let { !it.has("groupSelections") || it.isNull("groupSelections") } ?: true
-            val next = if (missingSelections) {
-                cfg.copy(groupSelections = cfg.groupSelections ?: fallback.groupSelections)
-            } else cfg
+            val removedSelections = root?.has("groupSelections") == true
+            // 3.7.2 起选择槽全局唯一；当前全局值已由 GlobalNodeStore 迁移，旧 Profile 字段直接剥离。
+            val next = cfg.copy(groupSelections = null)
             val app = next.toAppConfig(fallback)
             val validation = GroupValidator.validate(f.name, app)
-            val changed = missingSelections || cfg.modelVersion < ConfigFile.CURRENT_VERSION
+            val changed = removedSelections || cfg.modelVersion < ConfigFile.CURRENT_VERSION
             if (!validation.ok) {
                 items += ProfileMigrationItem(
                     profile = f.name,

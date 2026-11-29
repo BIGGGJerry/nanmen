@@ -63,18 +63,6 @@ object ApplyCoordinator {
         NamuVpnService.reload(context)
     }
 
-    /** 配置方案切换：同样走统一应用状态。 */
-    fun requestProfileSwitch(context: Context, target: String, oldName: String, oldConfig: AppConfig) {
-        if (!NamuVpnService.isRunning()) {
-            applying = false
-            lastResult = ApplyResult(true, "已切换方案（连接后生效）", System.currentTimeMillis())
-            lastGoodShell = captureShell(context)
-            return
-        }
-        applying = true
-        NamuVpnService.reloadProfile(context, target, oldName, oldConfig)
-    }
-
     /** 服务热重载/重启确认后回调；失败恢复上一份可用壳状态。 */
     fun onServiceResult(context: Context, ok: Boolean, message: String, appliedJson: String?) {
         applying = false

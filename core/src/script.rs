@@ -391,7 +391,10 @@ impl ScriptEngine {
             return true;
         }
         let values = self.effective_argument_values(rule);
-        match values.get(&rule.enable_param).map(|v| v.trim().to_ascii_lowercase()) {
+        match values
+            .get(&rule.enable_param)
+            .map(|v| v.trim().to_ascii_lowercase())
+        {
             // 参数缺失/空值时沿用默认开关，不静默停掉脚本。
             None => true,
             Some(v) => !matches!(v.as_str(), "0" | "false" | "no" | "off"),
@@ -2005,7 +2008,10 @@ mod tests {
         assert!(rule.cron_spec.is_some());
         assert!(rule.schedule_key().contains("0 9 * * *"));
 
-        let changed = ScriptRuleConf { cron: "0 10 * * *".into(), ..base };
+        let changed = ScriptRuleConf {
+            cron: "0 10 * * *".into(),
+            ..base
+        };
         let engine = ScriptEngine::from_config(&[changed], "/tmp/namu-cron-test-2.json");
         let new_rule = &engine.rules[0];
         assert_eq!(rule.key, new_rule.key);
@@ -2496,7 +2502,10 @@ mod tests {
             "禁用优先，不该报不支持: {:?}",
             engine.unsupported
         );
-        assert_eq!(engine.disabled, vec!["off".to_string(), "off-broken".to_string()]);
+        assert_eq!(
+            engine.disabled,
+            vec!["off".to_string(), "off-broken".to_string()]
+        );
         assert_eq!(
             engine
                 .hits("https://api.example.com/v1", ScriptPhase::Request)
@@ -2509,9 +2518,10 @@ mod tests {
     #[test]
     fn script_conf_reads_enable_flag_from_kernel_json() {
         // 外壳按 camelCase 下发；`enabled` 作为别名兜住手写配置。
-        let c: ScriptRuleConf =
-            serde_json::from_str(r#"{"name":"a","phase":"request","source":"$done({})","enable":false}"#)
-                .unwrap();
+        let c: ScriptRuleConf = serde_json::from_str(
+            r#"{"name":"a","phase":"request","source":"$done({})","enable":false}"#,
+        )
+        .unwrap();
         assert!(!c.enable);
         let c2: ScriptRuleConf = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
         assert!(!c2.enable);
@@ -2533,7 +2543,11 @@ mod tests {
             ..Default::default()
         };
         let engine = ScriptEngine::from_config(&[conf], "");
-        assert_eq!(engine.rules.len(), 1, "参数驱动的条目要编译，只是运行时判启用");
+        assert_eq!(
+            engine.rules.len(),
+            1,
+            "参数驱动的条目要编译，只是运行时判启用"
+        );
         assert!(
             engine
                 .hits("https://api.example.com/v1", ScriptPhase::Request)
@@ -2998,20 +3012,44 @@ mod tests {
             source: "$done({});".into(),
             ..Default::default()
         };
-        let a = ScriptRuleConf { name: "a".into(), ..base.clone() };
-        let b = ScriptRuleConf { name: "b".into(), ..base.clone() };
+        let a = ScriptRuleConf {
+            name: "a".into(),
+            ..base.clone()
+        };
+        let b = ScriptRuleConf {
+            name: "b".into(),
+            ..base.clone()
+        };
         let engine = ScriptEngine::from_config(&[a, b], "/tmp/namu-script-select.json");
-        let hits = engine.hits("https://api.example.com/v1", ScriptPhase::Request)
-            .into_iter().cloned().collect::<Vec<_>>();
+        let hits = engine
+            .hits("https://api.example.com/v1", ScriptPhase::Request)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
         assert_eq!(hits.len(), 2);
         assert_eq!(select_phase_hits(hits).len(), 1, "Loon 每阶段只跑首条");
 
-        let legacy_a = ScriptRuleConf { name: "a".into(), legacy_chain: true, ..base.clone() };
-        let legacy_b = ScriptRuleConf { name: "b".into(), legacy_chain: true, ..base };
-        let engine = ScriptEngine::from_config(&[legacy_a, legacy_b], "/tmp/namu-script-select2.json");
-        let hits = engine.hits("https://api.example.com/v1", ScriptPhase::Request)
-            .into_iter().cloned().collect::<Vec<_>>();
-        assert_eq!(select_phase_hits(hits).len(), 2, "legacy-chain 保留旧链式行为");
+        let legacy_a = ScriptRuleConf {
+            name: "a".into(),
+            legacy_chain: true,
+            ..base.clone()
+        };
+        let legacy_b = ScriptRuleConf {
+            name: "b".into(),
+            legacy_chain: true,
+            ..base
+        };
+        let engine =
+            ScriptEngine::from_config(&[legacy_a, legacy_b], "/tmp/namu-script-select2.json");
+        let hits = engine
+            .hits("https://api.example.com/v1", ScriptPhase::Request)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            select_phase_hits(hits).len(),
+            2,
+            "legacy-chain 保留旧链式行为"
+        );
     }
-
 }

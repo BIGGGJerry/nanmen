@@ -1,4 +1,4 @@
-# M4 协议能力矩阵（南门DNS 2.1 / 内核 1.11.5）
+# M4 协议能力矩阵（南门DNS 3.6.8 / 内核 1.13.44）
 
 > 目标版本：Loon 3.5.3、Shadowrocket 2.2.66（版本来源见 `compat/targets.json`）。
 > 原则：只声明经过解析或本地受控服务端验证的组合；未实现组合必须明确拒绝，不能“导入成功但连不上”。
@@ -12,20 +12,21 @@
 | Trojan | TCP / WebSocket | TLS（默认开） | 支持（UDP ASSOCIATE） | 支持 | `protocol_e2e::trojan_plain_connects_roundtrip_and_reconnects`；`udp::udp_proto_tests::trojan_udp_roundtrip_with_local_server` |
 | VLESS | TCP / WebSocket | TLS 可选 | 支持（长度分帧） | 支持 | `protocol_e2e::vless_plain_connects_roundtrip_and_reconnects`；`udp::udp_proto_tests::vless_udp_roundtrip_with_local_server` |
 | HTTP / HTTPS CONNECT | TCP | HTTPS 时 TLS | 不支持 | 支持 | `core_test::http_connect_keeps_early_data`、`https_proxy_connects_with_tls_before_connect` |
+| AnyTLS | TCP | TLS（固定开） | 不支持 | 支持 | `core/tests/anytls_e2e.rs`：SHA256 密码认证、padding、Settings、SYN 域名目标与 PSH 回显 |
 
 说明：
 - VLESS/Trojan 的 WebSocket 只支持标准 HTTP/1.1 Upgrade；gRPC、h2、HTTP/2 传输明确拒绝。
-- SSH、WireGuard、AnyTLS、Snell、ShadowTLS、SSR、Juicity、Mieru 等均未实现，按 `unsupported_protocol` 诊断跳过。
-- UDP 对 SS、SOCKS5、Trojan、VLESS 声明可用；HTTP 仍不声明。所有节点都受节点级 `udp: false` 约束，策略组按 UDP 解析时只认节点真实能力，不做“TCP 探测成功即 UDP 可用”的推断。
+- SSH、WireGuard、Snell、ShadowTLS、SSR、Juicity、Mieru 等均未实现，按 `unsupported_protocol` 诊断跳过。
+- UDP 对 SS、SOCKS5、Trojan、VLESS、Hysteria2、TUIC 声明可用；HTTP 与 AnyTLS 不声明。所有节点都受节点级 `udp: false` 约束，策略组按 UDP 解析时只认节点真实能力，不做“TCP 探测成功即 UDP 可用”的推断。
 
 ## 2. 未实现协议评估
 
 | 协议 | 订阅出现频率判断 | 技术依赖 | 候选库/许可证评估 | M4 结论 |
 |---|---|---|---|---|
-| VMess | 中高（老订阅常见） | VMess AEAD、alterId、传输层 | `v2ray-core`（MIT）体积大、Go 运行时；`sing-box`（GPL-3.0）与当前闭源分发不兼容 | 不引入；准确拒绝并给出诊断 |
+| VMess | 中高（老订阅常见） | VMess AEAD、alterId、传输层 | 已有自研 AEAD TCP/TLS/WebSocket 实现 | 已支持 alterId=0、TCP/TLS/WS；gRPC/h2 等未实现传输明确拒绝 |
 | VLESS Reality | 高（近两年常见） | uTLS 指纹、Reality 服务端公钥/ShortId | `sing-box`（GPL-3.0）、`rustls` 无 Reality 支持；需自研 uTLS 兼容层 | 不引入；Reality / 非空 flow / gRPC 明确拒绝 |
-| Hysteria2 | 中（QUIC 订阅增长） | QUIC、BBR、带宽协商、UDP | `quinn`（MIT/Apache-2.0）可复用 QUIC；还需 Hysteria2 协议层与 UDP 转发 | 排期在现有 TCP 协议稳定后；M4 准确拒绝 |
-| TUIC | 中低 | QUIC、UUID/密码、UDP relay | 同 Hysteria2，`quinn` 可复用；协议层需单独实现 | 不引入；准确拒绝 |
+| Hysteria2 | 中（QUIC 订阅增长） | QUIC、BBR、带宽协商、UDP | `quinn`（MIT/Apache-2.0）可复用 QUIC | 3.6.3 起 TCP 已实现；3.6.7 起 UDP relay 已实现（QUIC DATAGRAM + 分片重组）；3.6.9 起 Salamander 混淆已实现（8B salt + BLAKE2b-256）；3.7.0 起 Gecko 已实现（Salamander 上的长头握手 2–8 片随机分片 + 512–1200B 填充） |
+| TUIC | 中低 | QUIC、UUID/密码、UDP relay | 同 Hysteria2，`quinn` 可复用 | 3.6.4 起 TCP 已实现；3.6.6 起 UDP relay 已实现（每条报文一个单向流 Packet，未使用 QUIC DATAGRAM） |
 
 复用门槛（未满足则不合并）：
 1. 许可证允许当前分发方式；GPL/AGPL 依赖不进入闭源 APK。
@@ -38,7 +39,7 @@
 
 | 输入 | 诊断分类 | 行为 |
 |---|---|---|
-| `vmess://`、`hysteria2://`、`tuic://`、`ssr://`、`anytls://`、`wireguard://` | `unsupported_protocol` | 跳过并显示原因，不生成节点 |
+| `ssr://`、`wireguard://` | `unsupported_protocol` | 跳过并显示原因，不生成节点 |
 | VLESS `security=reality`、非空 `flow`、`type=grpc/h2` | `unsupported_param` | 跳过并显示原因 |
 | Trojan `security=reality`、非空 `flow`、非 tcp/ws | `unsupported_param` | 跳过并显示原因 |
 | SS `plugin=`（SIP003） | `unsupported_param` | 跳过并显示原因 |

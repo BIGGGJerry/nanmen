@@ -22,9 +22,13 @@ import org.json.JSONObject
 object RuleSetExpander {
     private val LIST_TYPES = setOf(
         "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
-        "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "PROTOCOL",
+        "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT", "PROTOCOL",
     )
     private val SINGBOX_KEYS = listOf("domain", "domain_suffix", "domain_keyword", "domain_regex")
+
+    /** 服务器正文可能带 UTF-8 BOM：不去掉会让首行 `# NAME` 与首条规则都识别不到。 */
+    internal fun stripBom(text: String): String =
+        if (text.startsWith("\uFEFF")) text.removePrefix("\uFEFF") else text
 
     data class ExpandResult(
         val items: List<RuleItem>,
@@ -34,11 +38,105 @@ object RuleSetExpander {
         val note: String? = null,
     )
 
-    fun expand(kind: String, content: String, action: String, source: String): List<RuleItem> =
-        expandDetailed(kind, content, action, source).items
+    fun expand(
+        kind: String,
+        content: String,
+        action: String,
+        source: String,
+        cacheDir: java.io.File? = null,
+    ): List<RuleItem> = expandDetailed(kind, content, action, source, cacheDir).items
 
-    fun expandDetailed(kind: String, content: String, action: String, source: String): ExpandResult {
+    /**
+     * ⑩ 规则源里的 URL-REGEX / USER-AGENT（REJECT 族）提取：连接级无法判定，
+     * 与模块/本地规则同口径下沉 MITM 重写。只提 HTTP 两类，其余仍走 [expandDetailed]。
+     */
+    fun expandHttpSinks(
+        kind: String,
+        content: String,
+        source: String,
+        cacheDir: java.io.File? = null,
+    ): List<RuleItem> {
+        val content = stripBom(content)
+        if (kind == "DOMAIN-SET" || content.isBlank() || looksBinary(content)) return emptyList()
+        if (content.trimStart().startsWith("{")) return emptyList()
+        // 绝大多数分流规则集里没有 HTTP 两类；先做一次便宜的正文预筛，
+        // 命中才值得逐行解析（十万行正文扫一遍字符串比构建对象便宜两个数量级）。
+        if (!content.contains("URL-REGEX", ignoreCase = true) &&
+            !content.contains("USER-AGENT", ignoreCase = true)
+        ) {
+            return emptyList()
+        }
+        RuleSetExpandCache.lookup(cacheDir, "sinks", kind, "", content)?.let {
+            // 缓存必须保留每条的 REJECT 动作：丢掉后下次读到缓存，内核会因为
+            // 「规则缺有效动作」跳过它 —— 表现就是首次导入生效、重启后失效。
+            return it.items.map { item -> item.copy(source = source) }
+        }
+        val out = mutableListOf<RuleItem>()
+        for (raw in content.lineSequence()) {
+            var line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("//") || line.startsWith(";")) continue
+            if (line.equals("payload:", ignoreCase = true)) continue
+            if (line.startsWith("- ")) line = line.removePrefix("- ").trim()
+            if (line.startsWith("[") || line.endsWith("]")) {
+                line = line.removePrefix("[").removeSuffix("]").trim()
+            }
+            for (entry in splitInlineList(line)) {
+                val e = entry.trim().trim('"').trim('\'').trim()
+                val parsed = RuleLineParser.split(e) ?: continue
+                if (parsed.type != "URL-REGEX" && parsed.type != "USER-AGENT") continue
+                val a = parsed.action.trim().lowercase()
+                if (a != "reject" && !a.startsWith("reject-") && a != "block") continue
+                if (parsed.type == "URL-REGEX" && runCatching { Regex(parsed.value) }.isFailure) continue
+                out.add(RuleItem(parsed.type, parsed.value, parsed.action, source))
+            }
+        }
+        RuleSetExpandCache.store(
+            cacheDir,
+            "sinks",
+            kind,
+            "",
+            content,
+            ExpandResult(out.map { it.copy(source = "") }, "http-sinks", 0, null),
+        )
+        return out
+    }
+
+    fun expandDetailed(
+        kind: String,
+        content: String,
+        action: String,
+        source: String,
+        cacheDir: java.io.File? = null,
+    ): ExpandResult {
+        val content = stripBom(content)
         if (content.isBlank()) return ExpandResult(emptyList(), "empty", 1, "内容为空")
+        // 正文没变就直接复用上次的展开结果（按正文哈希落盘，换内容自然换 key）。
+        RuleSetExpandCache.lookup(cacheDir, "rules", kind, action, content)?.let { cached ->
+            return cached.copy(items = cached.items.map { it.copy(action = action, source = source) })
+        }
+        return computeDetailed(kind, content, action, source, cacheDir)
+    }
+
+    private fun computeDetailed(
+        kind: String,
+        content: String,
+        action: String,
+        source: String,
+        cacheDir: java.io.File?,
+    ): ExpandResult {
+        val result = parseDetailed(kind, content, action, source)
+        RuleSetExpandCache.store(
+            cacheDir,
+            "rules",
+            kind,
+            action,
+            content,
+            result.copy(items = result.items.map { it.copy(source = "", action = "") }),
+        )
+        return result
+    }
+
+    private fun parseDetailed(kind: String, content: String, action: String, source: String): ExpandResult {
         if (looksBinary(content)) {
             return ExpandResult(
                 emptyList(),
@@ -222,5 +320,226 @@ object RuleSetExpander {
             if (c.code == 0x7f) bad++
         }
         return bad > 8 && bad * 10 > sample.length
+    }
+}
+
+/**
+ * 规则集「真伪」守卫：判断下载到的正文是否真的能读成规则。
+ *
+ * 存在意义：`{"error":"upstream 500"}` 这类 HTTP 200 错误正文能通过「非空 + 行数」
+ * 校验，`RuleSetExpander` 还会把它回落到文本解析、当成一条 `DOMAIN {"error":...}`
+ * 塞进 items，于是 `items.isNotEmpty()` 为真、旧缓存被整表覆盖。这里按内核
+ * `FilterEngine::add_line` / `ruleset` 同一套口径重新判定：只认域名类/规则行，
+ * 认不出来就是 0 条，调用方据此拒绝替换。
+ */
+internal object RuleContentGuard {
+    /** 合法域名：字母数字开头、允许 _ - 与点分层级，允许前导点与前缀通配。 */
+    private val DOMAIN_RE = Regex("""^[.*+]?[a-z0-9_-]+(\.[a-z0-9_-]+)+$""", RegexOption.IGNORE_CASE)
+    private val RULE_TYPES = setOf(
+        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
+        "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT",
+        "PROTOCOL", "IP-ASN", "PROCESS-NAME", "USER-AGENT", "URL-REGEX",
+        "RULE-SET", "DOMAIN-SET", "SCRIPT", "AND", "OR", "NOT", "FINAL", "MATCH",
+    )
+    private val COSMETIC_MARKERS = listOf("##", "#@#", "#$#", "#%#", "#?#")
+
+    /** 返回可识别规则条数；0 表示不是可用规则集（错误页/坏 JSON/未知格式）。 */
+    fun count(text: String, kind: String = "RULE-SET"): Int {
+        val body = text.removePrefix("\uFEFF").trim()
+        if (body.isEmpty()) return 0
+        // JSON 只接受内核认的 sing-box source 格式；解析失败绝不回落到文本模式，
+        // 否则错误 JSON 会被当成一行域名。
+        if (body.startsWith("{")) return singBoxCount(body)
+        if (looksBinaryLike(body)) return 0
+        return textCount(body, domainSet = kind == "DOMAIN-SET")
+    }
+
+    private fun looksBinaryLike(body: String): Boolean {
+        if (body.startsWith("SRS")) return true
+        val sample = body.take(2048)
+        var bad = 0
+        for (c in sample) if (c.code < 0x20 && c != '\n' && c != '\r' && c != '\t') bad++
+        return bad > 8 && bad * 10 > sample.length
+    }
+
+    private fun singBoxCount(body: String): Int {
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return 0
+        val rules = root.optJSONArray("rules") ?: return 0
+        var n = 0
+        for (i in 0 until rules.length()) {
+            val o = rules.optJSONObject(i) ?: continue
+            // 有非域名条件（ip_cidr/port/invert 等）时内核整条跳过，这里也不计数。
+            if (o.keys().asSequence().any { it !in SINGBOX_DOMAIN_KEYS }) continue
+            for (key in SINGBOX_DOMAIN_KEYS) {
+                val arr = o.optJSONArray(key) ?: continue
+                for (j in 0 until arr.length()) {
+                    val v = arr.optString(j, "").trim()
+                    if (v.isEmpty()) continue
+                    if (key == "domain_regex") {
+                        if (runCatching { Regex(v) }.isSuccess) n++
+                    } else if (v.none { it.isWhitespace() }) {
+                        n++
+                    }
+                }
+            }
+        }
+        return n
+    }
+
+    private val SINGBOX_DOMAIN_KEYS = setOf("domain", "domain_suffix", "domain_keyword", "domain_regex")
+
+    private fun textCount(body: String, domainSet: Boolean): Int {
+        var n = 0
+        for (raw in body.lineSequence()) {
+            var line = raw.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#") || line.startsWith("!") || line.startsWith(";") ||
+                line.startsWith("//") || line.startsWith("[")
+            ) {
+                continue
+            }
+            // Clash payload 前缀
+            if (line.equals("payload:", ignoreCase = true)) continue
+            if (line.startsWith("- ")) line = line.removePrefix("- ").trim()
+            if (line.startsWith("[") && line.endsWith("]")) {
+                line = line.removePrefix("[").removeSuffix("]").trim()
+            }
+            for (entry in line.split(",").let { parts ->
+                // 只有形如 TYPE,value 时才按逗号切（URL-REGEX 等值里可含逗号）。
+                if (parts.size >= 2 && parts[0].trim().uppercase() in RULE_TYPES) {
+                    listOf(line)
+                } else {
+                    splitTopLevel(line)
+                }
+            }) {
+                val e = entry.trim().trim('"').trim('\'')
+                if (e.isEmpty()) continue
+                if (COSMETIC_MARKERS.any { e.contains(it) }) continue
+                if (domainSet) {
+                    if (e.none { it.isWhitespace() } && DOMAIN_RE.matches(e.removePrefix("."))) n++
+                    continue
+                }
+                // hosts 行：`0.0.0.0 example.com`（内核 add_line 认这三个黑洞地址）。
+                // 只按空格/制表符切，不能把 hosts 当成「含空白的非法域名」丢掉。
+                val hostFields = e.split(Regex("\\s+"))
+                if (hostFields.size >= 2 && hostFields[0] in HOSTS_SINKS &&
+                    DOMAIN_RE.matches(hostFields[1].trimStart('.'))
+                ) {
+                    n++
+                    continue
+                }
+                if (RULE_TYPES.any { e.startsWith(it, ignoreCase = true) } && ',' in e) {
+                    val value = e.substringAfter(',').substringBefore(',').trim()
+                    if (value.isNotEmpty()) n++
+                    continue
+                }
+                // AdGuard：@@ 例外、||/| 锚点、$ 条件、^ 分隔符
+                var probe = e
+                if (probe.startsWith("@@")) probe = probe.removePrefix("@@")
+                probe = probe.substringBefore('$')
+                probe = probe.trimStart('|')
+                if (probe.isEmpty()) continue
+                probe = probe.substringBefore('^').substringBefore('/').trim().removePrefix(".")
+                if (probe.isNotEmpty() && probe.none { it.isWhitespace() } && DOMAIN_RE.matches(probe)) n++
+            }
+        }
+        return n
+    }
+
+    /** hosts 行：`0.0.0.0 example.com`，内核 add_line 认这三个黑洞地址。 */
+    private val HOSTS_SINKS = setOf("0.0.0.0", "127.0.0.1", "::1")
+
+    /** Clash 行内写法 `['DOMAIN,a', 'DOMAIN,b']` 的简化切分。 */
+    private fun splitTopLevel(line: String): List<String> {
+        if (',' !in line) return listOf(line)
+        val out = mutableListOf<String>()
+        var depth = 0
+        val cur = StringBuilder()
+        for (c in line) {
+            when (c) {
+                '[', '(' -> { depth++; cur.append(c) }
+                ']', ')' -> { depth--; cur.append(c) }
+                ',' -> if (depth == 0) { out.add(cur.toString()); cur.clear() } else cur.append(c)
+                else -> cur.append(c)
+            }
+        }
+        if (cur.isNotEmpty()) out.add(cur.toString())
+        return out.map { it.trim().trim('[', ']').trim() }.filter { it.isNotEmpty() }
+    }
+}
+
+/**
+ * DNS/广告规则集的可用性判定：与内核 DNS 过滤器 `add_line` 同一口径，
+ * 只数「内核真能装进拦截表」的行。
+ *
+ * 为什么不能复用分流展开器：`0.0.0.0 ads.example` 这类 hosts 行分流解析器会跳过，
+ * 于是「能通过下载校验」的纯 hosts 规则集在下一步被判零条、同步失败。
+ */
+internal object DnsRuleContent {
+    private val HOSTS_SINKS = setOf("0.0.0.0", "127.0.0.1", "::1")
+    private val COSMETIC = listOf("##", "#@#", "#$#", "#%#", "#?#")
+
+    fun count(text: String): Int {
+        val body = text.removePrefix("\uFEFF")
+        if (body.isBlank()) return 0
+        var n = 0
+        for (raw in body.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty() || line.startsWith('!') || line.startsWith('[') ||
+                line.startsWith("# ")
+            ) {
+                continue
+            }
+            if (COSMETIC.any { line.contains(it) }) continue
+            if (!line.startsWith('/')) {
+                val dollar = line.indexOf('$')
+                if (dollar >= 0) {
+                    // @@ 例外与 $important 内核认；其它 $ 条件 DNS 层无法判断，跳过。
+                    val mods = line.substring(dollar + 1)
+                    val important = mods.split(',').any { it.trim() == "important" }
+                    if (line.startsWith("@@") || important) {
+                        if (strip(line.substring(0, dollar)).isNotEmpty()) n++
+                    }
+                    continue
+                }
+            }
+            val bare = line.substringBefore('#').trim()
+            if (bare.isEmpty()) continue
+            if (bare.startsWith("@@")) {
+                if (strip(bare.removePrefix("@@")).isNotEmpty()) n++
+                continue
+            }
+            val fields = bare.split(Regex("\\s+"))
+            if (fields.size >= 2 && fields[0] in HOSTS_SINKS && validHost(strip(fields[1]))) {
+                n++
+                continue
+            }
+            if (bare.length > 2 && bare.startsWith('/') && bare.endsWith('/')) continue
+            if (bare.contains('*')) continue
+            if (bare.startsWith("||")) {
+                val host = strip(bare.removePrefix("||"))
+                if (validHost(host)) n++
+                continue
+            }
+            if (bare.startsWith('|')) {
+                if (validHost(strip(bare))) n++
+                continue
+            }
+            if (validHost(strip(bare))) n++
+        }
+        return n
+    }
+
+    private fun strip(s: String): String =
+        s.trim().trimEnd('^').trimEnd('|').trimStart('|').lowercase().trim('.')
+
+    private fun validHost(s: String): Boolean {
+        val h = s.trim().trim('.')
+        if (h.isEmpty() || !h.contains('.') || h.length > 253) return false
+        if (h.any { it == '/' || it == '?' || it == '*' || it == ':' || it.isWhitespace() }) return false
+        return h.all {
+            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' ||
+                it == '-' || it == '_' || it == '.'
+        }
     }
 }

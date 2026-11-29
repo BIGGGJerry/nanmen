@@ -1,11 +1,13 @@
 package com.namu.dns
 
 import com.namu.dns.core.config.ConfigFile
+import com.namu.dns.core.config.ConfigPlugin
 import com.namu.dns.core.repository.ConfigEntry
 import com.namu.dns.core.repository.ConfigFileGateway
 import com.namu.dns.core.repository.DefaultConfigRepository
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -37,95 +39,120 @@ class ConfigRepositoryTest {
         }
     }
 
+    private fun repository(
+        settings: FakeSettingsRepository,
+        gateway: FakeGateway,
+        onApplied: (AppConfig) -> Unit = {},
+        onAssetsImported: (List<ConfigPlugin>, List<RuleSource>) -> Boolean = { plugins, sets ->
+            plugins.isEmpty() && sets.isEmpty()
+        },
+    ) = DefaultConfigRepository(settings, gateway, onApplied = onApplied, onAssetsImported = onAssetsImported)
+
     @Test
-    fun `switch replaces config and keeps nodes, then fires applied`() {
+    fun `saveCurrent rejects invalid config without touching disk`() {
+        val settings = FakeSettingsRepository(AppConfig(dnsUpstream = "system"))
+        val gateway = FakeGateway().apply { ensureDefault(settings.current()) }
+        val before = gateway.files.getValue(ConfigFileStore.DEFAULT_NAME)
+        var applied = 0
+        val repo = repository(settings, gateway, onApplied = { applied++ })
+
+        assertNull(repo.saveCurrent { it.copy(dnsUpstream = "not a valid upstream") })
+        assertEquals(before, gateway.files[ConfigFileStore.DEFAULT_NAME])
+        assertEquals(0, applied)
+    }
+
+    @Test
+    fun `saveCurrent applies once and keeps node selections out of the file`() {
+        val node = NodeInfo("n", "ss", "1.2.3.4", 8388, nodeId = "permanent-id")
         val settings = FakeSettingsRepository(
-            AppConfig(mode = "dns_only", nodes = listOf(NodeInfo("n", "ss", "1.2.3.4", 8388)), selected = "n"),
+            AppConfig(nodes = listOf(node), selected = "n", selectionIds = mapOf("PROXY" to "permanent-id")),
         )
         val gateway = FakeGateway().apply { ensureDefault(settings.current()) }
-        gateway.files["work.conf"] = ConfigFile.fromAppConfig(
-            AppConfig(mode = "global", rules = listOf(RuleItem("DOMAIN", "work.example", "proxy"))),
-        ).toJson()
-        var applied: AppConfig? = null
-        val repo = DefaultConfigRepository(settings, gateway, onApplied = { applied = it })
-
-        assertTrue(repo.switchTo("work.conf"))
-        assertEquals("work.conf", settings.activeConfigName())
-        assertEquals("global", settings.current().mode)
-        assertEquals(listOf(RuleItem("DOMAIN", "work.example", "proxy")), settings.current().rules)
-        assertEquals(listOf(NodeInfo("n", "ss", "1.2.3.4", 8388)), settings.current().nodes)
-        assertEquals("n", settings.current().selected)
-        assertEquals("global", applied?.mode)
-    }
-
-    @Test
-    fun `default cannot be deleted and active delete falls back`() {
-        val settings = FakeSettingsRepository(AppConfig(mode = "dns_only"))
-        val gateway = FakeGateway().apply { ensureDefault(settings.current()) }
         var applied = 0
-        val repo = DefaultConfigRepository(settings, gateway, onApplied = { applied++ })
+        val repo = repository(settings, gateway, onApplied = { applied++ })
 
-        assertFalse(repo.delete(ConfigFileStore.DEFAULT_NAME))
-
-        gateway.files["tmp.conf"] = ConfigFile.fromAppConfig(AppConfig(mode = "global")).toJson()
-        assertTrue(repo.switchTo("tmp.conf"))
-        applied = 0
-
-        assertTrue(repo.delete("tmp.conf"))
-        assertEquals(ConfigFileStore.DEFAULT_NAME, settings.activeConfigName())
-        assertEquals("dns_only", settings.current().mode)
+        assertEquals("global", repo.saveCurrent { it.copy(mode = "global") }?.mode)
         assertEquals(1, applied)
-        assertFalse(gateway.exists("tmp.conf"))
+        val text = gateway.files.getValue(ConfigFileStore.DEFAULT_NAME)
+        assertFalse(text.contains("\"nodes\""))
+        assertFalse(text.contains("\"selected\""))
+        assertFalse(text.contains("groupSelections"))
+        assertEquals(mapOf("PROXY" to "permanent-id"), settings.current().selectionIds)
+        assertEquals(listOf(node), settings.current().nodes)
     }
 
     @Test
-    fun `create and import reject duplicates`() {
-        val settings = FakeSettingsRepository(AppConfig(mode = "global", dnsUpstream = "https://a.example/dns-query"))
+    fun `importIntoCurrent applies without creating a second profile`() {
+        val node = NodeInfo("n", "ss", "1.2.3.4", 8388, nodeId = "permanent-id")
+        val settings = FakeSettingsRepository(
+            AppConfig(
+                mode = "rule",
+                nodes = listOf(node),
+                selected = "n",
+                groupSelections = mapOf("G" to "n"),
+                proxyGroups = listOf(ProxyGroup("G", members = listOf("n"))),
+                selectionIds = mapOf("PROXY" to "permanent-id", "G" to "permanent-id"),
+            ),
+        )
         val gateway = FakeGateway().apply { ensureDefault(settings.current()) }
-        val repo = DefaultConfigRepository(settings, gateway)
+        val repository = repository(settings, gateway)
+        val imported = ConfigFile.fromAppConfig(AppConfig(mode = "global", customAds = listOf("ad.example"))).toJson()
 
-        assertTrue(repo.create("new.conf"))
-        assertTrue(gateway.exists("new.conf"))
-        assertFalse(repo.create("new.conf"))
-
-        val nested = ConfigFile.fromAppConfig(AppConfig(mode = "rule", customAds = listOf("x.example.com"))).toJson()
-        assertTrue(repo.import("imported.conf", nested))
-        assertFalse(repo.import("imported.conf", nested))
-        val loaded = gateway.load("imported.conf", settings.current())
-        assertEquals("rule", loaded?.mode)
-        assertEquals(listOf("x.example.com"), loaded?.customAds)
-    }
-    @Test
-    fun `editing or importing backup profile leaves current profile untouched`() {
-        val original = AppConfig(themeMode = "dark", autoConnect = true, pingMethod = "http")
-        val settings = FakeSettingsRepository(original)
-        val files = FakeGateway().apply { ensureDefault(original) }
-        val originalText = files.files.getValue(ConfigFileStore.DEFAULT_NAME)
-        var applied = 0
-        val repository = DefaultConfigRepository(settings, files, onApplied = { applied++ })
-        val imported = """
-            {"general":{"dnsUpstream":"system","themeMode":"light","autoConnect":false,"pingMethod":"tcp"}}
-        """.trimIndent()
-        assertTrue(repository.import("backup.conf", imported))
-        repository.saveProfile("backup.conf") {
-            it.copy(
-                dnsUpstream = "https://dns.example/query",
-                mitm = it.mitm.copy(enabled = true, hostMappings = mapOf("nas.home" to "192.168.1.2")),
-            )
-        }
+        assertTrue(repository.importIntoCurrent(imported, null))
+        assertEquals(setOf(ConfigFileStore.DEFAULT_NAME), gateway.files.keys)
         assertEquals(ConfigFileStore.DEFAULT_NAME, repository.activeName())
-        assertEquals(originalText, files.files[ConfigFileStore.DEFAULT_NAME])
-        assertEquals(original, settings.current())
-        assertEquals(0, applied)
-
-        assertTrue(repository.switchTo("backup.conf"))
-        assertEquals("https://dns.example/query", settings.current().dnsUpstream)
-        assertTrue(settings.current().mitm.enabled)
-        assertEquals("192.168.1.2", settings.current().mitm.hostMappings["nas.home"])
-        assertEquals("dark", settings.current().themeMode)
-        assertEquals("http", settings.current().pingMethod)
-        assertTrue(settings.current().autoConnect)
-        assertEquals(1, applied)
+        assertEquals("global", settings.current().mode)
+        assertEquals(listOf(node), settings.current().nodes)
+        assertEquals(mapOf("G" to "n"), settings.current().groupSelections)
+        assertEquals(mapOf("PROXY" to "permanent-id", "G" to "permanent-id"), settings.current().selectionIds)
+        assertFalse(gateway.files.getValue(ConfigFileStore.DEFAULT_NAME).contains("groupSelections"))
     }
 
+    @Test
+    fun `asset registration failure rolls config text and memory back`() {
+        val settings = FakeSettingsRepository(AppConfig(mode = "rule"))
+        val gateway = FakeGateway().apply { ensureDefault(settings.current()) }
+        val before = gateway.files.getValue(ConfigFileStore.DEFAULT_NAME)
+        var accept = false
+        var registered = emptyList<ConfigPlugin>()
+        var registeredSets = emptyList<RuleSource>()
+        val repository = repository(settings, gateway, onAssetsImported = { plugins, sets ->
+            registered = plugins
+            registeredSets = sets
+            accept
+        })
+        val text = """
+            [General]
+            dns-server = system
+            [Rule]
+            FINAL,DIRECT
+            [Plugin]
+            https://example.test/first.lpx, enabled=false
+            [Remote Rule]
+            https://example.test/direct.list, policy=DIRECT, tag=LAN, enabled=false
+        """.trimIndent()
+
+        assertFalse(repository.importIntoCurrent(text, null))
+        assertEquals(before, gateway.files.getValue(ConfigFileStore.DEFAULT_NAME))
+        assertEquals("rule", settings.current().mode)
+        assertEquals(listOf(ConfigPlugin("https://example.test/first.lpx", "", false)), registered)
+        assertEquals("LAN", registeredSets.single().name)
+
+        accept = true
+        assertTrue(repository.importIntoCurrent(text, null))
+        assertEquals("rule", repository.current().mode)
+        assertEquals("direct", repository.current().finalPolicy)
+        assertTrue(repository.current().nodes.isEmpty())
+        assertEquals(registeredSets, repository.current().ruleSources)
+    }
+
+    @Test
+    fun `import rejects unparsable text and keeps current config`() {
+        val settings = FakeSettingsRepository(AppConfig(mode = "rule", customAds = listOf("keep.example")))
+        val gateway = FakeGateway().apply { ensureDefault(settings.current()) }
+        val repository = repository(settings, gateway)
+
+        assertFalse(repository.importIntoCurrent("{ not json", null))
+        assertEquals(listOf("keep.example"), settings.current().customAds)
+    }
 }

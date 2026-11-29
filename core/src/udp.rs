@@ -3,7 +3,7 @@ use crate::dns::DnsEngine;
 use crate::outbound;
 use crate::outbound::io_err;
 use crate::proto::ss::SsUdpCipher;
-use crate::proto::{socks, trojan, vless};
+use crate::proto::{hysteria2, socks, trojan, tuic, vless};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::collections::HashMap;
 use std::io;
@@ -22,6 +22,10 @@ pub enum UdpMode {
     Trojan(Node),
     /// VLESS UDP：请求头带目标地址，双向 [2 字节长度][载荷] 分帧。
     Vless(Node),
+    /// TUIC v5 UDP relay：每条报文一个 Packet 单向流，同一条 QUIC 连接复用。
+    Tuic(Node),
+    /// Hysteria2 UDP relay：QUIC DATAGRAM 承载 UDPMessage。
+    Hysteria2(Node),
     Unsupported(String),
 }
 
@@ -82,6 +86,8 @@ pub async fn run(
         UdpMode::Socks5(node) => socks_udp(client, node, rx, resp).await,
         UdpMode::Trojan(node) => trojan_udp(client, node, rx, resp).await,
         UdpMode::Vless(node) => vless_udp(client, node, rx, resp).await,
+        UdpMode::Tuic(node) => tuic_udp(client, node, rx, resp).await,
+        UdpMode::Hysteria2(node) => hysteria2_udp(client, node, rx, resp).await,
         UdpMode::Unsupported(reason) => {
             crate::logging::warn("udp", format!("UDP 未转发: {}", reason));
         }
@@ -546,6 +552,109 @@ async fn vless_udp(
                             crate::logging::warn("udp", format!("VLESS UDP 帧格式错误: {}", e));
                             return;
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn tuic_udp(
+    client: IpEndpoint,
+    node: Node,
+    mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
+    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+) {
+    let assoc = match tuic::connect_udp(&node, client.port).await {
+        Ok(a) => a,
+        Err(e) => {
+            crate::logging::warn("udp", format!("TUIC UDP 建连失败: {}", e));
+            return;
+        }
+    };
+    crate::logging::info("udp", format!("TUIC UDP 已启用: {}", node.label()));
+    let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Some((target, data)) => {
+                        let original = IpEndpoint::new(IpAddress::from(target.ip), target.port);
+                        target_map.insert(target_key(&target), original);
+                        if let Err(e) = assoc.send_packet(&target, &data).await {
+                            crate::logging::warn("udp", format!("TUIC UDP 发送失败: {}", e));
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            res = assoc.recv_packet() => {
+                match res {
+                    Ok((target, payload)) => {
+                        let remote = target_map
+                            .get(&target_key(&target))
+                            .copied()
+                            .unwrap_or_else(|| IpEndpoint::new(IpAddress::from(target.ip), target.port));
+                        if resp.send((client, remote, payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        crate::logging::warn("udp", format!("TUIC UDP 回包失败: {}", e));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = assoc.dissociate().await;
+}
+
+async fn hysteria2_udp(
+    client: IpEndpoint,
+    node: Node,
+    mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
+    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+) {
+    let mut assoc = match hysteria2::connect_udp(&node).await {
+        Ok(a) => a,
+        Err(e) => {
+            crate::logging::warn("udp", format!("Hysteria2 UDP 建连失败: {}", e));
+            return;
+        }
+    };
+    crate::logging::info("udp", format!("Hysteria2 UDP 已启用: {}", node.label()));
+    let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Some((target, data)) => {
+                        let original = IpEndpoint::new(IpAddress::from(target.ip), target.port);
+                        target_map.insert(target_key(&target), original);
+                        if let Err(e) = assoc.send_packet(&target, &data) {
+                            crate::logging::warn("udp", format!("Hysteria2 UDP 发送失败: {}", e));
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            res = assoc.recv_packet() => {
+                match res {
+                    Ok((target, payload)) => {
+                        let remote = target_map
+                            .get(&target_key(&target))
+                            .copied()
+                            .unwrap_or_else(|| IpEndpoint::new(IpAddress::from(target.ip), target.port));
+                        if resp.send((client, remote, payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        crate::logging::warn("udp", format!("Hysteria2 UDP 回包失败: {}", e));
+                        break;
                     }
                 }
             }

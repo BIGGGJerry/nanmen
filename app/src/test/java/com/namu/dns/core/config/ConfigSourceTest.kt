@@ -13,6 +13,61 @@ import org.junit.Test
 
 class ConfigSourceTest {
     @Test
+    fun `loon imports a direct only profile with ordered plugin references`() {
+        val text = """
+            [General]
+            dns-server = system
+            [Rule]
+            FINAL,DIRECT
+            [Plugin]
+            https://example.test/first.lpx, enabled=true
+            https://example.test/second.lpx, tag=Second, enabled=false
+            https://example.test/first.lpx, enabled=false
+            http://example.test/unsafe.lpx, enabled=true
+            https://example.test/bad.lpx, enabled=maybe
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.preview.canImport)
+        assertEquals(0, result.preview.nodes)
+        assertEquals(2, result.preview.modules)
+        assertEquals(3, result.preview.warnings.size)
+        assertEquals(listOf("first.lpx", "second.lpx"), result.plugins.map { it.url.substringAfterLast('/') })
+        assertEquals(listOf(true, false), result.plugins.map { it.enabled })
+        assertEquals("Second", result.plugins.last().name)
+        assertEquals("direct", result.config?.general?.finalPolicy)
+        assertEquals("system", result.config?.general?.dnsUpstream)
+        assertFalse(ConfigSourceRegistry.preview(text.replace("FINAL,DIRECT", "FINAL,PROXY")).canImport)
+    }
+
+    @Test
+    fun `loon imports port expressions and preserves IP rule options`() {
+        val text = """
+            [General]
+            dns-server = system
+            [Rule]
+            DEST-PORT,80-443,DIRECT
+            SRC-PORT,>=50000,REJECT
+            IP-CIDR,192.0.2.0/24,REJECT,no-resolve,pre-matching
+            IP-CIDR,192.0.2.0/24,REJECT
+            FINAL,DIRECT
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertEquals(ConfigFormat.LOON, result.preview.format)
+        assertTrue(result.preview.canImport)
+        val rules = requireNotNull(result.config).rules
+        assertEquals(listOf("DEST-PORT", "SRC-PORT", "IP-CIDR", "IP-CIDR"), rules.map { it.type })
+        assertEquals(listOf("80-443", ">=50000"), rules.take(2).map { it.value })
+        assertTrue(rules[2].noResolve)
+        assertTrue(rules[2].preMatch)
+        assertFalse(rules[3].noResolve)
+        assertTrue(RuleLineParser.validPortExpression("<= 443"))
+        assertFalse(RuleLineParser.validPortExpression("443-80"))
+        assertEquals("SRC-PORT", RuleSetExpander.expand(
+            "RULE-SET", "SRC-PORT,>=50000", "block", "Loon",
+        ).single().type)
+    }
+
+    @Test
     fun `native json keeps unknown root and locates duplicate ids`() {
         val root = JSONObject(ConfigFile.fromAppConfig(AppConfig()).toJson())
         root.put("futureSection", JSONObject().put("enabled", true))
@@ -184,5 +239,162 @@ class ConfigSourceTest {
         val preview = ConfigSourceRegistry.preview(ConfigFile.fromAppConfig(AppConfig()).toJson())
         assertEquals(ConfigFormat.NATIVE, preview.format)
         assertTrue(preview.canImport)
+    }
+
+    @Test
+    fun `loon hysteria2 node imports with password and sni`() {
+        val text = """
+            [Proxy]
+            hy = Hysteria2, hy.example.com, 8443, "secret", sni=cdn.example.com, skip-cert-verify=true
+            [Proxy Group]
+            Proxy = select, hy
+            [Rule]
+            FINAL,Proxy
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.preview.canImport)
+        val node = result.nodes.single()
+        assertEquals("hysteria2", node.type)
+        assertEquals("secret", node.password)
+        assertEquals("cdn.example.com", node.sni)
+        assertTrue(node.insecure)
+        assertTrue(node.tls)
+    }
+
+    @Test
+    fun `loon tuic node imports with uuid password and sni`() {
+        val text = """
+            [Proxy]
+            tu = TUIC, tuic.example.com, 443, 11111111-1111-4111-8111-111111111111, demo-pass, sni=cdn.example.com, skip-cert-verify=true
+            [Proxy Group]
+            Proxy = select, tu
+            [Rule]
+            FINAL,Proxy
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.preview.canImport)
+        val node = result.nodes.single()
+        assertEquals("tuic", node.type)
+        assertEquals("11111111-1111-4111-8111-111111111111", node.uuid)
+        assertEquals("demo-pass", node.password)
+        assertEquals("cdn.example.com", node.sni)
+        assertTrue(node.insecure)
+        assertTrue(node.tls)
+        assertEquals(true, node.udp)
+    }
+
+    @Test
+    fun `loon anytls node imports with password and sni`() {
+        val text = """
+            [Proxy]
+            at = AnyTLS, anytls.example.com, 443, demo-pass, sni=cdn.example.com, skip-cert-verify=true
+            [Proxy Group]
+            Proxy = select, at
+            [Rule]
+            FINAL,Proxy
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.preview.canImport)
+        val node = result.nodes.single()
+        assertEquals("anytls", node.type)
+        assertEquals("demo-pass", node.password)
+        assertEquals("cdn.example.com", node.sni)
+        assertTrue(node.insecure)
+        assertTrue(node.tls)
+    }
+
+    @Test
+    fun `loon hysteria2 salamander obfs imports password`() {
+        val text = """
+            [Proxy]
+            hy = Hysteria2, hy.example.com, 8443, "secret", obfs=salamander, obfs-password=obfs-pass
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        val node = result.nodes.single()
+        assertEquals("hysteria2", node.type)
+        assertEquals("secret", node.password)
+        assertEquals("salamander", node.method)
+        assertEquals("obfs-pass", node.flow)
+        assertTrue(result.preview.issues.isEmpty())
+    }
+
+    @Test
+    fun `loon hysteria2 gecko obfs imports password`() {
+        val text = """
+            [Proxy]
+            hy = Hysteria2, hy.example.com, 8443, "secret", obfs=gecko, obfs-password=obfs-pass
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        val node = result.nodes.single()
+        assertEquals("hysteria2", node.type)
+        assertEquals("gecko", node.method)
+        assertEquals("obfs-pass", node.flow)
+        assertTrue(result.preview.issues.isEmpty())
+    }
+
+    @Test
+    fun `loon hysteria2 unknown obfs is rejected`() {
+        val text = """
+            [Proxy]
+            hy = Hysteria2, hy.example.com, 8443, "secret", obfs=shadow, obfs-password=x
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.nodes.isEmpty())
+        assertTrue(result.preview.issues.any { it.message.contains("Salamander/Gecko") })
+    }
+
+    @Test
+    fun `loon vless reality node imports public key short id fingerprint and vision`() {
+        val text = """
+            [Proxy]
+            rl = VLESS, reality.example.com, 443, 11111111-1111-4111-8111-111111111111, security=reality, public-key=YAve3lZbNpDmoQniyYw_JiK5R7MIOuaax_WYK3Fh7QY, short-id=abcd1234, client-fingerprint=chrome, flow=xtls-rprx-vision, sni=www.microsoft.com
+            [Proxy Group]
+            Proxy = select, rl
+            [Rule]
+            FINAL,Proxy
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.preview.canImport)
+        val node = result.nodes.single()
+        assertEquals("vless", node.type)
+        assertEquals("YAve3lZbNpDmoQniyYw_JiK5R7MIOuaax_WYK3Fh7QY", node.realityPublicKey)
+        assertEquals("abcd1234", node.realityShortId)
+        assertEquals("chrome", node.clientFingerprint)
+        assertEquals("xtls-rprx-vision", node.flow)
+        assertTrue(node.tls)
+        assertTrue(result.preview.issues.isEmpty())
+    }
+
+    @Test
+    fun `loon reality without public key is rejected`() {
+        val text = """
+            [Proxy]
+            rl = VLESS, reality.example.com, 443, 11111111-1111-4111-8111-111111111111, security=reality
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.nodes.isEmpty())
+        assertTrue(result.preview.issues.any { it.message.contains("public-key") })
+    }
+
+    @Test
+    fun `loon reality with ws is rejected`() {
+        val text = """
+            [Proxy]
+            rl = VLESS, reality.example.com, 443, 11111111-1111-4111-8111-111111111111, security=reality, public-key=YAve3lZbNpDmoQniyYw_JiK5R7MIOuaax_WYK3Fh7QY, transport=ws, path=/ws
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.nodes.isEmpty())
+        assertTrue(result.preview.issues.any { it.message.contains("TCP") })
+    }
+
+    @Test
+    fun `loon vless unknown flow is rejected`() {
+        val text = """
+            [Proxy]
+            rl = VLESS, reality.example.com, 443, 11111111-1111-4111-8111-111111111111, flow=xtls-rprx-direct
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.nodes.isEmpty())
+        assertTrue(result.preview.issues.any { it.message.contains("flow") })
     }
 }

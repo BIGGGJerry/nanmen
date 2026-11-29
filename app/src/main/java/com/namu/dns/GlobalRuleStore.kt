@@ -176,7 +176,8 @@ object GlobalRuleStore {
                 val adsArray = o.optJSONArray("localAds")
                 return State(
                     modules = arr("modules") { ModuleSource.fromJson(it) },
-                    ruleSets = arr("ruleSets") { RuleSource.fromJson(it) },
+                    // 3.8.9：读取即按 URL 去重，清掉旧版同 URL 双策略产生的同 id 源。
+                    ruleSets = RuleSetImport.dedupeByUrl(arr("ruleSets") { RuleSource.fromJson(it) }),
                     localRules = arr("localRules") { RuleItem.fromJson(it) },
                     localRulesEnabled = o.optBoolean("localRulesEnabled", true),
                     localAds = (0 until (adsArray?.length() ?: 0)).mapNotNull {
@@ -220,7 +221,7 @@ object GlobalRuleStore {
 
         data class RuleSet(val source: RuleSource) : Entry() {
             override val id = ID_RULESET_PREFIX + source.id
-            override val name = source.url.substringAfterLast('/').ifBlank { source.url }.take(36)
+            override val name = source.displayName
             override val enabled = source.enabled
             override val order = source.order
         }
@@ -325,10 +326,11 @@ object GlobalRuleStore {
         }
         val activeName = config.activeName()
         val active = config.current()
+        // 一次性迁移：把旧多 Profile 残留文件里的规则/模块并入全局状态，之后不再有日常多配置。
         val others = runCatching {
-            config.configFiles().filter { it.name != activeName }.mapNotNull { p ->
-                config.loadProfile(p.name)?.let { p.name to it }
-            }
+            ConfigFileStore.list(context, activeName)
+                .filter { it.name != activeName }
+                .mapNotNull { p -> ConfigFileStore.loadInto(context, p.name, active)?.let { p.name to it } }
         }.getOrDefault(emptyList())
         state = buildMigratedState(active, others)
         // 缓存迁全局：当前方案规则集缓存改全局命名；旧单 rulesUrl 缓存一并接管。

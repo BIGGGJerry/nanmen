@@ -17,14 +17,15 @@ class ProfileModelTest {
     private fun node(name: String) = NodeInfo(name, "ss", "1.1.1.1", 443, method = "aes-128-gcm", password = "x")
 
     @Test
-    fun `group selections stay in their own profile`() {
+    fun `group selections are excluded from config and retained globally`() {
         val cfg = AppConfig(
             nodes = listOf(node("n1"), node("n2")),
             proxyGroups = listOf(ProxyGroup("G", members = listOf("n1", "n2"))),
             groupSelections = mapOf("G" to "n2"),
         )
         val text = ConfigFile.fromAppConfig(cfg).toJson()
-        val loaded = ConfigFile.fromJson(text).toAppConfig(AppConfig(nodes = cfg.nodes))
+        assertFalse(text.contains("groupSelections"))
+        val loaded = ConfigFile.fromJson(text).toAppConfig(cfg)
         assertEquals("n2", loaded.groupSelections["G"])
     }
 
@@ -36,7 +37,7 @@ class ProfileModelTest {
         )
         val legacy = cfg.toJson().apply { remove("groupSelections") }.toString()
         val parsed = ConfigFile.fromExternal(legacy, cfg)!!
-        assertEquals(cfg.groupSelections, parsed.groupSelections)
+        assertEquals(null, parsed.groupSelections)
         val applied = parsed.toAppConfig(cfg)
         assertEquals("n1", applied.groupSelections["G"])
     }
@@ -150,8 +151,8 @@ class ProfileModelTest {
         val applied = ProfileMigration.apply(root, fallback)
         assertTrue(applied.ok)
         val migrated = File(configs, "work.conf").readText()
-        assertTrue(migrated.contains("groupSelections"))
-        assertEquals("n1", ConfigFile.fromJson(migrated).groupSelections?.get("G"))
+        assertFalse(migrated.contains("groupSelections"))
+        assertEquals(null, ConfigFile.fromJson(migrated).groupSelections)
         assertTrue(File(configs, "profile-migration-backup/work.conf").exists())
 
         val rolled = ProfileMigration.rollback(root)

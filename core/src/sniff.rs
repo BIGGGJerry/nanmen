@@ -6,6 +6,24 @@ pub fn sniff_domain(data: &[u8]) -> Option<String> {
     tls_sni(data).or_else(|| http_host(data))
 }
 
+/// 首包尚未收全时，判断是否值得在有限预算内再等一个循环。
+pub fn looks_like_http(data: &[u8]) -> bool {
+    const METHODS: [&[u8]; 8] = [
+        b"GET ",
+        b"POST ",
+        b"HEAD ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
+    ];
+    METHODS.iter().any(|method| data.starts_with(method))
+        || METHODS
+            .iter()
+            .any(|method| method.len() > data.len() && method.starts_with(data))
+}
+
 fn clean_host(host: &str) -> Option<String> {
     let mut h = host.trim();
     if h.starts_with('[') {

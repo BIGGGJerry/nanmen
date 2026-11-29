@@ -73,6 +73,7 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun DataScreen(
+    embedded: Boolean = false,
     onOpenAnalytics: (DataSection) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenMitmDetails: () -> Unit,
@@ -97,7 +98,7 @@ fun DataScreen(
     val dnsBlocked = if (useWindow) hits.window.blocked else stats.dnsBlocked
     val dnsCollected = useWindow || sessionSampled
     val trafficCollected = observesConnections && sessionSampled
-    MainPageChrome(title = "数据") {
+    val content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
         DataOverviewCard(
             title = "DNS 与拦截",
             period = dnsPeriod,
@@ -137,9 +138,18 @@ fun DataScreen(
                 onClick = onOpenDiagnostics,
             )
         }
-        Spacer(Modifier.height(LocalDockClearance.current + 24.dp))
+    }
+    if (embedded) {
+        Column(
+            Modifier.fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(top = 8.dp),
+        ) { content() }
+    } else {
+        MainPageChrome(title = "数据") { content() }
     }
 }
+
 
 @Composable
 private fun DataOverviewCard(

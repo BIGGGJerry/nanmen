@@ -1,0 +1,93 @@
+package com.namu.dns.core.repository
+
+import com.namu.dns.NodeInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NodeIdentityTest {
+    private fun node(
+        name: String,
+        id: String = "",
+        password: String = "secret",
+        path: String = "/Api",
+    ) = NodeInfo(
+        name = name,
+        type = "trojan",
+        server = "Edge.Example.com",
+        port = 443,
+        password = password,
+        sni = "CDN.Example.com",
+        wsHost = "WWW.Example.com",
+        wsPath = path,
+        nodeId = id,
+    )
+
+    @Test
+    fun `display name and order do not change sid or nodeId`() {
+        val first = NodeIdentity.ensure(node("香港"))
+        val renamed = first.copy(name = "香港 · 解锁")
+        assertEquals(first.sid, NodeIdentity.sid(renamed))
+        val merged = NodeIdentity.merge(listOf(first), listOf(renamed.copy(nodeId = "")))
+        assertEquals(first.nodeId, merged.nodes.single().nodeId)
+    }
+
+    @Test
+    fun `subscription reorder preserves all selections by nodeId`() {
+        val a = NodeIdentity.ensure(node("A"))
+        val b = NodeIdentity.ensure(node("B", password = "other"))
+        val result = NodeIdentity.merge(
+            listOf(a, b),
+            listOf(b.copy(name = "B2", nodeId = ""), a.copy(name = "A2", nodeId = "")),
+        )
+        assertEquals(listOf(b.nodeId, a.nodeId), result.nodes.map { it.nodeId })
+    }
+
+    @Test
+    fun `unique endpoint permits credential rotation`() {
+        val old = NodeIdentity.ensure(node("A", password = "old"))
+        val rotated = old.copy(password = "new", nodeId = "", sid = "")
+        val merged = NodeIdentity.merge(listOf(old), listOf(rotated))
+        assertEquals(old.nodeId, merged.nodes.single().nodeId)
+        assertNotEquals(old.sid, merged.nodes.single().sid)
+    }
+
+    @Test
+    fun `ambiguous sid never auto inherits`() {
+        val one = NodeIdentity.ensure(node("one"))
+        val two = NodeIdentity.ensure(node("two"))
+        val result = NodeIdentity.merge(
+            listOf(one, two),
+            listOf(node("new-one"), node("new-two")),
+        )
+        assertEquals(2, result.nodes.map { it.nodeId }.toSet().size)
+        assertTrue(result.nodes.none { it.nodeId == one.nodeId || it.nodeId == two.nodeId })
+        assertTrue(result.ambiguousSids.isNotEmpty())
+    }
+
+    @Test
+    fun `endpoint rotation never inherits across subscription sources`() {
+        val old = NodeIdentity.ensure(node("A", password = "old").copy(source = "src-a"))
+        // 另一订阅源出现同 server:port 但不同凭证的节点：不得继承 src-a 的 nodeId。
+        val other = node("B", password = "new").copy(source = "src-b", nodeId = "", sid = "")
+        val merged = NodeIdentity.merge(listOf(old), listOf(other))
+        assertNotEquals(old.nodeId, merged.nodes.single().nodeId)
+        // 同源轮换仍然继承。
+        val same = node("A2", password = "new").copy(source = "src-a", nodeId = "", sid = "")
+        val mergedSame = NodeIdentity.merge(listOf(old), listOf(same))
+        assertEquals(old.nodeId, mergedSame.nodes.single().nodeId)
+    }
+
+    @Test
+    fun `websocket path remains case sensitive`() {
+        assertNotEquals(NodeIdentity.sid(node("A", path = "/Api")), NodeIdentity.sid(node("A", path = "/api")))
+        // Host/SNI 仅做协议规定的归一化，不改变 SID 的确定性。
+        val normalized = node("A").copy(
+            server = "edge.example.com",
+            sni = "cdn.example.com",
+            wsHost = "www.example.com",
+        )
+        assertEquals(NodeIdentity.sid(node("A")), NodeIdentity.sid(normalized))
+    }
+}

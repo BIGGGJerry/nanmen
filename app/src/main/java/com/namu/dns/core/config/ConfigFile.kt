@@ -18,7 +18,7 @@ import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
 
 /**
- * 一份可独立切换的配置文件（.conf）。
+ * 当前单配置的 `.conf` 模型；旧多 Profile 文件仅作读取与迁移兼容。
  *
  * 模型从 v2 起带 `version`；旧 2.x 文件没有 `version` 时按 v1 读取，迁移时升到 v2。
  * 未知根字段保存在 [unknownRoot]，保存时按原 key/JSON 值写回；不因为解析成功就静默丢掉。
@@ -35,7 +35,7 @@ data class ConfigFile(
     @SerialName("proxyGroups") val proxyGroups: List<ProxyGroup> = emptyList(),
     val ruleSources: List<RuleSource> = emptyList(),
     val modules: List<ModuleSource> = emptyList(),
-    /** S1：组选择归 Profile；null = 旧文件缺字段，读取时回落到设备全局值。 */
+    /** 仅作旧格式解析兼容；当前全局选择槽不进入配置，序列化始终省略。 */
     val groupSelections: Map<String, String>? = null,
     val customAds: List<String> = emptyList(),
     val mitm: MitmConfig = MitmConfig(),
@@ -69,7 +69,7 @@ data class ConfigFile(
         proxyGroups = proxyGroups,
         ruleSources = ruleSources,
         moduleSources = modules,
-        groupSelections = groupSelections ?: base.groupSelections,
+        groupSelections = base.groupSelections,
         customAds = customAds,
         mitm = mitm,
         configUnknown = if (unknownRoot.isEmpty()) "" else unknownRoot.toString(),
@@ -108,7 +108,7 @@ data class ConfigFile(
             proxyGroups = cfg.proxyGroups,
             ruleSources = cfg.ruleSources,
             modules = cfg.moduleSources,
-            groupSelections = cfg.groupSelections,
+            // 选择槽由全局节点库保存，配置序列化始终省略 groupSelections。
             customAds = cfg.customAds,
             mitm = cfg.mitm,
             unknownRoot = parseUnknown(cfg.configUnknown),
@@ -126,7 +126,7 @@ data class ConfigFile(
             if (root.has("general")) {
                 val decoded = configJson(pretty = false).decodeFromString<ConfigFile>(text)
                 // 即使旧 2.x 文件没有 version，decoded 也会落为 1；未知根字段在这里捕获。
-                decoded.copy(unknownRoot = extractUnknown(root), sourceFormat = SOURCE_NATIVE)
+                decoded.copy(groupSelections = null, unknownRoot = extractUnknown(root), sourceFormat = SOURCE_NATIVE)
             } else {
                 fromLegacyJson(text, fallback)
             }
@@ -141,8 +141,8 @@ data class ConfigFile(
         fun fromLegacyJson(text: String, fallback: AppConfig): ConfigFile {
             val merged = fallback.toJson()
             val old = JSONObject(text)
-            // S1 起 groupSelections 属于 Profile；旧扁平文件里的同名键要保留给这份 Profile。
-            val deviceOnly = setOf("nodes", "selected", "subscription", "subscriptionSources")
+            // 旧文件中的组选择仅由启动迁移读取，不再进入任何 Profile。
+            val deviceOnly = setOf("nodes", "selected", "subscription", "subscriptionSources", "groupSelections")
             old.keys().forEach { key ->
                 if (key !in deviceOnly) merged.put(key, old.get(key))
             }
@@ -327,5 +327,6 @@ data class GeneralConfig(
 private fun configJson(pretty: Boolean): Json = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
+    explicitNulls = false
     this.prettyPrint = pretty
 }

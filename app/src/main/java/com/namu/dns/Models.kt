@@ -27,11 +27,18 @@ data class NodeInfo(
     val wsPath: String? = null,
     val wsHost: String? = null,
     val flow: String? = null,
+    val realityPublicKey: String? = null,
+    val realityShortId: String? = null,
+    val clientFingerprint: String? = null,
     val group: String = "",
     var latency: Long? = null,
     var testing: Boolean = false,
     val udp: Boolean? = null,
     val source: String = "",
+    /** 本机永久身份；显示名、排序和订阅刷新均不改变它。 */
+    val nodeId: String = "",
+    /** 订阅继承指纹，仅作匹配，不用于运行映射定位。 */
+    val sid: String = "",
 ) {
     private fun enc(s: String): String =
         java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
@@ -53,7 +60,14 @@ data class NodeInfo(
                 append("trojan://${enc(password ?: "")}@$hostPort")
                 val q = mutableListOf<String>()
                 if (!sni.isNullOrBlank()) q.add("sni=${enc(sni)}")
-                if (insecure) q.add("allowInsecure=1")
+                if (realityPublicKey.isNullOrBlank()) {
+                    if (insecure) q.add("allowInsecure=1")
+                } else {
+                    q.add("security=reality")
+                    q.add("pbk=${enc(realityPublicKey!!)}")
+                    realityShortId?.takeIf { it.isNotBlank() }?.let { q.add("sid=${enc(it)}") }
+                    clientFingerprint?.takeIf { it.isNotBlank() }?.let { q.add("fp=${enc(it)}") }
+                }
                 if (!wsPath.isNullOrBlank()) {
                     q.add("type=ws")
                     q.add("path=${enc(wsPath)}")
@@ -63,8 +77,12 @@ data class NodeInfo(
                 append("#$n")
             }
             "vless" -> buildString {
-                append("vless://${uuid ?: ""}@$hostPort?encryption=none&security=${if (tls) "tls" else "none"}")
+                val security = if (!realityPublicKey.isNullOrBlank()) "reality" else if (tls) "tls" else "none"
+                append("vless://${uuid ?: ""}@$hostPort?encryption=none&security=$security")
                 if (!sni.isNullOrBlank()) append("&sni=${enc(sni)}")
+                realityPublicKey?.takeIf { it.isNotBlank() }?.let { append("&pbk=${enc(it)}") }
+                realityShortId?.takeIf { it.isNotBlank() }?.let { append("&sid=${enc(it)}") }
+                clientFingerprint?.takeIf { it.isNotBlank() }?.let { append("&fp=${enc(it)}") }
                 if (!wsPath.isNullOrBlank() || !wsHost.isNullOrBlank()) {
                     append("&type=ws")
                     wsPath?.takeIf { it.isNotBlank() }?.let { append("&path=${enc(it)}") }
@@ -72,7 +90,7 @@ data class NodeInfo(
                 } else {
                     append("&type=tcp")
                 }
-                if (insecure) append("&allowInsecure=1")
+                if (insecure && realityPublicKey.isNullOrBlank()) append("&allowInsecure=1")
                 flow?.takeIf { it.isNotBlank() }?.let { append("&flow=${enc(it)}") }
                 append("#$n")
             }
@@ -97,6 +115,34 @@ data class NodeInfo(
                     if (insecure) put("allowInsecure", true)
                 }
                 "vmess://" + Base64.encodeToString(json.toString().toByteArray(), Base64.NO_WRAP)
+            }
+            "hysteria2" -> buildString {
+                append("hysteria2://${enc(password ?: "")}@$hostPort")
+                val q = mutableListOf<String>()
+                if ((method.equals("salamander", true) || method.equals("gecko", true)) && !flow.isNullOrBlank()) {
+                    q.add("obfs=${method!!.lowercase()}")
+                    q.add("obfs-password=${enc(flow)}")
+                }
+                if (!sni.isNullOrBlank()) q.add("sni=${enc(sni)}")
+                if (insecure) q.add("insecure=1")
+                if (q.isNotEmpty()) append("?").append(q.joinToString("&"))
+                append("#$n")
+            }
+            "tuic" -> buildString {
+                append("tuic://${enc(uuid ?: "")}:${enc(password ?: "")}@$hostPort")
+                val q = mutableListOf<String>()
+                if (!sni.isNullOrBlank()) q.add("sni=${enc(sni)}")
+                if (insecure) q.add("insecure=1")
+                if (q.isNotEmpty()) append("?").append(q.joinToString("&"))
+                append("#$n")
+            }
+            "anytls" -> buildString {
+                append("anytls://${enc(password ?: "")}@$hostPort")
+                val q = mutableListOf<String>()
+                if (!sni.isNullOrBlank()) q.add("sni=${enc(sni)}")
+                if (insecure) q.add("insecure=1")
+                if (q.isNotEmpty()) append("?").append(q.joinToString("&"))
+                append("#$n")
             }
             "socks5" -> {
                 val auth = if (!uuid.isNullOrBlank()) {
@@ -132,18 +178,29 @@ data class NodeInfo(
         wsPath?.let { put("ws_path", it) }
         wsHost?.let { put("ws_host", it) }
         flow?.let { put("flow", it) }
+        realityPublicKey?.let { put("reality_public_key", it) }
+        realityShortId?.let { put("reality_short_id", it) }
+        clientFingerprint?.let { put("client_fingerprint", it) }
         if (group.isNotBlank()) put("group", group)
         udp?.let { put("udp", it) }
+        put("nodeId", nodeId)
+        put("sid", sid)
         if (includeSource && source.isNotBlank()) put("source", source)
     }
 
     val typeLabel: String
         get() = when (type) {
             "ss" -> "SS"
-            "trojan" -> "Trojan"
-            "vless" -> "VLESS"
+            "trojan" -> if (!realityPublicKey.isNullOrBlank()) "Trojan·REALITY" else "Trojan"
+            "vless" -> if (!realityPublicKey.isNullOrBlank()) "VLESS·REALITY" else "VLESS"
             "vmess" -> "VMess"
             "socks5" -> "SOCKS5"
+            "hysteria2" -> when {
+                method.equals("salamander", true) -> "Hysteria2·Salamander"
+                method.equals("gecko", true) -> "Hysteria2·Gecko"
+                else -> "Hysteria2"
+            }
+            "tuic" -> "TUIC"
             "http" -> if (tls) "HTTPS" else "HTTP"
             else -> type.uppercase()
         }
@@ -163,8 +220,13 @@ data class NodeInfo(
             wsPath = if (o.has("ws_path") && !o.isNull("ws_path")) o.optString("ws_path") else null,
             wsHost = if (o.has("ws_host") && !o.isNull("ws_host")) o.optString("ws_host") else null,
             flow = if (o.has("flow") && !o.isNull("flow")) o.optString("flow") else null,
+            realityPublicKey = if (o.has("reality_public_key") && !o.isNull("reality_public_key")) o.optString("reality_public_key") else null,
+            realityShortId = if (o.has("reality_short_id") && !o.isNull("reality_short_id")) o.optString("reality_short_id") else null,
+            clientFingerprint = if (o.has("client_fingerprint") && !o.isNull("client_fingerprint")) o.optString("client_fingerprint") else null,
             group = o.optString("group", ""),
             udp = if (o.has("udp") && !o.isNull("udp")) o.optBoolean("udp") else null,
+            nodeId = o.optString("nodeId", "").trim(),
+            sid = o.optString("sid", "").trim(),
             source = o.optString("source").let {
                 if (it.startsWith("http://") || it.startsWith("https://")) subscriptionSourceId(it) else it
             },
@@ -360,6 +422,9 @@ data class StatsData(
     val totalConns: Long = 0,
     val filterRules: Long = 0,
     val filterSkipped: Long = 0,
+    /** 内核按来源实际加载条数：分流 sourceId → count；广告文件 path → count。 */
+    val ruleSources: Map<String, Long> = emptyMap(),
+    val adsSources: Map<String, Long> = emptyMap(),
     val uptime: Long = 0,
     // MITM（内核 1.11）：解密连接 / 拒绝请求 / 响应改写 / 握手失败放行 / QUIC 拦截
     val mitmConns: Long = 0,
@@ -439,6 +504,12 @@ data class StatsData(
                     totalConns = o.optLong("totalConns"),
                     filterRules = o.optLong("filterRules"),
                     filterSkipped = o.optLong("filterSkipped"),
+                    ruleSources = o.optJSONObject("ruleSources")?.let { jo ->
+                        jo.keys().asSequence().associateWith { jo.optLong(it) }
+                    } ?: emptyMap(),
+                    adsSources = o.optJSONObject("adsSources")?.let { jo ->
+                        jo.keys().asSequence().associateWith { jo.optLong(it) }
+                    } ?: emptyMap(),
                     uptime = o.optLong("uptime"),
                     mitmConns = o.optLong("mitmConns"),
                     mitmRejected = o.optLong("mitmRejected"),
@@ -621,7 +692,14 @@ data class RuleSource(
     val origin: String = "",
     /** 3.0.18：全局显示/合并顺序；-1 = 旧数据按导入序兜底。 */
     val order: Int = -1,
+    val name: String = "",
+    /** 内容共享缓存，仅由引用它的配置决定分流策略。 */
+    val routingOnly: Boolean = false,
 ) {
+    /** 3.9.1：显示名不回退到 id 哈希；旧数据没有 name 时按 URL 文件名即时推导。 */
+    val displayName: String
+        get() = name.trim().ifBlank { defaultName(url) }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("url", url)
@@ -638,9 +716,21 @@ data class RuleSource(
         put("cacheBytes", cacheBytes)
         if (origin.isNotBlank()) put("origin", origin)
         if (order >= 0) put("order", order)
+        if (name.isNotBlank()) put("name", name)
+        if (routingOnly) put("routingOnly", true)
     }
 
     companion object {
+        fun defaultName(url: String): String {
+            val clean = url.trim().substringBefore('#').substringBefore('?').trimEnd('/')
+            val segment = clean.substringAfterLast('/').ifBlank { clean }
+            val decoded = runCatching {
+                java.net.URLDecoder.decode(segment, Charsets.UTF_8.name())
+            }.getOrDefault(segment).trim()
+            val withoutExtension = if (decoded.indexOf('.') > 0) decoded.substringBeforeLast('.') else decoded
+            return withoutExtension.ifBlank { "规则集" }.take(80)
+        }
+
         fun fromJson(o: JSONObject) = RuleSource(
             id = o.optString("id", "source"),
             url = o.optString("url"),
@@ -657,6 +747,8 @@ data class RuleSource(
             cacheBytes = o.optLong("cacheBytes", 0L),
             origin = o.optString("origin", ""),
             order = o.optInt("order", -1),
+            name = o.optString("name", ""),
+            routingOnly = o.optBoolean("routingOnly", false),
         )
     }
 }
@@ -800,6 +892,10 @@ data class SubscriptionSource(
     val nodeCount: Int = 0,
     /** 本次刷新失败但仍保留上一份节点/规则。 */
     val stale: Boolean = false,
+    /** 节点筛选：换行/分号分隔，`-关键词` 排除，`re:正则` 正则匹配。 */
+    val nodeFilter: String = "",
+    /** 节点重命名：`s/旧/新/` 正则替换、含 `{name}` 占位或作为前缀。 */
+    val nodeRename: String = "",
 ) {
     val displayName: String get() = name.ifBlank {
         runCatching { java.net.URI(url).host }.getOrNull()?.ifBlank { "订阅" } ?: "订阅"
@@ -815,6 +911,8 @@ data class SubscriptionSource(
         put("lastError", lastError)
         put("nodeCount", nodeCount)
         put("stale", stale)
+        if (nodeFilter.isNotBlank()) put("nodeFilter", nodeFilter)
+        if (nodeRename.isNotBlank()) put("nodeRename", nodeRename)
     }
 
     companion object {
@@ -832,6 +930,8 @@ data class SubscriptionSource(
                 lastError = o.optString("lastError", ""),
                 nodeCount = o.optInt("nodeCount", 0),
                 stale = o.optBoolean("stale", false),
+                nodeFilter = o.optString("nodeFilter", ""),
+                nodeRename = o.optString("nodeRename", ""),
             )
         }
     }
@@ -914,7 +1014,7 @@ data class AppConfig(
     var autoConnect: Boolean = false,
     /** tcp / tls：首页测速和自动选节点共用。 */
     var pingMethod: String = "tcp",
-    var pingUrl: String = "https://www.gstatic.com/generate_204",
+    var pingUrl: String = "http://www.gstatic.com/generate_204",
     /** D2 轻量命中摘要开关：默认开；关闭后不再写盘，内存快照仍可用于本会话诊断。 */
     var hitHistoryEnabled: Boolean = true,
     /** S6：SSID 触发默认关；开启前必须由用户显式同意定位权限（opt-in）。 */
@@ -941,6 +1041,10 @@ data class AppConfig(
     var mitm: MitmConfig = MitmConfig(),
     /** 外部配置中未建模的根字段原文（JSON 对象字符串）；保存时按原 key 合并，避免导入后丢失。 */
     var configUnknown: String = "",
+    /** 仅运行期镜像：group → nodeId；PROXY 为默认组。绝不写入配置文件。 */
+    var selectionIds: Map<String, String> = emptyMap(),
+    /** 订阅刷新产生的身份冲突/选择回退提示，仅运行期展示。 */
+    var identityWarnings: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("mode", mode)
@@ -1177,7 +1281,7 @@ data class AppConfig(
                     },
                     autoConnect = o.optBoolean("autoConnect", false),
                     pingMethod = o.optString("pingMethod", "tcp").let { if (it == "tls") "tls" else "tcp" },
-                    pingUrl = o.optString("pingUrl").ifBlank { "https://www.gstatic.com/generate_204" },
+                    pingUrl = o.optString("pingUrl").ifBlank { "http://www.gstatic.com/generate_204" },
                     hitHistoryEnabled = o.optBoolean("hitHistoryEnabled", true),
                     ssidTriggerEnabled = o.optBoolean("ssidTriggerEnabled", false),
                     ssidTriggerNames = o.optJSONArray("ssidTriggerNames")?.let { a ->
@@ -1243,7 +1347,7 @@ internal val ruleLogicKinds = setOf("AND", "OR", "NOT")
 
 private val logicLeafKinds = setOf(
     "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
-    "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "PROTOCOL", "UID",
+    "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT", "PROTOCOL", "UID",
 )
 
 /** 顶层逗号切分：尊重圆括号嵌套与双引号，与内核 split_top_level 同语义。 */

@@ -33,6 +33,7 @@ async fn main() -> io::Result<()> {
         ws_host: std::env::var("VMESS_WS_HOST").ok(),
         flow: None,
         udp: Some(false),
+        ..Default::default()
     };
     let target_port = std::env::var("TARGET_PORT")
         .ok()

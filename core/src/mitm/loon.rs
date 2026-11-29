@@ -2225,15 +2225,16 @@ mod tests {
 
     #[test]
     fn user_agent_condition_and_video_reject_are_executable() {
-        let lines = vec![
-            r#"^.*$ reject-video user-agent-regex "(?i)^AdBot.*$""#.to_string(),
-        ];
+        let lines = vec![r#"^.*$ reject-video user-agent-regex "(?i)^AdBot.*$""#.to_string()];
         let set = parse_loon_rewrites(&lines);
         assert_eq!(set.unsupported.len(), 0, "{:?}", set.unsupported);
         assert_eq!(set.rules.len(), 1);
         let headers = vec![("User-Agent".to_string(), "AdBot/1.0".to_string())];
         assert!(set.rules[0].applies("https://example.com/ad", &headers));
         assert!(!set.rules[0].applies("https://example.com/ad", &[]));
-        assert!(matches!(set.rules[0].action, LoonAction::Reject(RejectKind::Mp4)));
+        assert!(matches!(
+            set.rules[0].action,
+            LoonAction::Reject(RejectKind::Mp4)
+        ));
     }
 }

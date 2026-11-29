@@ -1,10 +1,46 @@
 package com.namu.dns
 
+import com.namu.dns.core.config.ConfigSourceRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RoutingRulesTest {
+
+    @Test
+    fun `loon rule sets keep policy and order and require an enabled routing source`() {
+        val parsed = ConfigSourceRegistry.parse("""
+            [Rule]
+            DOMAIN,first.example,DIRECT
+            FINAL,DIRECT
+            [Remote Rule]
+            https://example.test/block.list, policy=REJECT, tag=Block, enabled=true
+            https://example.test/off.list, policy=PROXY, tag=Off, enabled=false
+            https://example.test/direct.list, policy=DIRECT, tag=Direct, enabled=true
+            http://example.test/insecure.list, policy=DIRECT
+            https://example.test/missing.list, policy=Unspecified
+        """.trimIndent())
+        assertTrue(parsed.preview.canImport)
+        assertEquals(3, parsed.preview.routingRuleSets)
+        assertEquals(2, parsed.preview.warnings.size)
+        val cfg = requireNotNull(parsed.config).toAppConfig()
+        val dnsOnlySource = cfg.ruleSources[1].copy(id = "dns", routingOnly = false, enabled = true)
+        val global = GlobalRuleStore.State(ruleSets = listOf(dnsOnlySource) + cfg.ruleSources)
+        val out = ConfigStore.routingRules(cfg, global) { rules ->
+            rules.flatMap { rule ->
+                if (rule.type == "RULE-SET") {
+                    RuleSetExpander.expand(rule.type, "DOMAIN,second.example,PROXY", rule.action, rule.source)
+                } else listOf(rule)
+            }
+        }
+        assertEquals(listOf("first.example", "second.example", "second.example"), out.map { it.value })
+        assertEquals(listOf("direct", "block", "direct"), out.map { it.action })
+        assertEquals(listOf("Block", "Off", "Direct"), cfg.ruleSources.map { it.name })
+        val otherReference = cfg.rules.first { it.value == cfg.ruleSources[0].url }.copy(action = "proxy")
+        val other = ConfigStore.routingRules(cfg.copy(rules = listOf(otherReference)), global) { it }
+        assertEquals("proxy", other.single().action)
+        assertTrue(ConfigStore.routingRules(AppConfig(mode = "rule", rules = emptyList()), global) { it }.isEmpty())
+    }
 
     @Test
     fun `imported profile rules merge with local rules and dedupe`() {

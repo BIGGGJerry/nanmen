@@ -18,8 +18,8 @@
 
 ### 最大缺口
 
-1. **节点协议**：SSR、VMess、Hysteria2、TUIC、WireGuard、AnyTLS、Snell、ShadowTLS、Loon Custom by JS 均未实现；M1 起这些条目会逐项诊断并计数，不再静默丢弃。
-2. **规则模型**：`DOMAIN-WILDCARD`、`GEOIP`、`IP-ASN`、`USER-AGENT`、`URL-REGEX`、`PROCESS-NAME`、`PROTOCOL`、逻辑规则、`RULE-SET`、`DOMAIN-SET` 未实现；策略组只有名字，没有组选择/测速/故障转移。
+1. **节点协议**：SSR、WireGuard、Snell、ShadowTLS、Loon Custom by JS 仍未实现；VMess AEAD TCP/TLS/WS 已实现；AnyTLS TCP 3.6.8 起支持（TLS + SHA256 密码认证 + Settings/SYN/PSH，不做 UDP）；Hysteria2/TUIC 的 TCP 出站已实现，TUIC UDP relay 3.6.6 起支持（单向流 Packet，非 QUIC DATAGRAM），Hysteria2 UDP relay 3.6.7 起支持（QUIC DATAGRAM + 分片重组）；Hysteria2 混淆仍未支持；M1 起未实现条目会逐项诊断并计数，不再静默丢弃。
+2. **规则模型**：`DOMAIN-WILDCARD`、`GEOIP`、`IP-ASN`、`USER-AGENT`、`URL-REGEX`、`PROCESS-NAME`、`SRC-IP`、逻辑规则、`RULE-SET`、`DOMAIN-SET` 仍未实现；`PROTOCOL`、`SRC-PORT`、端口表达式、`no-resolve`/`extended-matching`/`pre-matching` 已接入；策略组只有名字，没有组选择/测速/故障转移。
 3. **重写动作**：302/307、URL 替换、Mock、Map Local/Remote、JSON add/replace/del/jq、请求体改写、响应头改写、header-del/regex 均未实现。
 4. **脚本**：没有脚本运行时，Loon Script API 全部未支持。
 5. **配置导入**：Loon `.conf` 和 Shadowrocket `.conf` 不是当前订阅/配置格式，直接导入为空。
@@ -81,15 +81,15 @@
 | HTTP 代理 | HTTP CONNECT | 支持 | **已支持** | `nodes/http.txt` | 认证头/目标由现有出站实现 |
 | HTTPS 代理 | HTTPS CONNECT | 解析并置 `tls=true` | **待验证** | `nodes/https.txt` | 缺真实 HTTPS 代理服务端验证 |
 | SOCKS5 | 含用户名密码、TCP | 支持，含 UDP ASSOCIATE | **已支持** | `nodes/socks5.txt` | UDP 依赖目标 App 行为 |
-| Hysteria2 | QUIC 节点 | 无 | **未支持** | `nodes/hysteria2.txt` | 计入 `unsupported` |
-| TUIC | QUIC 节点（常见订阅） | 无 | **未支持** | `nodes/tuic.txt` | 计入 `unsupported` |
+| Hysteria2 | QUIC 节点 | 支持 TCP + UDP relay | **支持** | `nodes/hysteria2.txt`、`core/tests/hysteria2_udp_e2e.rs` | 认证 + TCP；UDP 走 QUIC DATAGRAM，按 datagram 上限分片并按 Session/Packet/Addr 重组；Salamander/Gecko 混淆均已支持（Salamander 为 8B salt + BLAKE2b-256；Gecko 额外做长头握手 2–8 片随机分片与 512–1200B 填充，按 msgID 重组） |
+| TUIC | QUIC 节点（常见订阅） | 支持 TCP + UDP relay | **支持** | `nodes/tuic.txt`、`core/tests/tuic_e2e.rs` | v5 exporter 认证 + TCP；UDP 走每条报文一个单向流的 Packet relay，未使用 QUIC DATAGRAM，分片续片未覆盖 |
 | WireGuard | WireGuard | 无 | **未支持（静默）** | `nodes/wireguard.txt` | `wireguard://` 静默丢弃 |
-| AnyTLS | AnyTLS | 无 | **未支持（静默）** | `nodes/anytls.txt` | `anytls://` 静默丢弃 |
+| AnyTLS | AnyTLS | 支持 TCP | **支持** | `nodes/anytls.txt`、`core/tests/anytls_e2e.rs` | URI/Clash/Loon 导入；TLS 后 SHA256 密码认证、Settings/SYN/PSH；协议不做 UDP，节点按 `udp: false` |
 | Snell | 小火箭常见 | 无 | **未支持（静默）** | 无固定样本 | 当前未识别 scheme |
 | ShadowTLS | Loon/小火箭常见 | 无 | **未支持（静默）** | 无固定样本 | 当前未识别 scheme |
 | Loon Custom by JS | Loon 自定义 JS 协议 | 无 | **未支持** | 无固定样本 | 当前没有脚本运行时 |
 
-**节点结论**：当前只能覆盖“SS / Trojan TCP-WS / VLESS TCP-WS / SOCKS5 / HTTP(S)”这一组基础协议。任何 Reality、QUIC、WireGuard、VMess 订阅都会在导入阶段被拒绝或丢弃。
+**节点结论**：当前覆盖“SS / Trojan TCP-WS / VLESS TCP-WS / SOCKS5 / HTTP(S) / VMess AEAD TCP-TLS-WS / AnyTLS TCP”以及 Hysteria2（含 Salamander/Gecko 混淆）/TUIC 的 QUIC 出站（两者均含 UDP relay）；Reality、WireGuard、Snell、ShadowTLS、SSR 仍会在导入阶段被拒绝或丢弃。
 
 ## 3. 订阅、配置与插件兼容矩阵
 
@@ -101,7 +101,7 @@
 | `Subscription-Userinfo` | 流量/到期信息 | 支持 | **已支持** | `headers/subscription-userinfo.txt` | `upload=100; download=600; total=1000; expire=1700000000` |
 | 应用 2.x JSON | 南门 DNS 自有格式 | 支持 nested `general` | **已支持** | `configs/app-config.json` | `DOMAIN-REGEX`/`PORT` 内核可消费，但 UI 入口不完整 |
 | 旧版扁平 JSON | 旧 AppConfig | 支持迁移 | **已支持** | `configs/legacy-flat.json` | — |
-| Loon `.conf` | `[General]` / `[Proxy]` / `[Rule]` / `[Rewrite]` / `[Script]` / `[Mitm]` | 不是订阅格式 | **未支持** | `subscriptions/loon-main.conf` | 导入为空；无 `[Proxy]` 解析 |
+| Loon `.conf` | `[General]` / `[Proxy]` / `[Rule]` / `[Remote Rule]` / `[Plugin]` / `[Rewrite]` / `[Script]` / `[Mitm]` | `[General]` DNS、`[Proxy]`、`[Rule]`、`[Remote Rule]`、`[Plugin]` 子集 | **部分支持** | `subscriptions/loon-main.conf` | `[Rewrite]`/`[Script]`/`[Mitm]` 仍未执行；`[Remote Rule]`/`[Plugin]` 仅接受 HTTPS URL，导入后分别注册为分流规则集/全局模块 |
 | Shadowrocket `.conf` | 小火箭配置 | 不是订阅格式 | **未支持** | `subscriptions/shadowrocket.conf` | 导入为空 |
 | Surge `.sgmodule` | `[Rule]` / `[MITM]` / `[URL Rewrite]` / `[Header Rewrite]` / `[Script]` / `[Host]` | `[Rule]`、`[MITM]`、`[URL Rewrite]`、`[Header Rewrite]` 子集 | **部分支持** | `modules/surge-demo.sgmodule` | `[Body Rewrite]`/`[Script]`/`[Host]` 计入 ignored；302/mock 重写行未执行 |
 | Loon `.plugin` | `[Argument]` / `[General]` / `[Rule]` / `[Rewrite]` / `[Host]` / `[Script]` / `[Mitm]` | `[Rule]` + `[Mitm]` 子集 | **部分支持** | `modules/loon-demo.plugin` | `[Argument]`/`[General]`/`[Rewrite]`/`[Host]`/`[Script]` 计入 ignored |
@@ -123,15 +123,15 @@
 | `DOMAIN-KEYWORD` | 支持 | 支持 | **已支持** | 子串匹配 |
 | `DOMAIN-REGEX` | 支持 | 内核支持；模块解析器不支持 | **部分支持** | 手动添加 UI 也没有正则选项；见 `R09` |
 | `DOMAIN-WILDCARD` | 支持 | 无 | **未支持** | 模块行计入 ignored；见 `R08` |
-| `IP-CIDR` / `IP-CIDR6` | 支持 | 支持 | **已支持** | 依赖目标 IP 已解析；`no-resolve` 未覆盖 |
-| `PORT` | 支持 | 内核 + 模块支持；Clash 解析不支持 | **部分支持** | 手动规则 UI 没有端口入口；见 `R04` |
+| `IP-CIDR` / `IP-CIDR6` | 支持 | 支持 | **已支持** | 依赖目标 IP 已解析；`no-resolve` / `pre-matching` 已接入 |
+| `PORT` / `DST-PORT` / `DEST-PORT` | 支持 | 支持 | **已支持** | 单端口、闭区间和 `>=` / `<=` / `>` / `<`；见 `R04` |
 | `GEOIP` | 支持 | 无 | **未支持** | 计入 ignored；见 `R05` |
 | `IP-ASN` | 支持 | 无 | **未支持** | 需要 ASN 数据库 |
 | `USER-AGENT` | 支持 | 无 | **未支持** | MITM 层才能拿到 UA；见 `R06` |
 | `URL-REGEX` | 支持 | 无 | **未支持** | 需要 URL 级规则管线 |
 | `PROCESS-NAME` | 支持 | 支持（壳层解析包名→UID） | **已支持（TCP）** | 需要 Root 才能识别连接归属；UDP 暂不归属，见 `docs/APP_ISOLATION.md` |
-| `PROTOCOL` | 支持 | 无 | **未支持** | TCP/UDP/QUIC 分流未建模型 |
-| `SRC-IP` / `SRC-PORT` | 支持 | 无 | **未支持** | 需要连接五元组 |
+| `PROTOCOL` | 支持 | 支持（TCP/UDP） | **已支持** | Loon/Clash 解析与内核连接类型分流已接入 |
+| `SRC-IP` / `SRC-PORT` | 支持 | `SRC-PORT` 支持；`SRC-IP` 无 | **部分支持** | 源端口已由 netstack 传入；源 IP 尚未建模 |
 | `AND` / `OR` / `NOT` | 支持 | 无 | **未支持** | 需要逻辑规则 AST |
 | `RULE-SET` / `DOMAIN-SET` | 支持 | 无（远程规则集只走 DNS 过滤） | **未支持** | 见 `R07` |
 | `FINAL` / `MATCH` | 支持 | 支持 | **已支持** | 见 `R10` |
@@ -278,7 +278,7 @@ cd work/v134
 
 ## 10. 已知基线差异（需要后续修复/实现）
 
-1. **SSR / WireGuard / AnyTLS / Snell / ShadowTLS 静默丢弃**：`parse_uri_list` 只对 `vmess`、`hysteria*`、`tuic`、`vless` 计入 `unsupported`；其他 scheme 直接不计数。用户体验上会表现为“订阅导入成功但节点少了”。
+1. **SSR / WireGuard / Snell / ShadowTLS 静默丢弃**：`parse_uri_list` 只对 `vmess`、`hysteria*`、`tuic`、`vless`、`anytls` 计入已识别；其他 scheme 直接不计数。用户体验上会表现为“订阅导入成功但节点少了”。
 2. **AdBlock `|exact.example.net|` 未解析**：`CompatFixtureTest` 实测只得到 2 条 block，`|exact...|` 被计入 ignored；需要修 `cleanHost` 的单竖线处理。
 3. **Loon `.conf` / Shadowrocket `.conf` 导入为空**：当前 `parse_subscription` 只认 URI 列表、Base64、Clash YAML；没有 `.conf` 的 `[Proxy]` 解析。
 4. **策略组是“空壳”**：Clash `proxy-groups` 只保留组名；规则目标为组时回落当前节点并给 warning。

@@ -1,0 +1,83 @@
+package com.namu.dns.core.repository
+
+import com.namu.dns.AppConfig
+import com.namu.dns.NodeInfo
+import com.namu.dns.core.config.ConfigFile
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class GlobalNodeStoreTest {
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun store() = GlobalNodeStore(File(tmp.root, "nodes"))
+
+    private fun node(name: String, secret: String = name) = NodeInfo(
+        name = name,
+        type = "trojan",
+        server = "$name.example.com",
+        port = 443,
+        password = secret,
+    )
+
+    @Test
+    fun `restart restores global nodes when config has no node fields`() {
+        val store = store()
+        val initial = store.initialize(AppConfig(nodes = listOf(node("A")), selected = "A"))
+        val id = initial.selectionIds[NodeIdentity.DEFAULT_GROUP]!!
+        assertTrue(id.isNotBlank())
+        val root = JSONObject(ConfigFile.fromAppConfig(initial).toJson())
+        assertFalse(root.has("nodes"))
+        assertFalse(root.has("selected"))
+        assertFalse(root.has("groupSelections"))
+
+        val restarted = store().initialize(AppConfig())
+        assertEquals(listOf("A"), restarted.nodes.map { it.name })
+        assertEquals(id, restarted.selectionIds[NodeIdentity.DEFAULT_GROUP])
+    }
+
+    @Test
+    fun `rename and subscription reorder keep permanent selection`() {
+        val store = store()
+        val initial = store.initialize(AppConfig(nodes = listOf(node("A"), node("B")), selected = "B"))
+        val selectedId = initial.selectionIds[NodeIdentity.DEFAULT_GROUP]!!
+        val refreshed = listOf(
+            initial.nodes[1].copy(name = "B-renamed", nodeId = "", sid = ""),
+            initial.nodes[0].copy(name = "A-renamed", nodeId = "", sid = ""),
+        )
+        val updated = store.synchronize(initial.copy(nodes = refreshed, selected = "B"))
+        assertEquals("B-renamed", updated.selected)
+        assertEquals(selectedId, updated.selectionIds[NodeIdentity.DEFAULT_GROUP])
+    }
+
+    @Test
+    fun `deleting selected node falls back without rewriting config`() {
+        val store = store()
+        val initial = store.initialize(AppConfig(nodes = listOf(node("A"), node("B")), selected = "B"))
+        val updated = store.synchronize(initial.copy(nodes = listOf(initial.nodes[0]), selected = "B"))
+        assertEquals("A", updated.selected)
+        assertEquals(updated.nodes[0].nodeId, updated.selectionIds[NodeIdentity.DEFAULT_GROUP])
+        val text = ConfigFile.fromAppConfig(initial).toJson()
+        assertEquals(text, ConfigFile.fromAppConfig(updated).toJson())
+    }
+
+    @Test
+    fun `duplicate sid never inherits old identity and shows notice`() {
+        val store = store()
+        val initial = store.initialize(AppConfig(nodes = listOf(node("A")), selected = "A"))
+        val oldId = initial.nodes.single().nodeId
+        val refreshed = listOf("A-copy-1", "A-copy-2").map { name ->
+            initial.nodes.single().copy(name = name, nodeId = "", sid = "")
+        }
+        val updated = store.synchronize(initial.copy(nodes = refreshed, selected = "A"))
+        assertFalse(updated.nodes.any { it.nodeId == oldId })
+        assertTrue(updated.identityWarnings.any { it.contains("重复 SID") })
+        assertEquals(updated.nodes.first().nodeId, updated.selectionIds[NodeIdentity.DEFAULT_GROUP])
+    }
+}
