@@ -1,15 +1,13 @@
-# 南门DNS 4.0.1 正式版（内核 1.16.8，versionCode 187）
+# 南门DNS 4.0.5 正式版（内核 1.16.9，versionCode 191）
 
-> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.1-source.zip) · [混淆映射](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.5-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.5-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.5-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
 
-> 2026-11-29 4.0.1 正式版：顶栏统一 + 启用 R8。
-> ① `MainPageChrome` 统一外壳新增 leading 返回位、scrollState 外提与视口回调，模块页大标题折叠改由外壳原生承担；设置行按新设计去掉彩色图标，回到纯文字行。「方案 · X」胶囊与「最终策略」文案保留。
-> ② R8 启用（shrink+optimize+obfuscate+资源收缩）：APK 46.8MB→34.5MB（-26%），multidex 收敛为单 dex。keep 面先核实后写规则——JNI 仅单向导出（NativeCore 24 个 native 方法 dex 内原名核对）、kotlinx.serialization 官方规则（serializer 0 改名）、WorkManager 三个 Worker 反射构造保留。Baseline Profile 经 mapping 重写随包。mapping.zip 随 Release 交付供崩溃栈还原。
-> 内核 1.16.8 未动；壳层单测与 lint 通过，签名不变可覆盖升级。
-
-# 南门DNS 4.0 正式版（内核 1.16.8，versionCode 186）
-
-> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-source.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+> 2026-11-29 4.0.5 正式版：「选择与去向不一致」同类陷阱收口（含 4.0.2 / 4.0.4 累积改动）。
+> ① 规则集导入提示随当前策略动态显示：选 REJECT 明示「将导入为 DNS 过滤源，拦截列表内全部域名/IP，直连/代理表请改选 DIRECT/PROXY」，选 DIRECT/PROXY 明示「生成分流引用行」，修复策略芯片残留 REJECT 把直连表误当 DNS 过滤源（会拦截国内域名）的问题。
+> ② MITM 依赖规则实时警示：URL-REGEX / USER-AGENT 在 MITM 未开启或证书未安装时，对话框追加「⚠ 添加后不会生效」，规则行副标题显示「需MITM / MITM未开」，不再静默不生效。
+> ③ 修复「配置方案自动切换」：分流页方案徽标原靠结构匹配 `firstOrNull` 认定，状态漂移会跳到另一份方案；改为只认最近实际应用的方案 id（落盘 `preset-active.txt`），仍匹配才显示、漂移即「自定义」，旧数据多方案歧义一律「自定义」。
+> ④ 累积 4.0.2 / 4.0.4：滑动删除（SwipeDelete）、顶栏/主题/配置页与节点编辑器细节打磨，内核新增 gRPC / HTTPUpgrade 传输，升级 nanmen_core-1.16.9。
+> 壳层 371 单测通过、lint 0 error、verifyKernel 通过；R8 审计 24 个 native 方法全原名、serializer 0 改名；双 ABI 16KB 对齐，签名不变可覆盖升级。
 
 > 2026-11-29 4.0 正式版：iOS27 风格 UI 全量落地 + 三项内核/启动优化，正式包改走 release 变体。
 > ① 视觉层：GlassDock 收窄至 340×64，卡片圆角 24dp / 对话框 30dp，Success 色统一 0xFF34C759，设置页改彩色图标 + 分区标题（路由 / 重写与脚本 / 配置管理 / 诊断与恢复）。

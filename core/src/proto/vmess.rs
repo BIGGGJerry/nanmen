@@ -364,15 +364,26 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
     let sni = node.sni.clone().unwrap_or_else(|| host.clone());
     let insecure = node.insecure.unwrap_or(false);
     let use_tls = node.tls.unwrap_or(false);
+    let transport = node.transport_kind();
+
+    // VMess 的 gRPC 也走 h2：必须自己完成 TLS 握手，不能沿用 use_tls=false 的裸 TCP。
+    if transport == "grpc" {
+        return crate::proto::grpc::connect(node).await;
+    }
+
     let mut stream: BoxStream = if use_tls {
         Box::new(tls_connect(&host, port, &sni, insecure).await?)
     } else {
         Box::new(crate::outbound::tcp_connect(&host, port).await?)
     };
-    if node.ws_path.is_some() {
-        let path = node.ws_path.clone().unwrap_or_else(|| "/".into());
-        let ws_host = node.ws_host.clone().unwrap_or_else(|| sni.clone());
-        stream = crate::proto::ws::wrap(stream, &path, &ws_host).await?;
+    let path = node.ws_path.clone().unwrap_or_else(|| "/".into());
+    let ws_host = node.ws_host.clone().unwrap_or_else(|| sni.clone());
+    match transport {
+        "ws" => stream = crate::proto::ws::wrap(stream, &path, &ws_host).await?,
+        "httpupgrade" => {
+            stream = crate::proto::httpupgrade::wrap(stream, &path, &ws_host, &[]).await?
+        }
+        _ => {}
     }
     Ok(stream)
 }

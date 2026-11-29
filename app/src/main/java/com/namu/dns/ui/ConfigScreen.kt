@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.MoreVert
 import com.namu.dns.AppConfig
+import com.namu.dns.App
 import com.namu.dns.MitmManager
 import com.namu.dns.core.LocalDockClearance
 import com.namu.dns.core.config.ConfigFile
@@ -543,7 +544,10 @@ private fun ConfigRuleRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                rule.type + (if (rule.extendedMatch) " · 扩展匹配" else "") + (if (rule.preMatch) " · 预匹配" else ""),
+                rule.type + (if (rule.extendedMatch) " · 扩展匹配" else "") + (if (rule.preMatch) " · 预匹配" else "") +
+                    (if (rule.type == "URL-REGEX" || rule.type == "USER-AGENT") {
+                        if (App.container.settings.current().mitm.enabled) " · 需MITM" else " · MITM未开"
+                    } else ""),
                 color = NamuColors.TextSub,
                 fontSize = 12.sp,
             )
@@ -575,6 +579,8 @@ private fun ConfigSourcesScreen(settings: ProfileEditor) {
     var address by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var lastResult by remember { mutableStateOf<String?>(null) }
+    // 左滑删除的展开槽位；规则集只有这一个列表，不需要页面级互斥以外的逻辑。
+    var swipedId by remember { mutableStateOf<String?>(null) }
     // 3.8.6：规则集单一事实源 = GlobalRuleStore；增删改/开关/排序全走 Actions。
     val sources = GlobalRuleStore.state.ruleSets
 
@@ -612,6 +618,22 @@ private fun ConfigSourcesScreen(settings: ProfileEditor) {
                 )
             } else {
                 sources.forEachIndexed { index, source ->
+                    val (topRadius, bottomRadius) = rowCornerRadius(index == 0, index == sources.lastIndex)
+                    SwipeToDeleteRow(
+                        rowId = source.id,
+                        openId = swipedId,
+                        onOpenChange = { swipedId = it },
+                        onDelete = {
+                            swipedId = null
+                            scope.launch {
+                                Actions.deleteRuleSet(source.id)
+                                messages.show("已删除规则集")
+                                settings.refresh()
+                            }
+                        },
+                        topRadius = topRadius,
+                        bottomRadius = bottomRadius,
+                    ) {
                     RuleSourceRow(
                         source = source,
                         badge = if (source.routingOnly) {
@@ -629,6 +651,7 @@ private fun ConfigSourcesScreen(settings: ProfileEditor) {
                         onMove = { delta -> scope.launch { Actions.moveRuleSource(source.id, delta) } },
                         onEdit = { edit("规则集 URL", source.url, source) },
                     )
+                    }
                 }
             }
         }
@@ -671,12 +694,6 @@ private fun ConfigSourcesScreen(settings: ProfileEditor) {
             NamuTextField(address, { address = it }, "https://…", singleLine = true)
             if (title == "规则集 URL") {
                 SwitchRow("启用规则集", checked = enabled) { enabled = it }
-                if (source != null) {
-                    TextAction("删除来源", color = NamuColors.Red) {
-                        field = null
-                        scope.launch { Actions.deleteRuleSet(source.id) }
-                    }
-                }
             }
         }
     }

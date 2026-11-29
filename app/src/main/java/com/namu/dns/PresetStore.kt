@@ -82,13 +82,29 @@ object PresetStore {
     var state: List<Preset> = emptyList()
         private set
 
+    /** 4.0.5：最近一次实际应用的方案 id。徽标只认它，杜绝结构匹配在多方案间自动跳。 */
+    var activeId: String? = null
+        private set
+
     fun file(context: Context): File = File(context.filesDir, "presets.json")
+
+    private fun activeFile(context: Context): File = File(context.filesDir, "preset-active.txt")
+
+    fun setActive(context: Context, id: String?) {
+        activeId = id
+        runCatching {
+            if (id == null) activeFile(context).delete()
+            else ConfigStore.writeAtomicPublic(activeFile(context), id)
+        }
+    }
 
     fun load(context: Context) {
         state = runCatching {
             val arr = JSONArray(file(context).readText())
             (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(Preset::fromJson) }
         }.getOrDefault(emptyList())
+        activeId = runCatching { activeFile(context).readText().trim().ifEmpty { null } }.getOrNull()
+            ?.takeIf { id -> state.any { it.id == id } }
     }
 
     fun persist(context: Context) {
@@ -115,10 +131,15 @@ object PresetStore {
      * 方案里已不存在的条目（源被删）不参与比较；方案没记录的新条目可自由开关。
      * 不需要单独存「当前方案 id」——改了任何一项就自然变成「自定义」。
      */
-    fun activePreset(presets: List<Preset>, current: List<Item>, routing: Routing?): Preset? {
+    fun activePreset(
+        presets: List<Preset>,
+        current: List<Item>,
+        routing: Routing?,
+        appliedId: String? = null,
+    ): Preset? {
         val orderOf = current.withIndex().associate { (i, item) -> item.id to i }
         val enabledOf = current.associate { it.id to it.enabled }
-        return presets.firstOrNull { preset ->
+        val matches = { preset: Preset ->
             val r = preset.routing
             (r == null || (routing != null && r == routing)) && run {
                 val live = preset.items.filter { enabledOf.containsKey(it.id) }
@@ -126,6 +147,12 @@ object PresetStore {
                     live.map { orderOf[it.id]!! }.zipWithNext().all { (a, b) -> a < b }
             }
         }
+        // 4.0.5：有应用记录就只认这份——仍匹配显示它，漂移即「自定义」，绝不跳到别的方案。
+        if (appliedId != null) {
+            return presets.firstOrNull { it.id == appliedId }?.takeIf(matches)
+        }
+        // 旧数据无应用记录：仅当唯一匹配时才认定，多方案歧义一律「自定义」。
+        return presets.filter(matches).singleOrNull()
     }
 
     /** 去掉指向已删除条目的记录，避免方案里残留悬空 id。 */

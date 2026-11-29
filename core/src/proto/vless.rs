@@ -17,11 +17,23 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
     let sni = node.sni.clone().unwrap_or_else(|| host.clone());
     let insecure = node.insecure.unwrap_or(false);
     let use_tls = node.tls.unwrap_or(true);
-    let network = node.method.clone().unwrap_or_else(|| "tcp".into());
+    let transport = node.transport_kind();
+
+    // gRPC 自带 TLS + h2，必须最先分流：它不能复用下面的裸流升级路径
+    // （h2 需要 ALPN 协商，普通 tls_connect 谈的是 h1）。
+    if transport == "grpc" {
+        if node.reality_public_key.is_some() {
+            return Err(io_err("VLESS REALITY 暂不支持 gRPC 传输"));
+        }
+        return crate::proto::grpc::connect(node).await;
+    }
 
     let mut stream: BoxStream = if node.reality_public_key.is_some() {
-        if network == "ws" || node.ws_path.is_some() {
-            return Err(io_err("VLESS REALITY 不支持 WebSocket 传输"));
+        if transport != "tcp" {
+            return Err(io_err(format!(
+                "VLESS REALITY 不支持 {} 传输",
+                transport
+            )));
         }
         Box::new(crate::proto::reality::connect(node, Some(&sni)).await?)
     } else if use_tls {
@@ -30,10 +42,14 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
         Box::new(crate::outbound::tcp_connect(&host, port).await?)
     };
 
-    if network == "ws" || node.ws_path.is_some() {
-        let path = node.ws_path.clone().unwrap_or_else(|| "/".into());
-        let ws_host = node.ws_host.clone().unwrap_or_else(|| sni.clone());
-        stream = crate::proto::ws::wrap(stream, &path, &ws_host).await?;
+    let path = node.ws_path.clone().unwrap_or_else(|| "/".into());
+    let ws_host = node.ws_host.clone().unwrap_or_else(|| sni.clone());
+    match transport {
+        "ws" => stream = crate::proto::ws::wrap(stream, &path, &ws_host).await?,
+        "httpupgrade" => {
+            stream = crate::proto::httpupgrade::wrap(stream, &path, &ws_host, &[]).await?
+        }
+        _ => {}
     }
     Ok(stream)
 }

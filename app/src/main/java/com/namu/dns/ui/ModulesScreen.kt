@@ -141,6 +141,8 @@ fun ModulesScreen(
     var viewportTop by remember { mutableFloatStateOf(0f) }
     var viewportBottom by remember { mutableFloatStateOf(0f) }
     var draggingId by remember { mutableStateOf<String?>(null) }
+    // 左滑删除的展开槽位：同一时刻只展开一行，null 表示全部收起。
+    var swipedId by remember { mutableStateOf<String?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var dragTargetIndex by remember { mutableIntStateOf(-1) }
     var autoScrollDirection by remember { mutableIntStateOf(0) }
@@ -213,9 +215,11 @@ fun ModulesScreen(
         title = "模块",
         leading = onBack?.let { back ->
             {
-                androidx.compose.material3.IconButton(onClick = back) {
-                    NamuIcon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
-                }
+                MainPageIconButton(
+                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "返回",
+                    onClick = back,
+                )
             }
         },
         trailing = {
@@ -362,6 +366,35 @@ fun ModulesScreen(
                 }
                 val onDragEnd = { finishDrag(save = true) }
                 val onDragCancel = { finishDrag(save = false) }
+                // 左滑删除：本页所有可删条目统一走同一个展开槽位，展开新的会顶掉旧的。
+                val (topRadius, bottomRadius) = rowCornerRadius(index == 0, index == ordered.lastIndex)
+                val onDelete: () -> Unit = {
+                    swipedId = null
+                    scope.launch {
+                        when (entry) {
+                            is GlobalRuleStore.Entry.Remote -> {
+                                Actions.deleteModule(entry.module.id)
+                                messages.show("已删除模块")
+                            }
+                            is GlobalRuleStore.Entry.Extra -> {
+                                Actions.deleteExtraMitm(entry.item.id)
+                                messages.show("已删除该重写项")
+                            }
+                            else -> {}
+                        }
+                    }
+                }
+                SwipeToDeleteRow(
+                    rowId = entry.id,
+                    openId = swipedId,
+                    onOpenChange = { swipedId = it },
+                    onDelete = onDelete,
+                    enabled = draggingId == null,
+                    topRadius = topRadius,
+                    bottomRadius = bottomRadius,
+                    // 拖动排序时整行要浮到最上层，层级得跟着行容器走。
+                    modifier = Modifier.zIndex(if (isDragging) 3f else 0f),
+                ) {
                 if (module != null) {
                     ModuleRow(
                         module = module,
@@ -394,6 +427,7 @@ fun ModulesScreen(
                         onDragEnd = onDragEnd,
                         onDragCancel = onDragCancel,
                     )
+                }
                 }
                 }
             }
@@ -555,7 +589,7 @@ private fun ModuleRow(
                 scaleX = scale
                 scaleY = scale
             }
-            .shadow(if (isDragging) 16.dp else 0.dp, shape)
+            .shadow(if (isDragging) 12.dp else 0.dp, shape)
             .clip(shape)
             .background(
                 when {
@@ -609,9 +643,9 @@ private fun ModuleRow(
                     Spacer(Modifier.height(2.dp))
                     Text(
                         status.first,
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         color = status.second,
-                        lineHeight = 15.sp,
+                        lineHeight = 16.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -667,7 +701,7 @@ private fun GlobalHeadRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(2.dp))
-            Text(status.first, fontSize = 11.sp, color = status.second, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(status.first, fontSize = 12.sp, color = status.second, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(6.dp))
         IosSwitch(checked = entry.enabled, onCheckedChange = onCheckedChange)
@@ -724,7 +758,7 @@ private fun GlobalEntryRow(
                 scaleX = scale
                 scaleY = scale
             }
-            .shadow(if (isDragging) 16.dp else 0.dp, shape)
+            .shadow(if (isDragging) 12.dp else 0.dp, shape)
             .clip(shape)
             .background(
                 when {
@@ -783,7 +817,7 @@ private fun GlobalEntryRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(2.dp))
-                    Text(status.first, fontSize = 11.sp, color = status.second, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(status.first, fontSize = 12.sp, color = status.second, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Spacer(Modifier.width(6.dp))
@@ -1076,7 +1110,6 @@ fun ModuleDetailScreen(moduleId: String, onBack: () -> Unit) {
     val index = ordered.indexOfFirst { it.id == module.id }
     val metadata by rememberModuleMetadata(module)
     var syncing by remember(module.id) { mutableStateOf(false) }
-    var confirmDelete by remember(module.id) { mutableStateOf(false) }
     var showRaw by remember(module.id) { mutableStateOf(false) }
     val cached by produceState<ModuleDetailCache?>(
         initialValue = null,
@@ -1417,34 +1450,14 @@ fun ModuleDetailScreen(moduleId: String, onBack: () -> Unit) {
         }
 
         Spacer(Modifier.height(16.dp))
-        GroupCard {
-            Text(
-                "删除模块",
-                modifier = Modifier.fillMaxWidth().clickable { confirmDelete = true }.padding(vertical = 16.dp),
-                color = NamuColors.Red,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.Center,
-            )
-        }
-    }
-
-    if (confirmDelete) {
-        NamuDialog(
-            title = "删除模块",
-            message = "确定删除「${module.name.ifBlank { "未命名模块" }}」？",
-            confirmText = "删除",
-            confirmColor = NamuColors.Red,
-            onDismiss = { confirmDelete = false },
-            onConfirm = {
-                confirmDelete = false
-                scope.launch {
-                    Actions.deleteModule(module.id)
-                    container.messages.show("已删除模块")
-                    onBack()
-                }
-            },
-        ) {}
+        // 4.0.2：删除入口收敛到模块列表左边的左滑手势，详情页不再保留红色整块按钮。
+        Text(
+            "在模块列表左滑可删除该模块",
+            modifier = Modifier.fillMaxWidth(),
+            fontSize = 12.sp,
+            color = NamuColors.TextTertiary,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

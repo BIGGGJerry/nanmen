@@ -18,9 +18,19 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
     let insecure = node.insecure.unwrap_or(false);
     let use_tls = node.tls.unwrap_or(true);
 
+    let transport = node.transport_kind();
+
+    // Trojan gRPC：自带 TLS(h2)，独立成路，避免和下面的 h1 TLS 路径打架。
+    if transport == "grpc" {
+        if node.reality_public_key.is_some() {
+            return Err(io_err("Trojan REALITY 暂不支持 gRPC 传输"));
+        }
+        return crate::proto::grpc::connect(node).await;
+    }
+
     let mut stream: BoxStream = if node.reality_public_key.is_some() {
-        if node.ws_path.is_some() || node.method.as_deref() == Some("ws") {
-            return Err(io_err("Trojan REALITY 不支持 WebSocket 传输"));
+        if transport != "tcp" {
+            return Err(io_err(format!("Trojan REALITY 不支持 {} 传输", transport)));
         }
         Box::new(crate::proto::reality::connect(node, Some(&sni)).await?)
     } else if use_tls {
@@ -29,10 +39,14 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
         Box::new(crate::outbound::tcp_connect(&host, port).await?)
     };
 
-    if node.ws_path.is_some() || node.method.as_deref() == Some("ws") {
-        let path = node.ws_path.clone().unwrap_or_else(|| "/".into());
-        let ws_host = node.ws_host.clone().unwrap_or_else(|| sni.clone());
-        stream = crate::proto::ws::wrap(stream, &path, &ws_host).await?;
+    let path = node.ws_path.clone().unwrap_or_else(|| "/".into());
+    let ws_host = node.ws_host.clone().unwrap_or_else(|| sni.clone());
+    match transport {
+        "ws" => stream = crate::proto::ws::wrap(stream, &path, &ws_host).await?,
+        "httpupgrade" => {
+            stream = crate::proto::httpupgrade::wrap(stream, &path, &ws_host, &[]).await?
+        }
+        _ => {}
     }
     Ok(stream)
 }

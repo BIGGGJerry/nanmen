@@ -2183,6 +2183,7 @@ object Actions {
         )
         val valid = items.map { it.id }.toSet()
         PresetStore.update(App.context) { PresetStore.prune(it, valid) + preset }
+        PresetStore.setActive(App.context, preset.id)
         messages.show("已保存方案「$trimmed」（${preset.items.size} 项）")
     }
 
@@ -2241,12 +2242,14 @@ object Actions {
             it.enabled && it.routingOnly && ConfigStore.globalRuleSetFile(App.context, it.url).length() == 0L
         }
         if (need.isNotEmpty()) syncRuleSources(need).errors.firstOrNull()?.let { messages.show(it) }
+        PresetStore.setActive(App.context, id)
         messages.show("已应用方案「${preset.name}」")
         restart
     }
 
     suspend fun deleteStatePreset(id: String) = withContext(Dispatchers.Main) {
         PresetStore.update(App.context) { list -> list.filterNot { it.id == id } }
+        if (PresetStore.activeId == id) PresetStore.setActive(App.context, null)
     }
 
     suspend fun renameStatePreset(id: String, name: String) = withContext(Dispatchers.Main) {

@@ -212,12 +212,16 @@ fun HomeScreen(
         title = "南门 DNS",
         trailing = {
             Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onOpenScan) {
-                    Icon(Icons.Rounded.QrCode2, "扫码导入", tint = NamuColors.TextMain, modifier = Modifier.size(21.dp))
-                }
-                IconButton(onClick = { showSub = true }) {
-                    Icon(Icons.Rounded.Add, "添加订阅或节点", tint = NamuColors.TextMain, modifier = Modifier.size(23.dp))
-                }
+                MainPageIconButton(
+                    icon = Icons.Rounded.QrCode2,
+                    contentDescription = "扫码导入",
+                    onClick = onOpenScan,
+                )
+                MainPageIconButton(
+                    icon = Icons.Rounded.Add,
+                    contentDescription = "添加订阅或节点",
+                    onClick = { showSub = true },
+                )
             }
         },
     ) {
@@ -495,7 +499,7 @@ fun HomeScreen(
         OptionDialog(
             title = "分流模式",
             options = listOf(
-                RoutingMode.Rules to "按规则分流，未命中按最终策略",
+                RoutingMode.Rules to "按规则分流，未命中按 FINAL",
                 RoutingMode.Proxy to "全部走节点，忽略规则",
                 RoutingMode.Direct to "全局直连，仅保留过滤能力",
             ),
@@ -688,7 +692,7 @@ private fun SourceGroupHeader(
             )
             Text(
                 "$count 个节点 · $subtitle",
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 color = NamuColors.TextTertiary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -811,7 +815,8 @@ private fun HomeNodeRow(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     protocol,
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     color = NamuColors.TextSub,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

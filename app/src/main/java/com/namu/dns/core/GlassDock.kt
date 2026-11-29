@@ -394,7 +394,7 @@ private fun DrawScope.drawRefractiveLens(
         )
     }
     drawRoundRect(
-        color = rim.copy(alpha = .82f),
+        color = rim.copy(alpha = if (NamuColors.isDark) .36f else .68f),
         topLeft = topLeft,
         size = lensSize,
         cornerRadius = radius,

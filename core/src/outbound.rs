@@ -876,6 +876,28 @@ pub fn tls_config_for_quic(insecure: bool, alpn: &[u8]) -> Arc<rustls::ClientCon
     Arc::new(config)
 }
 
+/// 节点连接专用 TLS：ALPN 固定 h2。
+/// 不复用 MITM 的那套配置，避免节点握手被算进 MITM TLS 统计、也会污染排障口径。
+pub async fn tls_connect_h2(
+    host: &str,
+    port: u16,
+    sni: &str,
+    insecure: bool,
+) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
+    let config = tls_config_for_quic(insecure, b"h2");
+    let connector = tokio_rustls::TlsConnector::from(config);
+    let name = server_name(sni)?;
+    let tcp = tcp_connect(host, port).await?;
+    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, tcp))
+        .await
+        .map_err(|_| io_err("节点 h2 TLS 握手超时"))?
+        .map_err(|e| io_err(format!("节点 h2 TLS 握手失败: {}", e)))?;
+    if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+        return Err(io_err("节点未协商到 h2（服务端可能只支持 http/1.1）"));
+    }
+    Ok(tls)
+}
+
 pub async fn tls_connect(
     host: &str,
     port: u16,

@@ -50,7 +50,6 @@ internal fun ExtraMitmDetailScreen(id: String) {
     }
     val scope = rememberCoroutineScope()
     val container = LocalAppContainer.current
-    var confirmDelete by remember { mutableStateOf(false) }
     DetailList {
         MitmContentDetail(
             title = item.name,
@@ -61,28 +60,14 @@ internal fun ExtraMitmDetailScreen(id: String) {
             onUpdate = { transform -> Actions.updateExtraMitm(id, transform) },
         )
         Spacer(Modifier.height(16.dp))
-        GroupCard {
-            Text(
-                "删除该项",
-                modifier = Modifier.fillMaxWidth().clickable { confirmDelete = true }.padding(vertical = 16.dp),
-                color = NamuColors.Red,
-                fontSize = 15.sp,
-                textAlign = TextAlign.Center,
-            )
-        }
-        Spacer(Modifier.height(24.dp))
-    }
-    if (confirmDelete) {
-        NamuDialog(
-            title = "删除该项",
-            message = "确定删除来源方案 ${item.origin} 的重写与脚本？",
-            confirmText = "删除",
-            onDismiss = { confirmDelete = false },
-            onConfirm = {
-                confirmDelete = false
-                scope.launch { Actions.deleteExtraMitm(id) }
-            },
+        Text(
+            "在模块列表左滑可删除该项",
+            modifier = Modifier.fillMaxWidth(),
+            fontSize = 12.sp,
+            color = NamuColors.TextTertiary,
+            textAlign = TextAlign.Center,
         )
+        Spacer(Modifier.height(24.dp))
     }
 }
 
@@ -177,7 +162,6 @@ internal fun RuleSetDetailScreen(id: String) {
         DetailMissing("规则集不存在或已删除")
         return
     }
-    var confirmDelete by remember { mutableStateOf(false) }
     val preview = remember(source.url, source.cacheBytes) {
         runCatching {
             ConfigStore.globalRuleSetFile(container.context, source.url).readLines().take(60).joinToString("\n")
@@ -221,28 +205,15 @@ internal fun RuleSetDetailScreen(id: String) {
             }
         }
         Spacer(Modifier.height(16.dp))
-        GroupCard {
-            Text(
-                "删除规则集",
-                modifier = Modifier.fillMaxWidth().clickable { confirmDelete = true }.padding(vertical = 16.dp),
-                color = NamuColors.Red,
-                fontSize = 15.sp,
-                textAlign = TextAlign.Center,
-            )
-        }
-        Spacer(Modifier.height(24.dp))
-    }
-    if (confirmDelete) {
-        NamuDialog(
-            title = "删除规则集",
-            message = "确定删除该规则集模块记录？本地缓存保留但不再参与过滤。",
-            confirmText = "删除",
-            onDismiss = { confirmDelete = false },
-            onConfirm = {
-                confirmDelete = false
-                scope.launch { Actions.deleteRuleSet(id) }
-            },
+        // 4.0.2：删除改由规则集列表左滑承担，详情页只保留提示。
+        Text(
+            "在规则集列表左滑可删除",
+            modifier = Modifier.fillMaxWidth(),
+            fontSize = 12.sp,
+            color = NamuColors.TextTertiary,
+            textAlign = TextAlign.Center,
         )
+        Spacer(Modifier.height(24.dp))
     }
 }
 

@@ -85,6 +85,7 @@ fun RoutingScreen(
             PresetStore.state,
             PresetStore.snapshot(),
             PresetStore.Routing(cfg.mode, cfg.dnsOnlyFullRoute, cfg.finalPolicy, global.localRulesEnabled),
+            PresetStore.activeId,
         )
     }
 
@@ -103,12 +104,12 @@ fun RoutingScreen(
                     Icon(Icons.Rounded.AutoAwesome, null, tint = NamuColors.Blue, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        "方案 · " + (activePreset?.name ?: "自定义"),
+                        activePreset?.name ?: "自定义",
                         fontSize = 13.sp,
                         color = NamuColors.TextMain,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.width(120.dp),
+                        modifier = Modifier.width(88.dp),
                     )
                     Icon(Icons.Rounded.ArrowDropDown, null, tint = NamuColors.TextSub, modifier = Modifier.size(18.dp))
                 }
@@ -172,8 +173,8 @@ fun RoutingScreen(
                 onClick = { onOpenSection(ConfigSection.Sources, activeName) },
             )
             SettingsRow(
-                title = "最终策略",
-                subtitle = "所有规则未命中时的去向（FINAL）",
+                title = "FINAL",
+                subtitle = "所有规则未命中时的兜底去向",
                 value = finalLabel(cfg.finalPolicy),
                 chevron = true,
                 showDivider = false,

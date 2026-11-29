@@ -39,6 +39,12 @@ data class NodeInfo(
     val nodeId: String = "",
     /** 订阅继承指纹，仅作匹配，不用于运行映射定位。 */
     val sid: String = "",
+    /** 传输层：tcp/ws/grpc/httpupgrade；null 时内核按 method=="ws" 或 ws_path 推断。 */
+    val transport: String? = null,
+    /** gRPC serviceName（Xray gun 模式的服务路径首段，空则用 Tun）。 */
+    val grpcServiceName: String? = null,
+    /** gRPC multiMode：false=tun（单流），true=tun-multi。 */
+    val grpcMultiMode: Boolean? = null,
 ) {
     private fun enc(s: String): String =
         java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
@@ -68,10 +74,22 @@ data class NodeInfo(
                     realityShortId?.takeIf { it.isNotBlank() }?.let { q.add("sid=${enc(it)}") }
                     clientFingerprint?.takeIf { it.isNotBlank() }?.let { q.add("fp=${enc(it)}") }
                 }
-                if (!wsPath.isNullOrBlank()) {
-                    q.add("type=ws")
-                    q.add("path=${enc(wsPath)}")
-                    wsHost?.takeIf { it.isNotBlank() }?.let { q.add("host=${enc(it)}") }
+                when (transport ?: if (!wsPath.isNullOrBlank() || !wsHost.isNullOrBlank()) "ws" else "tcp") {
+                    "grpc" -> {
+                        q.add("type=grpc")
+                        grpcServiceName?.takeIf { it.isNotBlank() }?.let { q.add("serviceName=${enc(it)}") }
+                        if (grpcMultiMode == true) q.add("mode=multi")
+                    }
+                    "httpupgrade" -> {
+                        q.add("type=httpupgrade")
+                        wsPath?.takeIf { it.isNotBlank() }?.let { q.add("path=${enc(it)}") }
+                        wsHost?.takeIf { it.isNotBlank() }?.let { q.add("host=${enc(it)}") }
+                    }
+                    "ws" -> {
+                        q.add("type=ws")
+                        q.add("path=${enc(wsPath ?: "/")}")
+                        wsHost?.takeIf { it.isNotBlank() }?.let { q.add("host=${enc(it)}") }
+                    }
                 }
                 if (q.isNotEmpty()) append("?").append(q.joinToString("&"))
                 append("#$n")
@@ -83,19 +101,31 @@ data class NodeInfo(
                 realityPublicKey?.takeIf { it.isNotBlank() }?.let { append("&pbk=${enc(it)}") }
                 realityShortId?.takeIf { it.isNotBlank() }?.let { append("&sid=${enc(it)}") }
                 clientFingerprint?.takeIf { it.isNotBlank() }?.let { append("&fp=${enc(it)}") }
-                if (!wsPath.isNullOrBlank() || !wsHost.isNullOrBlank()) {
-                    append("&type=ws")
-                    wsPath?.takeIf { it.isNotBlank() }?.let { append("&path=${enc(it)}") }
-                    wsHost?.takeIf { it.isNotBlank() }?.let { append("&host=${enc(it)}") }
-                } else {
-                    append("&type=tcp")
+                when (transport ?: if (!wsPath.isNullOrBlank() || !wsHost.isNullOrBlank()) "ws" else "tcp") {
+                    "grpc" -> {
+                        append("&type=grpc")
+                        grpcServiceName?.takeIf { it.isNotBlank() }?.let { append("&serviceName=${enc(it)}") }
+                        if (grpcMultiMode == true) append("&mode=multi")
+                    }
+                    "httpupgrade" -> {
+                        append("&type=httpupgrade")
+                        wsPath?.takeIf { it.isNotBlank() }?.let { append("&path=${enc(it)}") }
+                        wsHost?.takeIf { it.isNotBlank() }?.let { append("&host=${enc(it)}") }
+                    }
+                    "ws" -> {
+                        append("&type=ws")
+                        wsPath?.takeIf { it.isNotBlank() }?.let { append("&path=${enc(it)}") }
+                        wsHost?.takeIf { it.isNotBlank() }?.let { append("&host=${enc(it)}") }
+                    }
+                    else -> append("&type=tcp")
                 }
                 if (insecure && realityPublicKey.isNullOrBlank()) append("&allowInsecure=1")
                 flow?.takeIf { it.isNotBlank() }?.let { append("&flow=${enc(it)}") }
                 append("#$n")
             }
             "vmess" -> {
-                val ws = !wsPath.isNullOrBlank() || !wsHost.isNullOrBlank()
+                val tr = transport ?: if (!wsPath.isNullOrBlank() || !wsHost.isNullOrBlank()) "ws" else "tcp"
+                val ws = tr == "ws"
                 val json = JSONObject().apply {
                     put("v", "2")
                     put("ps", name)
@@ -104,11 +134,21 @@ data class NodeInfo(
                     put("id", uuid ?: "")
                     put("aid", 0)
                     put("scy", method ?: "auto")
-                    put("net", if (ws) "ws" else "tcp")
+                    put("net", tr)
                     put("type", "none")
-                    if (ws) {
-                        put("path", wsPath ?: "/")
-                        wsHost?.takeIf { it.isNotBlank() }?.let { put("host", it) }
+                    when (tr) {
+                        "ws" -> {
+                            put("path", wsPath ?: "/")
+                            wsHost?.takeIf { it.isNotBlank() }?.let { put("host", it) }
+                        }
+                        "grpc" -> {
+                            put("path", grpcServiceName ?: "")
+                            if (grpcMultiMode == true) put("mode", "multi")
+                        }
+                        "httpupgrade" -> {
+                            put("path", wsPath ?: "/")
+                            wsHost?.takeIf { it.isNotBlank() }?.let { put("host", it) }
+                        }
                     }
                     put("tls", if (tls) "tls" else "")
                     sni?.takeIf { it.isNotBlank() }?.let { put("sni", it) }
@@ -181,6 +221,9 @@ data class NodeInfo(
         realityPublicKey?.let { put("reality_public_key", it) }
         realityShortId?.let { put("reality_short_id", it) }
         clientFingerprint?.let { put("client_fingerprint", it) }
+        transport?.let { put("transport", it) }
+        grpcServiceName?.let { put("grpc_service_name", it) }
+        grpcMultiMode?.let { put("grpc_multi_mode", it) }
         if (group.isNotBlank()) put("group", group)
         udp?.let { put("udp", it) }
         put("nodeId", nodeId)
@@ -223,6 +266,9 @@ data class NodeInfo(
             realityPublicKey = if (o.has("reality_public_key") && !o.isNull("reality_public_key")) o.optString("reality_public_key") else null,
             realityShortId = if (o.has("reality_short_id") && !o.isNull("reality_short_id")) o.optString("reality_short_id") else null,
             clientFingerprint = if (o.has("client_fingerprint") && !o.isNull("client_fingerprint")) o.optString("client_fingerprint") else null,
+            transport = if (o.has("transport") && !o.isNull("transport")) o.optString("transport") else null,
+            grpcServiceName = if (o.has("grpc_service_name") && !o.isNull("grpc_service_name")) o.optString("grpc_service_name") else null,
+            grpcMultiMode = if (o.has("grpc_multi_mode") && !o.isNull("grpc_multi_mode")) o.optBoolean("grpc_multi_mode") else null,
             group = o.optString("group", ""),
             udp = if (o.has("udp") && !o.isNull("udp")) o.optBoolean("udp") else null,
             nodeId = o.optString("nodeId", "").trim(),

@@ -158,7 +158,7 @@ object NamuTokens {
         val Display = TextStyle(fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold)
         val Title = TextStyle(fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.SemiBold)
         val Body = TextStyle(fontSize = 15.sp, lineHeight = 22.sp)
-        val Caption = TextStyle(fontSize = 11.sp, lineHeight = 15.sp)
+        val Caption = TextStyle(fontSize = 12.sp, lineHeight = 16.sp)
     }
 }
 
@@ -262,6 +262,48 @@ fun NamuIcon(
     size: Dp = NamuTokens.IconSize,
 ) {
     Icon(icon, contentDescription = desc, tint = tint, modifier = Modifier.size(size))
+}
+
+/** 主标题操作按钮：44dp 命中区与统一图标中心，按压只改变圆形底色。 */
+@Composable
+fun MainPageIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    iconSize: Dp = 22.dp,
+    tint: Color = NamuColors.TextMain,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressBg by animateColorAsState(
+        targetValue = if (pressed) NamuColors.FillPressed else Color.Transparent,
+        animationSpec = tween(100),
+        label = "main-page-action-press",
+    )
+    Box(
+        modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(pressBg)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled,
+                onClickLabel = contentDescription,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) tint else NamuColors.TextTertiary,
+            modifier = Modifier.size(iconSize),
+        )
+    }
 }
 
 @Composable
@@ -649,11 +691,12 @@ fun SoftCard(content: @Composable ColumnScope.() -> Unit) {
 
 @Composable
 fun RowDivider(startInset: Dp = 16.dp) {
+    val hairline = with(LocalDensity.current) { 1f.toDp() }
     Box(
         Modifier
             .padding(start = startInset)
             .fillMaxWidth()
-            .height(0.5.dp)
+            .height(hairline)
             .background(NamuColors.Separator),
     )
 }
@@ -669,8 +712,6 @@ fun SettingsRow(
     rightContent: (@Composable RowScope.() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
     minHeight: Dp? = null,
-    leadingIcon: ImageVector? = null,
-    leadingTint: Color = NamuColors.Blue,
     titleFontWeight: FontWeight? = null,
 ) {
     // 单行 48dp、双行 56dp；右侧控件保留独立命中区，整行点击行为不变。
@@ -679,9 +720,8 @@ fun SettingsRow(
     val rowClickable = onClick != null && (chevron || rightContent == null)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.985f else 1f, spring(dampingRatio = NamuTokens.PressDamping, stiffness = NamuTokens.PressStiffness), label = "row-scale")
     val pressBg by animateColorAsState(
-        if (pressed) NamuColors.FillPressed else Color.Transparent,
+        if (pressed) NamuColors.CardPressed else Color.Transparent,
         tween(120),
         label = "row-press",
     )
@@ -693,7 +733,6 @@ fun SettingsRow(
     Column(
         Modifier
             .fillMaxWidth()
-            .graphicsLayer { if (rowClickable) { scaleX = scale; scaleY = scale } }
             .background(pressBg)
             .then(
                 if (rowClickable) {
@@ -708,22 +747,13 @@ fun SettingsRow(
                 .fillMaxWidth()
                 .heightIn(min = resolvedMinHeight)
                 .padding(
-                    start = if (leadingIcon == null) 16.dp else 22.dp,
+                    start = 16.dp,
                     end = 16.dp,
                     top = verticalPadding,
                     bottom = verticalPadding,
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (leadingIcon != null) {
-                Icon(
-                    imageVector = leadingIcon,
-                    contentDescription = null,
-                    tint = leadingTint,
-                    modifier = Modifier.size(NamuTokens.IconSize),
-                )
-                Spacer(Modifier.width(20.dp))
-            }
             Column(Modifier.weight(1f).padding(end = 8.dp)) {
                 Text(
                     title,
@@ -735,7 +765,7 @@ fun SettingsRow(
                 )
                 if (subtitle != null) {
                     Spacer(Modifier.height(1.dp))
-                    Text(subtitle, fontSize = 11.sp, color = NamuColors.TextSub, lineHeight = 15.sp)
+                    Text(subtitle, fontSize = 12.sp, color = NamuColors.TextSub, lineHeight = 16.sp)
                 }
             }
             if (rightContent != null) {
@@ -757,7 +787,7 @@ fun SettingsRow(
                 }
             }
         }
-        if (showDivider) RowDivider(startInset = if (leadingIcon == null) 16.dp else 60.dp)
+        if (showDivider) RowDivider(startInset = 16.dp)
     }
 }
 
@@ -873,16 +903,12 @@ fun SwitchRow(
     subtitle: String? = null,
     checked: Boolean,
     showDivider: Boolean = true,
-    leadingIcon: ImageVector? = null,
-    leadingTint: Color = NamuColors.Blue,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     SettingsRow(
         title = title,
         subtitle = subtitle,
         showDivider = showDivider,
-        leadingIcon = leadingIcon,
-        leadingTint = leadingTint,
         rightContent = {
             IosSwitch(checked = checked, onCheckedChange = onCheckedChange)
         },

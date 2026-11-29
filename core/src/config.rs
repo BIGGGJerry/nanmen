@@ -403,6 +403,16 @@ pub struct Node {
     /// 都落到这里；缺省跟随协议能力（SS/SOCKS5/Trojan/VLESS 可用）。
     #[serde(default)]
     pub udp: Option<bool>,
+    /// 传输类型：tcp / ws / grpc / httpupgrade。
+    /// 旧配置不写这个字段，按 tcp 处理；`method == "ws"` 或 `ws_path` 存在时为 ws。
+    #[serde(default)]
+    pub transport: Option<String>,
+    /// gRPC 传输的 serviceName（URL path 的第一段），对应订阅里的 `serviceName=`。
+    #[serde(default)]
+    pub grpc_service_name: Option<String>,
+    /// gRPC 多路复用模式：true 用 `/TunMulti`，false 用 `/Tun`。Xray 默认 false。
+    #[serde(default)]
+    pub grpc_multi_mode: Option<bool>,
 }
 
 impl Default for Node {
@@ -426,6 +436,9 @@ impl Default for Node {
             reality_short_id: None,
             client_fingerprint: None,
             udp: None,
+            transport: None,
+            grpc_service_name: None,
+            grpc_multi_mode: None,
         }
     }
 }
@@ -436,6 +449,29 @@ impl Node {
             format!("{}:{}", self.server, self.port)
         } else {
             self.name.clone()
+        }
+    }
+
+    /// 归一化传输类型，返回 `tcp` / `ws` / `grpc` / `httpupgrade`。
+    ///
+    /// 优先看显式 `transport`；旧配置没有这个字段，按历史约定从
+    /// `method == "ws"` 或 `ws_path` 存在推断，保持老订阅行为不变。
+    pub fn transport_kind(&self) -> &'static str {
+        if let Some(t) = self.transport.as_deref() {
+            let t = t.trim();
+            if !t.is_empty() {
+                return match t.to_ascii_lowercase().as_str() {
+                    "ws" | "websocket" => "ws",
+                    "grpc" | "gun" => "grpc",
+                    "httpupgrade" | "http-upgrade" => "httpupgrade",
+                    _ => "tcp",
+                };
+            }
+        }
+        if self.method.as_deref() == Some("ws") || self.ws_path.is_some() {
+            "ws"
+        } else {
+            "tcp"
         }
     }
 

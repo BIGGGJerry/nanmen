@@ -72,6 +72,7 @@ import com.namu.dns.core.config.ConfigIssueLevel
 import com.namu.dns.core.config.ConfigSourceRegistry
 import com.namu.dns.NativeCore
 import com.namu.dns.App
+import com.namu.dns.MitmManager
 import com.namu.dns.NodeInfo
 import com.namu.dns.RuleItem
 import com.namu.dns.RuleSource
@@ -912,6 +913,10 @@ fun AddRuleDialog(
     var preMatch by remember { mutableStateOf(initial?.preMatch ?: false) }
     val domainType = type.startsWith("DOMAIN") && type != "DOMAIN-SET"
     val httpType = type == "URL-REGEX" || type == "USER-AGENT"
+    // 4.0.5：HTTP 类规则依赖 MITM，未开启/未装证书时静默不生效——在对话框里实时点明。
+    val mitmReady = App.container.settings.current().mitm.enabled &&
+        MitmManager.caFile(App.context).exists()
+    val mitmWarn = if (mitmReady) "" else "。⚠ 当前 MITM 未开启或证书未安装，此规则添加后不会生效"
 
     val types = listOf(
         "DOMAIN-SUFFIX" to "后缀",
@@ -1002,9 +1007,13 @@ fun AddRuleDialog(
                 "DOMAIN-SUFFIX" -> "会同时匹配该域名和所有子域名"
                 "DOMAIN-KEYWORD" -> "域名里包含该关键词就命中"
                 "DOMAIN-REGEX" -> "按正则表达式匹配域名；非法正则不能添加"
-                "URL-REGEX" -> "匹配完整 URL；需开启 HTTPS 解密，按所选 HTTP 响应拦截"
-                "USER-AGENT" -> "支持 * 通配；需开启 HTTPS 解密，按请求头匹配"
-                "RULE-SET", "DOMAIN-SET" -> "导入后归规则集页管理：REJECT 进 DNS 过滤；DIRECT/PROXY 生成分流引用；集合策略覆盖列表内策略"
+                "URL-REGEX" -> "匹配完整 URL；需开启 HTTPS 解密，按所选 HTTP 响应拦截" + mitmWarn
+                "USER-AGENT" -> "支持 * 通配；需开启 HTTPS 解密，按请求头匹配" + mitmWarn
+                "RULE-SET", "DOMAIN-SET" -> when (action) {
+                    "block" -> "当前策略 REJECT：将导入为 DNS 过滤源，拦截列表内全部域名/IP（去广告用）。直连/代理表请在下方改选 DIRECT/PROXY"
+                    "direct" -> "当前策略 DIRECT：将导入为分流源，在 FINAL 前生成直连引用行，按列表顺序匹配"
+                    else -> "当前策略 PROXY：将导入为分流源，在 FINAL 前生成代理引用行，按列表顺序匹配"
+                }
                 "GEOIP" -> "离线库覆盖 IPv4 国家/地区与 ASN；IPv6 目标不命中，AS 号写 AS+数字"
                 "FINAL" -> "最终兜底规则，值固定为 MATCH"
                 "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT" -> "支持单个端口、闭区间和比较表达式"

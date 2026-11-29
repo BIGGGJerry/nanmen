@@ -92,9 +92,20 @@ class PresetStoreTest {
     }
 
     @Test
-    fun firstMatchingPresetWins() {
+    fun ambiguousMatchWithoutAppliedIdIsCustom() {
         val a = preset("A", "m1" to true)
         val b = preset("B", "m1" to true)
-        assertEquals(a, PresetStore.activePreset(listOf(a, b), current("m1" to true), routing()))
+        // 4.0.5：无应用记录且多方案同时匹配 → 自定义，不再自动挑第一个（修「方案自动切换」）。
+        assertNull(PresetStore.activePreset(listOf(a, b), current("m1" to true), routing()))
+    }
+
+    @Test
+    fun appliedIdWinsAndDriftBecomesCustom() {
+        val a = preset("A", "m1" to true)
+        val b = preset("B", "m1" to true)
+        // 有应用记录就只认这份，即使别的方案也匹配。
+        assertEquals(b, PresetStore.activePreset(listOf(a, b), current("m1" to true), routing(), appliedId = b.id))
+        // 应用记录漂移（开关变了）→ 自定义，绝不跳到 A。
+        assertNull(PresetStore.activePreset(listOf(a, b), current("m1" to false), routing(), appliedId = b.id))
     }
 }

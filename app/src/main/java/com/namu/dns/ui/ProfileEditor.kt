@@ -4,13 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.Https
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -255,7 +248,7 @@ internal fun HttpsScopeSection(onOpenCertificate: () -> Unit) {
 
     SectionHeader("HTTPS 解密")
     GroupCard {
-        SwitchRow("启用 HTTPS 解密", subtitle = if (preparing) "正在准备证书" else "设备级总开关；模块声明的解密域名仍受此控制", checked = scope.enabled, leadingIcon = Icons.Rounded.Https) { enabled ->
+        SwitchRow("启用 HTTPS 解密", subtitle = if (preparing) "正在准备证书" else "设备级总开关；模块声明的解密域名仍受此控制", checked = scope.enabled) { enabled ->
             if (preparing) return@SwitchRow
             coroutine.launch {
                 preparing = true
@@ -268,13 +261,13 @@ internal fun HttpsScopeSection(onOpenCertificate: () -> Unit) {
                 }
             }
         }
-        SettingsRow("手动解密域名", value = "${scope.hostnames.size} 个", leadingIcon = Icons.Rounded.Public, chevron = true, onClick = {
+        SettingsRow("手动解密域名", value = "${scope.hostnames.size} 个", chevron = true, onClick = {
             field = "手动解密域名"; text = scope.hostnames.joinToString("\n")
         })
-        SettingsRow("排除域名", value = "${scope.skipHostnames.size} 个", leadingIcon = Icons.Rounded.Block, leadingTint = NamuColors.Orange, chevron = true, onClick = {
+        SettingsRow("排除域名", value = "${scope.skipHostnames.size} 个", chevron = true, onClick = {
             field = "排除域名"; text = scope.skipHostnames.joinToString("\n")
         })
-        SettingsRow("应用范围", leadingIcon = Icons.Rounded.Apps, value = when (scope.appMode) {
+        SettingsRow("应用范围", value = when (scope.appMode) {
             "allow" -> "仅 ${scope.apps.size} 个应用"
             "deny" -> "排除 ${scope.apps.size} 个应用"
             else -> "全部应用"
@@ -283,13 +276,12 @@ internal fun HttpsScopeSection(onOpenCertificate: () -> Unit) {
     SectionHeader("证书")
     GroupCard {
         SettingsRow("MITM 证书", value = if (ready) "已生效" else "未核验生效",
-            leadingIcon = Icons.Rounded.VerifiedUser,
-            leadingTint = if (ready) NamuColors.Green else NamuColors.Blue,
+            valueColor = if (ready) NamuColors.Green else NamuColors.Orange,
             chevron = true, showDivider = false, onClick = onOpenCertificate)
     }
     SectionHeader("高级")
     GroupCard {
-        SwitchRow("上游连接复用（实验）", checked = scope.poolEnabled, showDivider = false, leadingIcon = Icons.Rounded.Link) { enabled ->
+        SwitchRow("上游连接复用（实验）", checked = scope.poolEnabled, showDivider = false) { enabled ->
             coroutine.launch { Actions.setMitmPoolEnabled(enabled) }
         }
     }

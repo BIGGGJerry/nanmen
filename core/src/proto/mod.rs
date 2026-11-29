@@ -1,4 +1,6 @@
 pub mod anytls;
+pub mod grpc;
+pub mod httpupgrade;
 pub mod hysteria2;
 pub mod reality;
 pub mod socks;

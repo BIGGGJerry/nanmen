@@ -337,14 +337,17 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
                 }
             }
             if let Some(net) = q.get("type").or_else(|| q.get("network")) {
-                if net != "tcp" && net != "ws" {
+                if !net_supported(net) {
                     return (
                         "unsupported_param",
-                        format!("不支持传输类型 {}（仅 tcp/ws）", net),
+                        format!("不支持传输类型 {}（仅 tcp/ws/grpc/httpupgrade）", net),
                     );
                 }
-                if reality && net == "ws" {
-                    return ("unsupported_param", "Reality 不支持 WebSocket 传输".into());
+                if reality && net != "tcp" {
+                    return (
+                        "unsupported_param",
+                        format!("Reality 不支持 {} 传输", net),
+                    );
                 }
             }
             ("invalid", "VLESS 缺少 UUID 或主机/端口无效".into())
@@ -361,14 +364,17 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
                 return ("unsupported_param", "Trojan 不支持 flow".into());
             }
             if let Some(net) = q.get("type").or_else(|| q.get("network")) {
-                if net != "tcp" && net != "ws" {
+                if !net_supported(net) {
                     return (
                         "unsupported_param",
-                        format!("不支持传输类型 {}（仅 tcp/ws）", net),
+                        format!("不支持传输类型 {}（仅 tcp/ws/grpc/httpupgrade）", net),
                     );
                 }
-                if reality && net == "ws" {
-                    return ("unsupported_param", "Reality 不支持 WebSocket 传输".into());
+                if reality && net != "tcp" {
+                    return (
+                        "unsupported_param",
+                        format!("Reality 不支持 {} 传输", net),
+                    );
                 }
             }
             ("invalid", "Trojan 缺少密码或主机/端口无效".into())
@@ -500,6 +506,54 @@ fn diagnostic_warnings(diags: &[NodeDiagnostic], counts: &DiagnosticCounts) -> V
     out
 }
 
+/// 内核已实现的传输类型。wss 是 ws over tls，归一化成 ws。
+fn net_supported(net: &str) -> bool {
+    matches!(
+        net.to_ascii_lowercase().as_str(),
+        "tcp" | "ws" | "wss" | "grpc" | "gun" | "httpupgrade"
+    )
+}
+
+/// 归一化传输名，写进 Node.transport；tcp 返回 None 以保持旧配置形态。
+fn net_transport(net: &str) -> Option<String> {
+    match net.to_ascii_lowercase().as_str() {
+        "ws" | "wss" => Some("ws".into()),
+        "grpc" | "gun" => Some("grpc".into()),
+        "httpupgrade" => Some("httpupgrade".into()),
+        _ => None,
+    }
+}
+
+/// 从 Clash 节点取 gRPC 参数：serviceName 与 multiMode。
+/// Clash Meta 写在 `grpc-opts` 下；部分转换器直接平铺成 `grpc-service-name`。
+fn clash_grpc_opts(v: &serde_yaml::Value) -> (Option<String>, Option<bool>) {
+    let opts = v.get("grpc-opts");
+    let service = opts
+        .and_then(|o| yaml_str(o, "grpc-service-name"))
+        .or_else(|| yaml_str(v, "grpc-service-name"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let multi = opts
+        .and_then(|o| yaml_bool(o, "grpc-multi-mode"))
+        .or_else(|| yaml_bool(v, "grpc-multi-mode"));
+    (service, multi)
+}
+
+/// httpupgrade 的 path/Host：mihomo 主要写在 `ws-opts`，也有用 `http-opts` 的。
+fn clash_httpupgrade_opts(v: &serde_yaml::Value) -> (Option<String>, Option<String>) {
+    let opts = v.get("http-opts").or_else(|| v.get("ws-opts"));
+    let path = opts
+        .and_then(|o| yaml_str(o, "path"))
+        .or_else(|| yaml_str(v, "path"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let host = opts
+        .and_then(|o| o.get("headers"))
+        .and_then(|h| yaml_str(h, "Host").or_else(|| yaml_str(h, "host")))
+        .or_else(|| yaml_str(v, "host"));
+    (path, host)
+}
+
 fn clash_diagnostic(v: &serde_yaml::Value, line: usize) -> NodeDiagnostic {
     let kind = yaml_str(v, "type").unwrap_or_else(|| "unknown".into());
     let server = yaml_str(v, "server").unwrap_or_default();
@@ -511,7 +565,7 @@ fn clash_diagnostic(v: &serde_yaml::Value, line: usize) -> NodeDiagnostic {
         let reality = v.get("reality-opts").is_some();
         let flow = yaml_str(v, "flow").map(|f| !f.is_empty()).unwrap_or(false);
         let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
-        if reality || flow || (net != "tcp" && net != "ws") {
+        if reality || flow || !net_supported(&net) {
             (
                 "unsupported_param",
                 format!(
@@ -531,7 +585,7 @@ fn clash_diagnostic(v: &serde_yaml::Value, line: usize) -> NodeDiagnostic {
                 "unsupported_param",
                 "VMess 不支持 alterId>0（旧 MD5 认证）".into(),
             )
-        } else if net != "tcp" && net != "ws" {
+        } else if !net_supported(&net) {
             (
                 "unsupported_param",
                 format!("VMess 不支持传输类型 {}（仅 tcp/ws）", net),
@@ -561,7 +615,7 @@ fn clash_diagnostic(v: &serde_yaml::Value, line: usize) -> NodeDiagnostic {
         let reality = v.get("reality-opts").is_some();
         let flow = yaml_str(v, "flow").map(|f| !f.is_empty()).unwrap_or(false);
         let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
-        if reality || flow || (net != "tcp" && net != "ws") {
+        if reality || flow || !net_supported(&net) {
             (
                 "unsupported_param",
                 format!(
@@ -919,7 +973,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 return None;
             }
             let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
-            if net != "tcp" && net != "ws" {
+            if !net_supported(&net) {
                 return None;
             }
             let cipher = yaml_str(v, "cipher").unwrap_or_else(|| "auto".into());
@@ -929,7 +983,18 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             ) {
                 return None;
             }
-            let ws = net == "ws";
+            let transport = net_transport(&net);
+            let (grpc_service_name, grpc_multi_mode) = if transport.as_deref() == Some("grpc") {
+                clash_grpc_opts(v)
+            } else {
+                (None, None)
+            };
+            let (hu_path, hu_host) = if transport.as_deref() == Some("httpupgrade") {
+                clash_httpupgrade_opts(v)
+            } else {
+                (None, None)
+            };
+            let ws = transport.as_deref() == Some("ws");
             Some(Node {
                 name,
                 kind: "vmess".into(),
@@ -948,7 +1013,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                             .unwrap_or_else(|| "/".into()),
                     )
                 } else {
-                    None
+                    hu_path
                 },
                 ws_host: if ws {
                     v.get("ws-opts")
@@ -956,20 +1021,41 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                         .and_then(|h| yaml_str(h, "Host"))
                         .or_else(|| yaml_str(v, "host"))
                 } else {
-                    None
+                    hu_host
                 },
                 flow: None,
                 udp: Some(false),
+                transport,
+                grpc_service_name,
+                grpc_multi_mode,
                 ..Default::default()
             })
         }
         "trojan" => {
+            let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
+            if !net_supported(&net) {
+                return None;
+            }
+            let transport = net_transport(&net);
             let reality = v.get("reality-opts");
             let reality_public_key = reality.and_then(|r| yaml_str(r, "public-key"));
             let reality_short_id = reality.and_then(|r| yaml_str(r, "short-id"));
             if reality.is_some() && reality_public_key.is_none() {
                 return None;
             }
+            if reality.is_some() && transport.as_deref() != Some("tcp") {
+                return None;
+            }
+            let (grpc_service_name, grpc_multi_mode) = if transport.as_deref() == Some("grpc") {
+                clash_grpc_opts(v)
+            } else {
+                (None, None)
+            };
+            let (hu_path, hu_host) = if transport.as_deref() == Some("httpupgrade") {
+                clash_httpupgrade_opts(v)
+            } else {
+                (None, None)
+            };
             Some(Node {
                 name,
                 kind: "trojan".into(),
@@ -984,27 +1070,32 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 ws_path: v
                     .get("ws-opts")
                     .and_then(|w| yaml_str(w, "path"))
-                    .or_else(|| yaml_str(v, "path")),
+                    .or_else(|| yaml_str(v, "path"))
+                    .or(hu_path),
                 ws_host: v
                     .get("ws-opts")
                     .and_then(|w| w.get("headers"))
                     .and_then(|h| yaml_str(h, "Host"))
-                    .or_else(|| yaml_str(v, "host")),
+                    .or_else(|| yaml_str(v, "host"))
+                    .or(hu_host),
                 flow: yaml_str(v, "flow"),
                 reality_public_key,
                 reality_short_id,
                 client_fingerprint: yaml_str(v, "client-fingerprint"),
                 udp: yaml_bool(v, "udp"),
+                transport,
+                grpc_service_name,
+                grpc_multi_mode,
                 ..Default::default()
             })
         }
         "vless" => {
-            // grpc/h2 等未实现的网络类型拒绝；Reality 只支持 TCP。
-            if let Some(net) = yaml_str(v, "network") {
-                if net != "tcp" && net != "ws" {
-                    return None;
-                }
+            // 传输类型覆盖 tcp/ws/grpc/httpupgrade；REALITY 仍只支持 TCP。
+            let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
+            if !net_supported(&net) {
+                return None;
             }
+            let transport = net_transport(&net);
             let reality = v.get("reality-opts");
             let reality_public_key = reality.and_then(|r| yaml_str(r, "public-key"));
             let reality_short_id = reality.and_then(|r| yaml_str(r, "short-id"));
@@ -1020,10 +1111,23 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             if reality.is_some() && yaml_str(v, "network").as_deref() == Some("ws") {
                 return None;
             }
+            if reality.is_some() && transport.as_deref() != Some("tcp") {
+                return None;
+            }
             let tls_on = reality.is_some()
                 || yaml_bool(v, "tls")
                     .or_else(|| yaml_str(v, "tls").map(|t| t == "tls"))
                     .unwrap_or(false);
+            let (grpc_service_name, grpc_multi_mode) = if transport.as_deref() == Some("grpc") {
+                clash_grpc_opts(v)
+            } else {
+                (None, None)
+            };
+            let (hu_path, hu_host) = if transport.as_deref() == Some("httpupgrade") {
+                clash_httpupgrade_opts(v)
+            } else {
+                (None, None)
+            };
             Some(Node {
                 name,
                 kind: "vless".into(),
@@ -1038,17 +1142,22 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 ws_path: v
                     .get("ws-opts")
                     .and_then(|w| yaml_str(w, "path"))
-                    .or_else(|| yaml_str(v, "path")),
+                    .or_else(|| yaml_str(v, "path"))
+                    .or(hu_path),
                 ws_host: v
                     .get("ws-opts")
                     .and_then(|w| w.get("headers"))
                     .and_then(|h| yaml_str(h, "Host"))
-                    .or_else(|| yaml_str(v, "host")),
+                    .or_else(|| yaml_str(v, "host"))
+                    .or(hu_host),
                 flow,
                 reality_public_key,
                 reality_short_id,
                 client_fingerprint: yaml_str(v, "client-fingerprint"),
                 udp: yaml_bool(v, "udp"),
+                transport,
+                grpc_service_name,
+                grpc_multi_mode,
                 ..Default::default()
             })
         }
@@ -1577,13 +1686,25 @@ fn parse_trojan(line: &str) -> Option<Node> {
         .cloned()
         .or_else(|| q.get("network").cloned())
         .unwrap_or_else(|| "tcp".into());
-    if network != "tcp" && network != "ws" {
+    if !net_supported(&network) {
         return None;
     }
-    if reality && network == "ws" {
+    let transport = net_transport(&network);
+    if reality && transport.as_deref() != Some("tcp") {
         return None;
     }
     let insecure = q.get("allowInsecure").map(|v| v == "1" || v == "true");
+    let grpc_service_name = if transport.as_deref() == Some("grpc") {
+        q.get("serviceName")
+            .or_else(|| q.get("servicename"))
+            .or_else(|| q.get("path"))
+            .cloned()
+            .map(|s| s.trim_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let grpc_multi_mode = q.get("mode").map(|m| m.eq_ignore_ascii_case("multi"));
     Some(Node {
         node_id: String::new(),
         name: {
@@ -1610,6 +1731,9 @@ fn parse_trojan(line: &str) -> Option<Node> {
         reality_short_id: q.get("sid").cloned(),
         client_fingerprint: q.get("fp").cloned(),
         udp: uri_udp(&q),
+        transport,
+        grpc_service_name,
+        grpc_multi_mode,
     })
 }
 
@@ -1622,11 +1746,12 @@ fn parse_vless(line: &str) -> Option<Node> {
         return None;
     }
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
-    // grpc/h2 等未实现的网络类型拒绝；Reality 只接 TCP。
+    // 传输类型：tcp/ws/grpc/httpupgrade；Reality 只接 TCP。
     let network = q.get("type").cloned().unwrap_or_else(|| "tcp".into());
-    if network != "tcp" && network != "ws" {
+    if !net_supported(&network) {
         return None;
     }
+    let transport = net_transport(&network);
     let security = q
         .get("security")
         .map(|s| s.to_ascii_lowercase())
@@ -1636,7 +1761,7 @@ fn parse_vless(line: &str) -> Option<Node> {
     if reality && reality_public_key.is_none() {
         return None;
     }
-    if reality && network == "ws" {
+    if reality && transport.as_deref() != Some("tcp") {
         return None;
     }
     let flow = q.get("flow").cloned().filter(|f| !f.is_empty());
@@ -1646,7 +1771,20 @@ fn parse_vless(line: &str) -> Option<Node> {
         }
     }
     // VLESS 分享链接规范：security 缺省为 none（明文 TCP），不能默认按 TLS 处理。
-    let tls = reality || security == "tls";
+    // gRPC 例外：它本身就要求 TLS，服务端按 h2 提供服务，这里强制置位。
+    let tls = reality || security == "tls" || transport.as_deref() == Some("grpc");
+    // gRPC 的 serviceName 在分享链接里是 serviceName=；也有写 path= 的。
+    let grpc_service_name = if transport.as_deref() == Some("grpc") {
+        q.get("serviceName")
+            .or_else(|| q.get("servicename"))
+            .or_else(|| q.get("path"))
+            .cloned()
+            .map(|s| s.trim_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let grpc_multi_mode = q.get("mode").map(|m| m.eq_ignore_ascii_case("multi"));
     Some(Node {
         node_id: String::new(),
         name: {
@@ -1673,6 +1811,9 @@ fn parse_vless(line: &str) -> Option<Node> {
         reality_short_id: q.get("sid").cloned(),
         client_fingerprint: q.get("fp").cloned(),
         udp: uri_udp(&q),
+        transport,
+        grpc_service_name,
+        grpc_multi_mode,
     })
 }
 
@@ -1722,9 +1863,10 @@ fn parse_vmess(line: &str) -> Option<Node> {
             n
         }
     };
-    if net != "tcp" && net != "ws" {
+    if !net_supported(&net) {
         return None;
     }
+    let transport = net_transport(&net);
     let scy = {
         let s = vmess_str(&v, "scy").to_ascii_lowercase();
         if s.is_empty() {
@@ -1766,7 +1908,23 @@ fn parse_vmess(line: &str) -> Option<Node> {
         }
         _ => false,
     };
-    let ws = net == "ws";
+    let ws = transport.as_deref() == Some("ws");
+    // gRPC：vmess 链接里 serviceName 写在 `path`；multiMode 看 `type` 后缀或 mode。
+    let grpc_service_name = if transport.as_deref() == Some("grpc") {
+        let p = vmess_str(&v, "path").trim().trim_matches('/').to_string();
+        if p.is_empty() {
+            None
+        } else {
+            Some(p)
+        }
+    } else {
+        None
+    };
+    let grpc_multi_mode = if transport.as_deref() == Some("grpc") {
+        Some(vmess_str(&v, "mode").eq_ignore_ascii_case("multi"))
+    } else {
+        None
+    };
     let insecure = v
         .get("allowInsecure")
         .and_then(|x| x.as_bool())
@@ -1817,6 +1975,9 @@ fn parse_vmess(line: &str) -> Option<Node> {
         },
         flow: None,
         udp: Some(false),
+        transport,
+        grpc_service_name,
+        grpc_multi_mode,
         ..Default::default()
     })
 }
@@ -1832,10 +1993,10 @@ fn classify_vmess_failure(raw: &str) -> (&'static str, String) {
         );
     }
     let net = vmess_str(&v, "net").to_ascii_lowercase();
-    if !net.is_empty() && net != "tcp" && net != "ws" {
+    if !net.is_empty() && !net_supported(&net) {
         return (
             "unsupported_param",
-            format!("不支持传输类型 {}（仅 tcp/ws）", net),
+            format!("不支持传输类型 {}（仅 tcp/ws/grpc/httpupgrade）", net),
         );
     }
     let scy = vmess_str(&v, "scy").to_ascii_lowercase();
