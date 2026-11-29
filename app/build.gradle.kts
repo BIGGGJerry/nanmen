@@ -97,8 +97,8 @@ android {
         applicationId = "com.namu.dns"
         minSdk = 31
         targetSdk = 36
-        versionCode = 186
-        versionName = "4.0"
+        versionCode = 187
+        versionName = "4.0.1"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -119,7 +119,10 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // 4.0.1：启用 R8（shrink+optimize+obfuscate）。JNI/序列化/Worker 的
+            // keep 面见 proguard-rules.pro；Baseline Profile 由 AGP 按 mapping 重写。
+            isMinifyEnabled = true
+            isShrinkResources = true
             // 没有独立 release 库时退回 debug 签名，保证与历史交付包同一证书可覆盖升级；
             // 4.0 起正式包走 release 变体（Baseline Profile 只在 release 里打包）。
             signingConfig = if (namuKeystoreFile.exists()) {

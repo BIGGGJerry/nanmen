@@ -1,3 +1,12 @@
+# 南门DNS 4.0.1 正式版（内核 1.16.8，versionCode 187）
+
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.1-source.zip) · [混淆映射](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+
+> 2026-11-29 4.0.1 正式版：顶栏统一 + 启用 R8。
+> ① `MainPageChrome` 统一外壳新增 leading 返回位、scrollState 外提与视口回调，模块页大标题折叠改由外壳原生承担；设置行按新设计去掉彩色图标，回到纯文字行。「方案 · X」胶囊与「最终策略」文案保留。
+> ② R8 启用（shrink+optimize+obfuscate+资源收缩）：APK 46.8MB→34.5MB（-26%），multidex 收敛为单 dex。keep 面先核实后写规则——JNI 仅单向导出（NativeCore 24 个 native 方法 dex 内原名核对）、kotlinx.serialization 官方规则（serializer 0 改名）、WorkManager 三个 Worker 反射构造保留。Baseline Profile 经 mapping 重写随包。mapping.zip 随 Release 交付供崩溃栈还原。
+> 内核 1.16.8 未动；壳层单测与 lint 通过，签名不变可覆盖升级。
+
 # 南门DNS 4.0 正式版（内核 1.16.8，versionCode 186）
 
 > **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-source.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)

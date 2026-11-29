@@ -19,6 +19,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -89,6 +90,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
@@ -394,10 +396,12 @@ fun MainPageTopBar(
 fun MainPageChrome(
     title: String,
     titleColor: Color = NamuColors.TextMain,
+    leading: @Composable (() -> Unit)? = null,
     trailing: @Composable (() -> Unit)? = null,
+    scrollState: ScrollState = rememberScrollState(),
+    onViewportPositioned: ((LayoutCoordinates) -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val scrollState = rememberScrollState()
     val collapseRange = with(LocalDensity.current) { 56.dp.toPx() }
     val collapse = (scrollState.value / collapseRange).coerceIn(0f, 1f)
     val contentLayer = rememberGraphicsLayer()
@@ -407,7 +411,10 @@ fun MainPageChrome(
     Box(Modifier.fillMaxSize().background(NamuColors.Bg)) {
         Column(
             Modifier.fillMaxSize()
-                .onGloballyPositioned { contentOrigin = it.positionInRoot() }
+                .onGloballyPositioned {
+                    contentOrigin = it.positionInRoot()
+                    onViewportPositioned?.invoke(it)
+                }
                 .drawWithContent {
                     contentLayer.record { this@drawWithContent.drawContent() }
                     drawLayer(contentLayer)
@@ -449,7 +456,7 @@ fun MainPageChrome(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.align(Alignment.CenterStart)
-                            .padding(end = 112.dp)
+                            .padding(start = if (leading == null) 0.dp else 50.dp, end = 112.dp)
                             .alpha(1f - collapse)
                             .graphicsLayer {
                                 val scale = 1f - .06f * collapse
@@ -467,6 +474,11 @@ fun MainPageChrome(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.align(Alignment.Center).alpha(collapse),
                     )
+                    if (leading != null) {
+                        Box(Modifier.align(Alignment.CenterStart), contentAlignment = Alignment.Center) {
+                            leading()
+                        }
+                    }
                     if (trailing != null) {
                         Box(
                             Modifier.align(Alignment.CenterEnd)
@@ -572,13 +584,9 @@ internal fun FloatingMenu(
 fun ShadowTopBar(
     title: String,
     left: @Composable () -> Unit,
-    /** 折叠进度 0~1：0=大标题仍在屏幕上（栏内标题隐藏），1=已滚过大标题（栏内标题完全显示）。 */
-    collapse: Float? = null,
     right: @Composable () -> Unit = {},
 ) {
-    val detailScroll = LocalDetailScroll.current
-    val scroll = collapse ?: detailScroll
-    val titleAlpha = if (collapse == null) 1f else collapse.coerceIn(0f, 1f)
+    val scroll = LocalDetailScroll.current
     val surface = lerp(NamuColors.GlassSurface, NamuColors.Floating, scroll * 0.70f)
     Column(
         Modifier.fillMaxWidth().background(
@@ -600,7 +608,7 @@ fun ShadowTopBar(
             Text(
                 title,
                 style = NamuTokens.Type.NavigationTitle,
-                color = NamuColors.TextMain.copy(alpha = titleAlpha),
+                color = NamuColors.TextMain,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,

@@ -13,24 +13,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.AltRoute
-import androidx.compose.material.icons.automirrored.rounded.FactCheck
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.ChangeCircle
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.IntegrationInstructions
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Restore
-import androidx.compose.material.icons.rounded.SettingsBackupRestore
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -169,7 +154,6 @@ fun RoutingScreen(
             SettingsRow(
                 title = "通用",
                 subtitle = "DNS、IPv6、嗅探、跳过代理",
-                leadingIcon = Icons.Rounded.Tune,
                 chevron = true,
                 onClick = { onOpenSection(ConfigSection.General, activeName) },
             )
@@ -177,7 +161,6 @@ fun RoutingScreen(
                 title = "规则",
                 subtitle = "本地分流规则 · 本地拦截域名 · 自定义编辑",
                 value = "${localRules.size + localAds.size} 条",
-                leadingIcon = Icons.AutoMirrored.Rounded.FactCheck,
                 chevron = true,
                 onClick = { onOpenSection(ConfigSection.Rules, activeName) },
             )
@@ -185,7 +168,6 @@ fun RoutingScreen(
                 title = "规则集",
                 subtitle = "DNS 过滤与分流规则源 · 按顺序匹配",
                 value = "${ruleSources.size} 个",
-                leadingIcon = Icons.Rounded.Storage,
                 chevron = true,
                 onClick = { onOpenSection(ConfigSection.Sources, activeName) },
             )
@@ -193,7 +175,6 @@ fun RoutingScreen(
                 title = "最终策略",
                 subtitle = "所有规则未命中时的去向（FINAL）",
                 value = finalLabel(cfg.finalPolicy),
-                leadingIcon = Icons.AutoMirrored.Rounded.AltRoute,
                 chevron = true,
                 showDivider = false,
                 onClick = { showFinal = true },
@@ -201,19 +182,19 @@ fun RoutingScreen(
         }
         SectionHeader("重写与脚本")
         GroupCard {
-            SettingsRow("Hosts", value = "${cfg.mitm.hostMappings.size}", leadingIcon = Icons.Rounded.Public, leadingTint = NamuColors.Teal, chevron = true, onClick = { onOpenSection(ConfigSection.Hosts, activeName) })
-            SettingsRow("URL 重写", value = "${cfg.mitm.urlRewrites.size}", leadingIcon = Icons.Rounded.ChangeCircle, chevron = true, onClick = { onOpenSection(ConfigSection.UrlRewrite, activeName) })
-            SettingsRow("头部重写", value = "${cfg.mitm.headerRewrites.size}", leadingIcon = Icons.Rounded.IntegrationInstructions, chevron = true, onClick = { onOpenSection(ConfigSection.HeaderRewrite, activeName) })
-            SettingsRow("正文重写", value = "${cfg.mitm.bodyRewrites.size}", leadingIcon = Icons.Rounded.Description, chevron = true, onClick = { onOpenSection(ConfigSection.BodyRewrite, activeName) })
-            SettingsRow("脚本", value = "${cfg.mitm.scripts.size}", leadingIcon = Icons.Rounded.Terminal, leadingTint = NamuColors.TextMain, chevron = true, showDivider = false, onClick = { onOpenSection(ConfigSection.Scripts, activeName) })
+            SettingsRow("Hosts", value = "${cfg.mitm.hostMappings.size}", chevron = true, onClick = { onOpenSection(ConfigSection.Hosts, activeName) })
+            SettingsRow("URL 重写", value = "${cfg.mitm.urlRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.UrlRewrite, activeName) })
+            SettingsRow("头部重写", value = "${cfg.mitm.headerRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.HeaderRewrite, activeName) })
+            SettingsRow("正文重写", value = "${cfg.mitm.bodyRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.BodyRewrite, activeName) })
+            SettingsRow("脚本", value = "${cfg.mitm.scripts.size}", chevron = true, showDivider = false, onClick = { onOpenSection(ConfigSection.Scripts, activeName) })
         }
         SectionHeader("配置管理")
         GroupCard {
-            SettingsRow("编辑纯文本", leadingIcon = Icons.Rounded.Edit, chevron = true, onClick = { onOpenRaw(activeName) })
-            SettingsRow("校验配置", leadingIcon = Icons.Rounded.CheckCircle, leadingTint = NamuColors.Green, onClick = { messages.show(container.config.validate(cfg) ?: "配置校验通过") })
-            SettingsRow("导出配置", leadingIcon = Icons.Rounded.Share, onClick = { scope.launch { exportProfile(activeName) } })
+            SettingsRow("编辑纯文本", chevron = true, onClick = { onOpenRaw(activeName) })
+            SettingsRow("校验配置", onClick = { messages.show(container.config.validate(cfg) ?: "配置校验通过") })
+            SettingsRow("导出配置", onClick = { scope.launch { exportProfile(activeName) } })
             Box {
-                SettingsRow("导入配置", leadingIcon = Icons.Rounded.Download, chevron = true, showDivider = false, onClick = { importMenu = true })
+                SettingsRow("导入配置", chevron = true, showDivider = false, onClick = { importMenu = true })
                 FloatingMenu(expanded = importMenu, onDismissRequest = { importMenu = false }, modifier = Modifier.width(148.dp)) {
                     DropdownMenuItem(
                         text = { Text("本地导入", fontSize = 14.sp) },
@@ -228,16 +209,16 @@ fun RoutingScreen(
         }
         SectionHeader("诊断与恢复")
         GroupCard {
-            SettingsRow("测试规则", leadingIcon = Icons.AutoMirrored.Rounded.FactCheck, chevron = true, onClick = { showTest = true })
-            SettingsRow("恢复快照", valueColor = NamuColors.Orange, leadingIcon = Icons.Rounded.SettingsBackupRestore, leadingTint = NamuColors.Orange, onClick = { showRestoreSnapshot = true })
-            SettingsRow("恢复默认配置", valueColor = NamuColors.Orange, leadingIcon = Icons.Rounded.Restore, leadingTint = NamuColors.Orange, showDivider = false, onClick = { showResetDefault = true })
+            SettingsRow("测试规则", chevron = true, onClick = { showTest = true })
+            SettingsRow("恢复快照", valueColor = NamuColors.Orange, onClick = { showRestoreSnapshot = true })
+            SettingsRow("恢复默认配置", valueColor = NamuColors.Orange, showDivider = false, onClick = { showResetDefault = true })
         }
         Spacer(Modifier.height(LocalDockClearance.current + 24.dp))
     }
 
     if (showFinal) {
         OptionDialog(
-            title = "最终策略",
+            title = "FINAL 兜底",
             options = listOf(
                 "proxy" to "走当前节点",
                 "direct" to "直连",

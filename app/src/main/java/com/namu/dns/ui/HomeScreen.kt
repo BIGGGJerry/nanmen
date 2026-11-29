@@ -26,16 +26,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SearchOff
@@ -231,8 +226,6 @@ fun HomeScreen(
             SettingsRow(
                 title = selectedNode?.name ?: "未添加节点",
                 subtitle = if (uptime != null) "$status · $uptime" else status,
-                leadingIcon = Icons.Rounded.Dns,
-                leadingTint = Color(0xFF7656C8),
                 titleFontWeight = FontWeight.SemiBold,
                 showDivider = true,
                 rightContent = {
@@ -257,13 +250,11 @@ fun HomeScreen(
                 },
                 value = mode.homeLabel,
                 valueColor = homeAccent,
-                leadingIcon = Icons.AutoMirrored.Rounded.AltRoute,
                 chevron = true,
                 onClick = { showMode = true },
             )
             SettingsRow(
                 title = "连通性测试",
-                leadingIcon = Icons.Rounded.NetworkCheck,
                 subtitle = when {
                     testing.isNotEmpty() -> "测速中 · 剩 ${testing.size}"
                     sessionActive -> "↑ ${formatBytes(state.stats.upRate)}/s · ↓ ${formatBytes(state.stats.downRate)}/s"
@@ -474,7 +465,6 @@ fun HomeScreen(
                 SettingsRow(
                     title = "暂无策略组",
                     subtitle = "订阅带策略组时在此选择各组出口",
-                    leadingIcon = Icons.Rounded.Layers,
                     chevron = true,
                     showDivider = false,
                     onClick = { showGroups = true },
@@ -484,7 +474,6 @@ fun HomeScreen(
                     SettingsRow(
                         title = group.name,
                         value = cfg.groupSelections[group.name] ?: "自动",
-                        leadingIcon = Icons.Rounded.Layers,
                         chevron = true,
                         showDivider = index != cfg.proxyGroups.lastIndex,
                         onClick = { showGroups = true },
@@ -575,7 +564,6 @@ fun HomeScreen(
                 SettingsRow(
                     title = source.displayName,
                     subtitle = statusText,
-                    leadingIcon = Icons.Rounded.CloudDone,
                     chevron = true,
                     showDivider = index != sources.lastIndex,
                     onClick = { sourceId = source.id },

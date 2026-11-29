@@ -31,7 +31,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Android
@@ -210,52 +209,48 @@ fun ModulesScreen(
         }.getOrDefault(0)
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(NamuColors.Bg),
-    ) {
-        // 大标题折叠：滚动 40dp 内把栏内居中标题淡入，首屏保持 iOS 式左对齐大标题。
-        val collapsePx = with(androidx.compose.ui.platform.LocalDensity.current) { 40.dp.toPx() }
-        val collapse = (scrollState.value / collapsePx).coerceIn(0f, 1f)
-        ModuleTopBar(
-            syncing = syncing,
-            syncEnabled = !syncing && enabled > 0,
-            onBack = onBack,
-            collapse = collapse,
-            onImport = { importSource = it },
-            onSync = {
-                syncing = true
-                scope.launch {
-                    try {
-                        // 3.8.9：模块页只同步模块；规则集同步归规则集页自己的入口。
-                        val result = Actions.syncModules()
-                        val errors = result.errors
-                        messages.show(if (errors.isEmpty()) {
-                            "已同步 ${result.updated} 个模块"
-                        } else {
-                            "同步 ${result.updated} 个，失败 ${errors.size} 个：${errors.first()}"
-                        })
-                    } catch (e: Exception) {
-                        messages.show(e.message ?: "同步模块失败")
-                    } finally {
-                        syncing = false
+    MainPageChrome(
+        title = "模块",
+        leading = onBack?.let { back ->
+            {
+                androidx.compose.material3.IconButton(onClick = back) {
+                    NamuIcon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
+                }
+            }
+        },
+        trailing = {
+            ModuleTopBarActions(
+                syncing = syncing,
+                syncEnabled = !syncing && enabled > 0,
+                onImport = { importSource = it },
+                onSync = {
+                    syncing = true
+                    scope.launch {
+                        try {
+                            // 3.8.9：模块页只同步模块；规则集同步归规则集页自己的入口。
+                            val result = Actions.syncModules()
+                            val errors = result.errors
+                            messages.show(if (errors.isEmpty()) {
+                                "已同步 ${result.updated} 个模块"
+                            } else {
+                                "同步 ${result.updated} 个，失败 ${errors.size} 个：${errors.first()}"
+                            })
+                        } catch (e: Exception) {
+                            messages.show(e.message ?: "同步模块失败")
+                        } finally {
+                            syncing = false
+                        }
                     }
-                }
-            },
-        )
-        Column(
-            Modifier
-                .fillMaxSize()
-                .onGloballyPositioned {
-                    viewportTop = it.positionInRoot().y
-                    viewportBottom = viewportTop + it.size.height
-                }
-                .verticalScroll(scrollState),
-        ) {
-            // 首屏大标题左对齐，右侧「…」在顶部栏；滚动后折叠成栏内居中标题。
-            LargeTitle("模块")
-            ModuleSectionHeader(
+                },
+            )
+        },
+        scrollState = scrollState,
+        onViewportPositioned = {
+            viewportTop = it.positionInRoot().y
+            viewportBottom = viewportTop + it.size.height
+        },
+    ) {
+        ModuleSectionHeader(
                 title = "已安装",
                 summary = "${entries.size} 个模块 · $enabled 个启用",
             )
@@ -406,7 +401,6 @@ fun ModulesScreen(
         }
 
         Spacer(Modifier.height(LocalDockClearance.current + 34.dp))
-        }
     }
 
     importSource?.let { source ->
@@ -422,14 +416,11 @@ fun ModulesScreen(
 }
 
 @Composable
-private fun ModuleTopBar(
+private fun ModuleTopBarActions(
     syncing: Boolean,
     syncEnabled: Boolean,
-    onBack: (() -> Unit)?,
     onImport: (ModuleImportSource) -> Unit,
     onSync: () -> Unit,
-    /** 大标题折叠进度：0=大标题在场（隐藏栏内标题），1=已滚过（居中标题完全显示）。 */
-    collapse: Float = 1f,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val open = menuExpanded && !syncing
@@ -439,80 +430,68 @@ private fun ModuleTopBar(
         animationSpec = spring(dampingRatio = NamuTokens.PressDamping, stiffness = NamuTokens.PressStiffness),
         label = "module-menu-icon",
     )
-    ShadowTopBar(
-        title = "模块",
-        collapse = collapse,
-        left = {
-            if (onBack != null) {
-                androidx.compose.material3.IconButton(onClick = onBack) {
-                    NamuIcon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
-                }
+    Box {
+        Box(
+            Modifier
+                .size(44.dp)
+                .menuPressMotion(interaction)
+                .clip(CircleShape)
+                .background(if (open) NamuColors.FillPressed else Color.Transparent)
+                .semantics { stateDescription = if (open) "已展开" else "已收起" }
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    enabled = !syncing,
+                    onClickLabel = "模块操作",
+                    role = Role.Button,
+                ) { menuExpanded = !menuExpanded },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (syncing) {
+                CircularProgressIndicator(
+                    Modifier.size(19.dp),
+                    strokeWidth = 2.dp,
+                    color = NamuColors.Blue,
+                )
+            } else {
+                Icon(
+                    Icons.Rounded.MoreHoriz,
+                    contentDescription = null,
+                    tint = if (open) NamuColors.Blue else NamuColors.TextMain,
+                    modifier = Modifier.size(22.dp).graphicsLayer { rotationZ = iconRotation },
+                )
             }
-        },
-    ) {
-        Box {
-            Box(
-                Modifier
-                    .size(44.dp)
-                    .menuPressMotion(interaction)
-                    .clip(CircleShape)
-                    .background(if (open) NamuColors.FillPressed else NamuColors.Card)
-                    .semantics { stateDescription = if (open) "已展开" else "已收起" }
-                    .clickable(
-                        interactionSource = interaction,
-                        indication = null,
-                        enabled = !syncing,
-                        onClickLabel = "模块操作",
-                        role = Role.Button,
-                    ) { menuExpanded = !menuExpanded },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (syncing) {
-                    CircularProgressIndicator(
-                        Modifier.size(19.dp),
-                        strokeWidth = 2.dp,
-                        color = NamuColors.Blue,
-                    )
-                } else {
-                    Icon(
-                        Icons.Rounded.MoreHoriz,
-                        contentDescription = null,
-                        tint = if (open) NamuColors.Blue else NamuColors.TextMain,
-                        modifier = Modifier.size(22.dp).graphicsLayer { rotationZ = iconRotation },
-                    )
-                }
-            }
-            FloatingMenu(
-                expanded = open,
-                onDismissRequest = { menuExpanded = false },
-                modifier = Modifier.width(220.dp),
-            ) {
-                ModuleImportSource.entries.forEach { source ->
-                    DropdownMenuItem(
-                        text = { Text(source.title, fontSize = 15.sp) },
-                        onClick = {
-                            menuExpanded = false
-                            onImport(source)
-                        },
-                    )
-                }
-                // 3.9.0：「状态预设」升级为「方案」，入口移到分流页顶部，本页不再保留。
-                RowDivider()
+        }
+        FloatingMenu(
+            expanded = open,
+            onDismissRequest = { menuExpanded = false },
+            modifier = Modifier.width(220.dp),
+        ) {
+            ModuleImportSource.entries.forEach { source ->
                 DropdownMenuItem(
-                    text = {
-                        Text(
-                            "同步全部已启用模块",
-                            fontSize = 15.sp,
-                            color = if (syncEnabled) NamuColors.TextMain else NamuColors.TextTertiary,
-                        )
-                    },
-                    enabled = syncEnabled,
+                    text = { Text(source.title, fontSize = 15.sp) },
                     onClick = {
                         menuExpanded = false
-                        onSync()
+                        onImport(source)
                     },
                 )
             }
+            // 3.9.0：「状态预设」升级为「方案」，入口移到分流页顶部，本页不再保留。
+            RowDivider()
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        "同步全部已启用模块",
+                        fontSize = 15.sp,
+                        color = if (syncEnabled) NamuColors.TextMain else NamuColors.TextTertiary,
+                    )
+                },
+                enabled = syncEnabled,
+                onClick = {
+                    menuExpanded = false
+                    onSync()
+                },
+            )
         }
     }
 }
