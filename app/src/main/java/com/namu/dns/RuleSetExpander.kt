@@ -509,6 +509,25 @@ internal object DnsRuleContent {
                 if (strip(bare.removePrefix("@@")).isNotEmpty()) n++
                 continue
             }
+            // Loon/Surge 规则行（DOMAIN-SUFFIX,xxx / DOMAIN-KEYWORD,xxx 等）：与内核
+            // add_line 同口径——域名类计数，IP-CIDR/URL-REGEX/GEOIP 等 DNS 层表达不了的跳过。
+            val comma = bare.indexOf(',')
+            if (comma > 0) {
+                val kind = bare.substring(0, comma).trim()
+                if (kind.isNotEmpty() && kind[0].isUpperCase() &&
+                    kind.all { it.isUpperCase() || it.isDigit() || it == '-' }
+                ) {
+                    val rest = bare.substring(comma + 1).trim()
+                    when (kind.uppercase()) {
+                        "DOMAIN" -> if (validHost(strip(rest.substringBefore(',').trim()))) n++
+                        "DOMAIN-SUFFIX" -> if (validHost(rest.substringBefore(',').trim().trimStart('.').lowercase())) n++
+                        "DOMAIN-KEYWORD" -> if (rest.isNotEmpty()) n++
+                        "DOMAIN-REGEX", "DOMAIN-WILDCARD" ->
+                            if (rest.isNotEmpty() && runCatching { Regex(rest) }.isSuccess) n++
+                    }
+                    continue
+                }
+            }
             val fields = bare.split(Regex("\\s+"))
             if (fields.size >= 2 && fields[0] in HOSTS_SINKS && validHost(strip(fields[1]))) {
                 n++

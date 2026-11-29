@@ -100,12 +100,16 @@ class PresetStoreTest {
     }
 
     @Test
-    fun appliedIdWinsAndDriftBecomesCustom() {
+    fun appliedIdSticksAcrossDrift() {
         val a = preset("A", "m1" to true)
         val b = preset("B", "m1" to true)
         // 有应用记录就只认这份，即使别的方案也匹配。
         assertEquals(b, PresetStore.activePreset(listOf(a, b), current("m1" to true), routing(), appliedId = b.id))
-        // 应用记录漂移（开关变了）→ 自定义，绝不跳到 A。
-        assertNull(PresetStore.activePreset(listOf(a, b), current("m1" to false), routing(), appliedId = b.id))
+        // 4.0.6：方案名 sticky——漂移（关了一个源）后仍显示该方案，不跳自定义、不跳别的方案；
+        // 但 drifted 标出「已修改」。
+        val shown = PresetStore.activePreset(listOf(a, b), current("m1" to false), routing(), appliedId = b.id)
+        assertEquals(b, shown)
+        assertTrue(PresetStore.drifted(b, current("m1" to false), routing()))
+        assertFalse(PresetStore.drifted(b, current("m1" to true), routing()))
     }
 }

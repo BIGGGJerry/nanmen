@@ -109,4 +109,21 @@ class RuleContentGuardTest {
         // 计数：||ads、@@allow、hosts、裸域名 = 4；正则/通配/纯关键词跳过。
         assertEquals(4, DnsRuleContent.count(text))
     }
+
+    @Test
+    fun `dns rule count accepts loon rule lines`() {
+        // 4.0.6：广告 MITM 补充表是 Loon 规则行格式，域名类计数、IP/URL 类跳过。
+        val text = """
+            # NAME: 广告拦截（MITM 补充）
+            DOMAIN-KEYWORD,-logging.nextmedia.com
+            DOMAIN-KEYWORD,adserv
+            DOMAIN-SUFFIX,.tracker.net
+            DOMAIN,exact.example.com
+            DOMAIN-SUFFIX,policy.example.com,REJECT
+            IP-CIDR,192.0.2.0/24,no-resolve
+            URL-REGEX,^https://example\.com/ads/
+        """.trimIndent()
+        // 2 KEYWORD + 2 SUFFIX + 1 DOMAIN = 5；IP-CIDR/URL-REGEX 不计。
+        assertEquals(5, DnsRuleContent.count(text))
+    }
 }

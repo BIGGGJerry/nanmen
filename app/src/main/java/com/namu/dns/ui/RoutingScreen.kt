@@ -88,6 +88,16 @@ fun RoutingScreen(
             PresetStore.activeId,
         )
     }
+    // 4.0.6：偏离已应用方案时在名字后加「·改」，方案名本身 sticky 不丢。
+    val presetDrifted = remember(cfg, global, presetRev) {
+        activePreset?.let {
+            PresetStore.drifted(
+                it,
+                PresetStore.snapshot(),
+                PresetStore.Routing(cfg.mode, cfg.dnsOnlyFullRoute, cfg.finalPolicy, global.localRulesEnabled),
+            )
+        } ?: false
+    }
 
     MainPageChrome(
         title = "配置",
@@ -104,7 +114,7 @@ fun RoutingScreen(
                     Icon(Icons.Rounded.AutoAwesome, null, tint = NamuColors.Blue, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        activePreset?.name ?: "自定义",
+                        (activePreset?.name ?: "自定义") + if (presetDrifted) " ·改" else "",
                         fontSize = 13.sp,
                         color = NamuColors.TextMain,
                         maxLines = 1,

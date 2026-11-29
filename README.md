@@ -1,13 +1,12 @@
-# 南门DNS 4.0.5 正式版（内核 1.16.9，versionCode 191）
+# 南门DNS 4.0.6 正式版（内核 1.17.0，versionCode 192）
 
-> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.5-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.5-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.5-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
 
-> 2026-11-29 4.0.5 正式版：「选择与去向不一致」同类陷阱收口（含 4.0.2 / 4.0.4 累积改动）。
-> ① 规则集导入提示随当前策略动态显示：选 REJECT 明示「将导入为 DNS 过滤源，拦截列表内全部域名/IP，直连/代理表请改选 DIRECT/PROXY」，选 DIRECT/PROXY 明示「生成分流引用行」，修复策略芯片残留 REJECT 把直连表误当 DNS 过滤源（会拦截国内域名）的问题。
-> ② MITM 依赖规则实时警示：URL-REGEX / USER-AGENT 在 MITM 未开启或证书未安装时，对话框追加「⚠ 添加后不会生效」，规则行副标题显示「需MITM / MITM未开」，不再静默不生效。
-> ③ 修复「配置方案自动切换」：分流页方案徽标原靠结构匹配 `firstOrNull` 认定，状态漂移会跳到另一份方案；改为只认最近实际应用的方案 id（落盘 `preset-active.txt`），仍匹配才显示、漂移即「自定义」，旧数据多方案歧义一律「自定义」。
-> ④ 累积 4.0.2 / 4.0.4：滑动删除（SwipeDelete）、顶栏/主题/配置页与节点编辑器细节打磨，内核新增 gRPC / HTTPUpgrade 传输，升级 nanmen_core-1.16.9。
-> 壳层 371 单测通过、lint 0 error、verifyKernel 通过；R8 审计 24 个 native 方法全原名、serializer 0 改名；双 ABI 16KB 对齐，签名不变可覆盖升级。
+> 2026-11-29 4.0.6 正式版：MITM 补充修复 + B 站慢根因 + 方案 sticky，内核升 1.17.0 重编双 ABI。
+> ① DNS 过滤源支持 Loon 规则行格式：内核 `add_line` 新增 `DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/DOMAIN-REGEX/DOMAIN-WILDCARD` 解析（IP/URL 类 DNS 层表达不了的跳过），修复 `ads-mitm.list` 这类 Loon 格式广告表被当 hosts 解析、整表载 0 条报「解析不出任何 DNS 规则」；壳层 `DnsRuleContent.count` 镜像同口径。
+> ② 修 B 站视频慢：`direct.txt` 域名集的前导点裸域名（`.biliapi.com` = 后缀匹配）被当规则集导入时，内核 `parse_text` 误推成 DOMAIN 精确匹配（带前导点永远匹配不上），导致 11 万直连域名静默失效、视频域名全走 FINAL 代理；改为前导点裸域名按 DOMAIN-SUFFIX 后缀匹配（与域名集同口径），老用户不用重导。直连表另补 `.bilivideo.cn`（B站 mcdn P2P，上游未收），双端同步。
+> ③ 方案徽标 sticky：应用某方案后一直显示它，关规则源/小改动在名字后加「·改」，不再动不动跳「自定义」；只有主动应用别的方案才换名。
+> 内核 host 386 单测、壳层 372 单测通过，lint 0 error、verifyKernel 通过；R8 审计 24 native 方法全原名；双 ABI 16KB 对齐，签名不变可覆盖升级。
 
 > 2026-11-29 4.0 正式版：iOS27 风格 UI 全量落地 + 三项内核/启动优化，正式包改走 release 变体。
 > ① 视觉层：GlassDock 收窄至 340×64，卡片圆角 24dp / 对话框 30dp，Success 色统一 0xFF34C759，设置页改彩色图标 + 分区标题（路由 / 重写与脚本 / 配置管理 / 诊断与恢复）。

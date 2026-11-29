@@ -339,10 +339,16 @@ fn parse_text(content: &str, b: &mut Builder) {
                 continue;
             }
             if !e.contains(',') {
-                // Clash 允许裸域名，按精确匹配处理。
                 if e.chars().any(|c| c.is_whitespace()) {
                     b.skipped += 1;
+                } else if e.len() > 1 && e.starts_with('.') {
+                    // 4.0.6：Loon/域名集的前导点后缀写法 `.example.com`（= 后缀匹配），
+                    // 不能当 Clash 裸域名精确匹配——带前导点的 DOMAIN 永远匹配不上
+                    // xxx.example.com，会让整张直连表（11 万域名）静默失效、全走 FINAL。
+                    // 与 parse_domain_list 同口径：去前导点按 DOMAIN-SUFFIX。
+                    b.push("DOMAIN-SUFFIX", e.trim_start_matches('.'), false);
                 } else {
+                    // Clash 裸域名（无前导点）按精确匹配处理。
                     b.push("DOMAIN", &e, false);
                 }
                 continue;
@@ -576,6 +582,20 @@ payload:
         );
         assert_eq!(r.rules[1].value, "google.com");
         assert_eq!(r.rules[2].value, "*.wild.io");
+    }
+
+    #[test]
+    fn leading_dot_bare_domain_is_suffix_in_ruleset() {
+        // 4.0.6：direct.txt 是域名集（`.example.com` 前导点 = 后缀匹配），若被当
+        // 规则集导入，前导点裸域名必须按后缀匹配，否则整张直连表静默失效、全走 FINAL。
+        let c = ".biliapi.com\n.bilivideo.com\nplain.example\n";
+        let r = load_from_text(c, false, "direct", 1);
+        let kinds: Vec<String> = r.rules.iter().map(|x| x.kind.clone()).collect();
+        assert_eq!(kinds, vec!["DOMAIN-SUFFIX", "DOMAIN-SUFFIX", "DOMAIN"]);
+        assert_eq!(r.rules[0].value, "biliapi.com");
+        assert_eq!(r.rules[1].value, "bilivideo.com");
+        // 无前导点的 Clash 裸域名仍是精确匹配，语义不变。
+        assert_eq!(r.rules[2].value, "plain.example");
     }
 
     #[test]

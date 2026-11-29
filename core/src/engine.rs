@@ -409,6 +409,83 @@ impl FilterEngine {
             self.add_allow(rest, &meta);
             return;
         }
+        // Loon/Surge 规则行格式（DOMAIN-SUFFIX,xxx / DOMAIN-KEYWORD,xxx 等）：
+        // DNS 过滤源文件也可能是这种格式（如广告 MITM 补充表），与分流引擎同一套
+        // 类型口径。域名类进拦截集；IP-CIDR/URL-REGEX/GEOIP 等 DNS 层表达不了的跳过，
+        // 绝不能把整行当域名截断误杀。
+        if let Some(comma) = line.find(',') {
+            let kind = line[..comma].trim();
+            if !kind.is_empty()
+                && kind.as_bytes()[0].is_ascii_uppercase()
+                && kind
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+            {
+                let rest = line[comma + 1..].trim();
+                match kind.to_ascii_uppercase().as_str() {
+                    "DOMAIN" => {
+                        let d = normalize_domain(rest.split(',').next().unwrap_or("").trim());
+                        if valid_host(&d) {
+                            self.block_exact(&d, meta);
+                            self.lines += 1;
+                        } else {
+                            self.skip_invalid(&d);
+                        }
+                    }
+                    "DOMAIN-SUFFIX" => {
+                        let d = rest
+                            .split(',')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_start_matches('.')
+                            .to_ascii_lowercase();
+                        if valid_host(&d) {
+                            self.block_suffix(&d, meta);
+                            self.lines += 1;
+                        } else {
+                            self.skip_invalid(&d);
+                        }
+                    }
+                    "DOMAIN-KEYWORD" => {
+                        let kw = rest.to_ascii_lowercase();
+                        if !kw.is_empty() {
+                            self.keywords.push(kw);
+                            self.keyword_meta.push(meta);
+                            self.keywords_ac = once_cell::sync::OnceCell::new();
+                            self.lines += 1;
+                        }
+                    }
+                    "DOMAIN-REGEX" => match Regex::new(rest) {
+                        Ok(re) => {
+                            self.regexes.push(re);
+                            self.regex_meta.push(meta);
+                            self.lines += 1;
+                        }
+                        Err(_) => {
+                            self.skipped += 1;
+                            self.skipped_other += 1;
+                        }
+                    },
+                    "DOMAIN-WILDCARD" => match wildcard_regex(rest) {
+                        Ok(re) => {
+                            self.regexes.push(re);
+                            self.regex_meta.push(meta);
+                            self.lines += 1;
+                        }
+                        Err(_) => {
+                            self.skipped += 1;
+                            self.skipped_other += 1;
+                        }
+                    },
+                    _ => {
+                        self.skipped += 1;
+                        self.skipped_other += 1;
+                    }
+                }
+                return;
+            }
+        }
         // hosts 格式
         let mut parts = line.split_whitespace();
         if let (Some(first), Some(second)) = (parts.next(), parts.next()) {
@@ -2299,6 +2376,32 @@ mod tests {
         let mut f = FilterEngine::new();
         f.load_file(path.to_str().expect("utf8 path"));
         assert!(f.is_blocked("ads.bom.example"));
+    }
+
+    #[test]
+    fn loon_rule_line_dns_source_loads() {
+        // 4.0.6：DNS 过滤源文件也可能是 Loon 规则行格式（广告 MITM 补充表）。
+        // 域名类进拦截集；IP-CIDR/URL-REGEX 等 DNS 层表达不了的跳过，不能误杀。
+        let mut f = FilterEngine::new();
+        f.load_text(
+            "# NAME: 广告拦截（MITM 补充）\n\
+             DOMAIN-KEYWORD,-logging.nextmedia.com\n\
+             DOMAIN-KEYWORD,adserv\n\
+             DOMAIN-SUFFIX,.tracker.net\n\
+             DOMAIN,exact.example.com\n\
+             DOMAIN-SUFFIX,policy.example.com,REJECT\n\
+             IP-CIDR,192.0.2.0/24,no-resolve\n\
+             URL-REGEX,^https://example\\.com/ads/\n",
+        );
+        assert!(f.is_blocked("x-logging.nextmedia.com"));
+        assert!(f.is_blocked("cdn.adserv.io"));
+        assert!(f.is_blocked("a.tracker.net"));
+        assert!(f.is_blocked("exact.example.com"));
+        assert!(f.is_blocked("policy.example.com"));
+        assert!(!f.is_blocked("good.com"));
+        // IP-CIDR/URL-REGEX 不进 DNS 拦截集，也不要把整行当域名误杀。
+        assert!(!f.is_blocked("192.0.2.1"));
+        assert!(!f.is_blocked("example.com"));
     }
 
     #[test]
