@@ -1,6 +1,14 @@
-# 南门DNS 4.0 正式版（内核 1.16.8，versionCode 186）
+# 南门DNS 4.0.8 正式版（内核 1.17.2，versionCode 194）
 
-> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-source.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+>
+> **历史版本**：[4.0.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.7) · [4.0.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-11-30 4.0.8 正式版：DNS 同组多上游改为并发竞速，首个可用响应即返回，避免 DoH / DoT 串行失败时最坏等待约 14 秒；主备优先级不变，单上游保持原路径。VMess 响应头及写入失败日志补充「节点 -> 域名:端口」。诊断中的分流规则数改报规则集展开后的真实条数，未配置旧订阅入口时不再误报规则文件不存在。配套规则库已补充微信支付、支付宝相关直连域名，更新规则源即可生效。
+
+> 验证：内核 387 项测试、壳层 373 项单测通过；lint 0 error、0 warning；双 ABI 16KB 对齐，24 个 native 方法与源码声明一致，签名与上一版一致，可覆盖安装。
+
+# 南门DNS 4.0 正式版（内核 1.16.8，versionCode 186）
 
 > 2026-11-29 4.0 正式版：iOS27 风格 UI 全量落地 + 三项内核/启动优化，正式包改走 release 变体。
 > ① 视觉层：GlassDock 收窄至 340×64，卡片圆角 24dp / 对话框 30dp，Success 色统一 0xFF34C759，设置页改彩色图标 + 分区标题（路由 / 重写与脚本 / 配置管理 / 诊断与恢复）。
