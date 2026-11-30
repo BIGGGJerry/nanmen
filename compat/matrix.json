@@ -59,7 +59,7 @@
         "N03"
       ],
       "tests": [
-        "compat_fixtures::ssr_and_wireguard_are_diagnosed"
+        "compat_fixtures::ssr_is_diagnosed_and_wireguard_is_imported"
       ],
       "assertion": "parse",
       "runtime_verified": false,
@@ -325,21 +325,21 @@
         "loon": "yes",
         "shadowrocket": "yes"
       },
-      "current": "协议未实现；导入时输出逐项诊断",
-      "status": "unsupported",
-      "evidence": "core/src/subscribe.rs::parse_uri_list",
+      "current": "wireguard:// / Clash / Loon 节点导入；内核自写 Noise_IKpsk2 握手 + smoltcp TCP 隧道（4.1.2 按内核 noise.c 修正 KDF；UDP 不转发）",
+      "status": "supported",
+      "evidence": "core/src/proto/wireguard.rs::kdf / wg_tunnel.rs / subscribe.rs::parse_wireguard",
       "fixtures": [
         "N13"
       ],
       "tests": [
-        "compat_fixtures::ssr_and_wireguard_are_diagnosed"
+        "compat_fixtures::ssr_is_diagnosed_and_wireguard_is_imported"
       ],
       "assertion": "parse",
       "runtime_verified": false,
       "blockers": [
-        "protocol_not_implemented"
+        "no_real_proxy"
       ],
-      "note": "M1：不再静默丢弃，计为 unsupported_protocol"
+      "note": "KDF 已对照内核 noise.c 已知答案向量；未在真实 WireGuard 服务端上跑过"
     },
     {
       "id": "NODE-ANYTLS",

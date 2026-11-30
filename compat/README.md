@@ -43,7 +43,7 @@ cd ..
 
 ## 已知基线缺陷
 
-1. `ssr://`、`wireguard://`、`anytls://` 等未识别 scheme 静默丢弃，不进入 `unsupported` 计数。
+1. （已过期）`ssr://`、`wireguard://`、`anytls://` 等曾静默丢弃；现 `ssr://` 输出逐项诊断（N03），`wireguard://`（N13）与 `anytls://` 可导入。
 2. AdBlock `|exact.example.net|` 单竖线精确域名没有解析；`fixtures/rulesets/ads.txt` 当前只得到 2 条 block。
 3. Loon `.conf`、Shadowrocket `.conf` 不能导入，`parse_subscription` 返回空。
 4. `.sgmodule` 的 `[Body Rewrite]`、`[Script]`、`[Host]` 被计入 `ignored`。

@@ -46,6 +46,8 @@ x509-parser = "0.16"
 flate2 = "1"
 httparse = "1"
 h2 = "0.4"
+# Snell 的 v1-v3 用 argon2id 派生会话密钥（与 SS 的 HKDF-SHA1 不同）。
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 http = "1"
 bytes = "1"
 rquickjs = { version = "0.12.2", features = ["classes", "properties", "array-buffer"] }

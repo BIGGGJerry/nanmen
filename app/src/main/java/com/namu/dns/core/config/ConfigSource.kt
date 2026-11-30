@@ -945,6 +945,8 @@ private fun parseLoonNode(
         "hysteria2", "hy2" -> "hysteria2"
         "tuic" -> "tuic"
         "anytls" -> "anytls"
+        "wireguard", "wg" -> "wireguard"
+        "snell" -> "snell"
         "socks5", "socks" -> "socks5"
         "http", "https" -> "http"
         else -> {
@@ -1094,6 +1096,61 @@ private fun parseLoonNode(
                 password = password, sni = opts["sni"] ?: opts["servername"],
                 insecure = opts["allowinsecure"] == "1" || opts["skip-cert-verify"] == "true",
                 tls = true,
+            )
+        }
+        "snell" -> {
+            // [Proxy] 行形如：名字 = snell, 服务器, 端口, psk=..., version=3
+            val psk = opts["psk"] ?: parts.getOrNull(3)?.takeIf { it.isNotBlank() && !it.contains('=') }
+            if (psk.isNullOrBlank()) {
+                issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "Snell 缺少 psk，已跳过 $name")
+                return null
+            }
+            // 缺省 1：与内核 parse_snell 和 mihomo 参考实现保持一致
+            val ver = (opts["version"] ?: "1").trim()
+            if (ver !in setOf("1", "2", "3")) {
+                issues += ConfigIssue(
+                    ConfigIssueLevel.WARNING,
+                    "[Proxy] line $line",
+                    "Snell v$ver 使用固定帧记录层，本机仅支持 v1/v2/v3，已跳过 $name",
+                )
+                return null
+            }
+            if (opts["obfs"].orEmpty().isNotBlank()) {
+                issues += ConfigIssue(ConfigIssueLevel.WARNING, "[Proxy] line $line", "Snell obfs 未实现，已跳过 $name")
+                return null
+            }
+            NodeInfo(
+                name = name, type = "snell", server = server, port = port,
+                // 版本寄存在 method 槽位（Snell 没有真实加密方法名）
+                method = ver, password = psk.trim(),
+                tls = false, udp = false,
+            )
+        }
+        "wireguard" -> {
+            val privateKey = parts.getOrNull(3)?.takeIf { it.isNotBlank() && !it.contains('=') }
+                ?: opts["private-key"] ?: opts["privatekey"]
+            val publicKey = opts["public-key"] ?: opts["publickey"] ?: opts["peer-public-key"]
+            val address = opts["ip"] ?: opts["address"] ?: opts["local-address"]
+            if (privateKey.isNullOrBlank() || publicKey.isNullOrBlank() || address.isNullOrBlank()) {
+                issues += ConfigIssue(
+                    ConfigIssueLevel.WARNING,
+                    "[Proxy] line $line",
+                    "WireGuard 缺少 private-key/public-key/ip，已跳过 $name",
+                )
+                return null
+            }
+            NodeInfo(
+                name = name, type = "wireguard", server = server, port = port,
+                password = privateKey.trim(),
+                realityPublicKey = publicKey.trim(),
+                wsHost = address.trim(),
+                presharedKey = (opts["pre-shared-key"] ?: opts["preshared-key"])?.takeIf { it.isNotBlank() },
+                // allowed-ips 必须带过去：丢了内核会按「全量走隧道」处理，
+                // 只放行内网段的服务端会把其余流量全部吞掉（内核 connect 按它分流直连）。
+                allowedIps = (opts["allowed-ips"] ?: opts["allowed_ips"] ?: opts["allowedips"])?.takeIf { it.isNotBlank() },
+                // MTU 只接受 576..1500：越界值写进配置会让内核反序列化失败
+                mtu = opts["mtu"]?.toIntOrNull()?.takeIf { it in 576..1500 },
+                tls = false, udp = false,
             )
         }
         "vmess" -> {

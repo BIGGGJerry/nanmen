@@ -201,16 +201,16 @@
       "id": "N13",
       "category": "node",
       "fixture": "nodes/wireguard.txt",
-      "input": "WireGuard URI",
+      "input": "WireGuard URI（有效长度的演示密钥）",
       "expected": {
-        "import": "unsupported",
+        "import": "supported",
         "matched_rule": null,
         "outbound": "n/a",
         "script_output": null,
-        "nodes": 0,
-        "unsupported_count": 1,
-        "note": "M1 已输出逐项诊断（unsupported_protocol），不再静默丢弃",
-        "status": "unsupported"
+        "nodes": 1,
+        "unsupported_count": 0,
+        "note": "4.1.1 起导入 wireguard://；4.1.2 修正握手 KDF（内核 HKDF），运行时待真机验证",
+        "status": "supported"
       }
     },
     {

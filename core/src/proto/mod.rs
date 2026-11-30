@@ -1,8 +1,10 @@
 pub mod anytls;
 pub mod grpc;
+pub mod h2;
 pub mod httpupgrade;
 pub mod hysteria2;
 pub mod reality;
+pub mod snell;
 pub mod socks;
 pub mod ss;
 pub mod trojan;
@@ -10,4 +12,6 @@ pub mod tuic;
 pub mod vision;
 pub mod vless;
 pub mod vmess;
+pub mod wg_tunnel;
+pub mod wireguard;
 pub mod ws;

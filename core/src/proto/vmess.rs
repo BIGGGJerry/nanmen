@@ -366,7 +366,10 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
     let use_tls = node.tls.unwrap_or(false);
     let transport = node.transport_kind();
 
-    // VMess 的 gRPC 也走 h2：必须自己完成 TLS 握手，不能沿用 use_tls=false 的裸 TCP。
+    // VMess 的 gRPC / h2 都跑在 h2 上：必须自己完成 TLS 握手，不能沿用裸 TCP。
+    if transport == "h2" {
+        return crate::proto::h2::connect(node).await;
+    }
     if transport == "grpc" {
         return crate::proto::grpc::connect(node).await;
     }

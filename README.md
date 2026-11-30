@@ -1,6 +1,30 @@
+# 南门DNS 4.1.2 正式版（内核 1.17.6，versionCode 198）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+>
+> **历史版本**：[4.0.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.8) · [4.0.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.7) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-11-30 4.1.2 正式版：修复 4.1.1 的 WireGuard 阻断缺陷与发布流程问题。
+> ① WireGuard 握手 KDF 不符合规范（`proto/wireguard.rs::kdf`）：原实现把 prk 直接当新链密钥、后续 HMAC 仍以旧链密钥为 key，与内核 noise.c 的 HKDF 不一致，任何真实服务端都解不开 encrypted_static，表现为 5 秒「握手超时」。改为 RFC 5869 HKDF（prk = HMAC(ck, 输入)，T1 = HMAC(prk, 0x1) 作新 ck，Ti = HMAC(prk, T(i-1) || i)），并加入按内核实现独立算出的已知答案向量；包内原「responder」测试复用同一个 kdf，自洽但抓不到此错，现改为独立展开。
+> ② WireGuard 隧道（`proto/wg_tunnel.rs`）：socket 发送缓冲满时不再直接拆连接，未写入的尾部留到 ACK 腾出空间后再送（旧实现上传超过 64KiB 几乎必断）；背压信号量改在块被隧道吃下时归还（旧实现在下行路径归还，纯上传 64 块后写端永久挂起）；rekey 等待期间到达的下行数据包回灌接收队列而不是丢弃；忽略上一次握手的迟到响应。
+> ③ 发布流程：`scripts/m0_validate.py` 不再写死 versionName 2.6.4 / fixtures 48，源码哈希改用 `kernel_inputs.py` 同算法，新增节点样本孤儿校验——此前在 4.0.1+ 包里永远 exit 1，连带 `m0_clean_build.sh` 开头即中止；`core/tests/compat_fixtures.rs` 的过期断言（WireGuard 不支持）改为导入断言，兼容矩阵 N13 / NODE-WG 同步为 supported（runtime_verified: false）。
+> ④ Loon `[Proxy]` WireGuard 节点补齐 `allowed-ips`（此前被丢弃，内核会按全量走隧道处理）；README 补 4.0.9–4.1.1 变更记录；`docs/M4_PROTOCOL_CAPABILITY_MATRIX.md` 登记 Snell / WireGuard / h2 传输。
+> ⑤ 内核升级为 nanmen_core-1.17.6。Rust 测试 510/510 通过（4.1.1 为 509/510），壳层单测 373/373，lint 0 错误 0 警告。WireGuard 握手仅完成协议层已知答案与环回验证，未在真实服务端上跑过，待真机验证。
+
+> 验证：Rust 测试 510 项、壳层 373 项单测通过；lint 0 error、0 warning；`verifyKernel` 通过，双 ABI 16KB 对齐；签名与上一版一致，可覆盖安装。`scripts/m0_validate.py` 在本包内 errors: []。
+
+# 南门DNS 4.1.1 正式版（内核 1.17.5，versionCode 197）
+
+> 2026-11-30 4.1.1（含 4.0.9–4.1.0 中间构建，均未单独发布）：新增三种协议/传输。
+> ① Snell v1/v2/v3 出站：argon2id(m=8KiB,t=3,p=1) 派生与 mihomo 一致并带独立参考向量；v1 ChaCha20-Poly1305、v2/v3 AES-128-GCM；v4–v6 与 obfs 在导入期拒绝；`snell://` 与 Clash / Loon `[Proxy]` 节点可导入，版本存 method 槽位。
+> ② WireGuard 出站：自写 Noise_IKpsk2 握手（HMAC-BLAKE2s、TAI64N、64 位滑动重放窗口）+ smoltcp 用户态 TCP 隧道，每节点一条隧道、一个 UDP socket、120s rekey、25s 保活；`allowed-ips` 之外直连；MTU 576–1500；`wireguard://`、Clash、Loon 节点与节点编辑器支持；UDP 不转发。握手 KDF 在 4.1.2 修正，4.1.1 的 WireGuard 实际不可用。
+> ③ HTTP/2（h2）传输：VMess/VLESS/Trojan 可走 TLS + h2（每条 TCP 流独立握手、单 PUT 请求），h2c 导入期拒绝，Reality + h2 拒绝。
+> ④ gRPC 传输修复：4.0.5–4.0.8 的 gRPC 用两条独立 duplex，下行管道无人读导致 BrokenPipe、65535 字节后卡死，即已发布的 4.0.x gRPC 节点实际不通；改为单 duplex split 并补 release_capacity。
+> ⑤ 内核升级为 nanmen_core-1.17.5。
+
 # 南门DNS 4.0.8 正式版（内核 1.17.2，versionCode 194）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
 >
 > **历史版本**：[4.0.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.7) · [4.0.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 

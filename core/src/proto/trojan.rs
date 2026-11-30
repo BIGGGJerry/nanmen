@@ -21,6 +21,13 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
     let transport = node.transport_kind();
 
     // Trojan gRPC：自带 TLS(h2)，独立成路，避免和下面的 h1 TLS 路径打架。
+    // h2 与 gRPC 同属「自带 TLS + ALPN=h2」，不能走下面的裸流升级路径。
+    if transport == "h2" {
+        if node.reality_public_key.is_some() {
+            return Err(io_err("REALITY 暂不支持 h2 传输"));
+        }
+        return crate::proto::h2::connect(node).await;
+    }
     if transport == "grpc" {
         if node.reality_public_key.is_some() {
             return Err(io_err("Trojan REALITY 暂不支持 gRPC 传输"));

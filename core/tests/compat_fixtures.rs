@@ -72,17 +72,23 @@ fn vmess_and_hysteria2_are_imported() {
 }
 
 #[test]
-fn ssr_and_wireguard_are_diagnosed() {
+fn ssr_is_diagnosed_and_wireguard_is_imported() {
     let ssr = parse("nodes/ssr.txt");
     assert_eq!(nodes(&ssr), 0);
     assert_eq!(unsupported(&ssr), 1);
     assert_eq!(diag_count(&ssr, "unsupported_protocol"), 1);
     assert_eq!(diagnostics(&ssr)[0]["category"], "unsupported_protocol");
     assert!(!warnings(&ssr).is_empty());
+    // 4.1.1 起 WireGuard 可导入（基线 cases.json N13 已同步改为 supported）。
     let wg = parse("nodes/wireguard.txt");
-    assert_eq!(nodes(&wg), 0);
-    assert_eq!(unsupported(&wg), 1);
-    assert_eq!(diag_count(&wg, "unsupported_protocol"), 1);
+    assert_eq!(nodes(&wg), 1, "wireguard:// 必须被导入");
+    assert_eq!(unsupported(&wg), 0);
+    assert_eq!(wg["nodes"][0]["type"], "wireguard");
+    assert_eq!(wg["nodes"][0]["server"], "wg.example.com");
+    assert_eq!(wg["nodes"][0]["mtu"], 1280);
+    assert_eq!(wg["nodes"][0]["udp"], false, "IP 隧道只跑 TCP，UDP 显式关闭");
+    assert!(wg["nodes"][0]["preshared_key"].is_string());
+    assert_eq!(wg["nodes"][0]["allowed_ips"], "0.0.0.0/0");
 }
 
 #[test]

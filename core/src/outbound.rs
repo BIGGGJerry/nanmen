@@ -286,7 +286,10 @@ async fn proxy(node: &Node, target: Target) -> io::Result<BoxStream> {
             "anytls" => crate::proto::anytls::connect(node, target).await,
             "hysteria2" => crate::proto::hysteria2::connect(node, target).await,
             "tuic" => crate::proto::tuic::connect(node, target).await,
+            // WireGuard 是 IP 隧道：这里在隧道上跑用户态 TCP，对外仍是普通流。
+            "wireguard" | "wg" => crate::proto::wireguard::connect(node, target).await,
             "socks5" => crate::proto::socks::connect_socks5(node, target).await,
+            "snell" => crate::proto::snell::connect(node, target).await,
             "http" => crate::proto::socks::connect_http(node, target).await,
             other => Err(io_err(format!("不支持的节点类型: {}", other))),
         }

@@ -46,6 +46,8 @@ fun AddNodeDialog(onDismiss: () -> Unit, onDone: (NodeInfo) -> Unit) {
     var wsHost by remember { mutableStateOf("") }
     var tls by remember { mutableStateOf(true) }
     var insecure by remember { mutableStateOf(false) }
+    var psk by remember { mutableStateOf("") }
+    var mtu by remember { mutableStateOf("") }
     var group by remember { mutableStateOf("手动") }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -58,6 +60,7 @@ fun AddNodeDialog(onDismiss: () -> Unit, onDone: (NodeInfo) -> Unit) {
         "hysteria2" to "Hy2",
         "tuic" to "TUIC",
         "anytls" to "AnyTLS",
+        "wireguard" to "WG",
     )
     val valid = server.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535 &&
         when (type) {
@@ -67,6 +70,8 @@ fun AddNodeDialog(onDismiss: () -> Unit, onDone: (NodeInfo) -> Unit) {
             "hysteria2" -> password.isNotBlank() && (obfs.isBlank() || obfsPassword.isNotBlank())
             "tuic" -> uuid.isNotBlank() && password.isNotBlank()
             "anytls" -> password.isNotBlank()
+            // WireGuard 三件套缺一不可：私钥、对端公钥、本地隧道地址。
+            "wireguard" -> password.isNotBlank() && realityPublicKey.isNotBlank() && wsHost.isNotBlank()
             else -> true
         } && (realityPublicKey.isBlank() || wsPath.isBlank()) &&
         (flow.isBlank() || flow.trim() == "xtls-rprx-vision")
@@ -91,46 +96,55 @@ fun AddNodeDialog(onDismiss: () -> Unit, onDone: (NodeInfo) -> Unit) {
                     method = if (type == "ss") method.trim().ifBlank { "aes-128-gcm" }
                     else if (type == "vmess") method.trim().ifBlank { "auto" }
                     else if (type == "hysteria2" && obfs.isNotBlank()) obfs else null,
-                    password = if (type == "ss" || type == "trojan" || type == "socks5" || type == "hysteria2" || type == "tuic" || type == "anytls") password.trim() else null,
+                    password = if (type == "ss" || type == "trojan" || type == "socks5" || type == "hysteria2" || type == "tuic" || type == "anytls" || type == "wireguard") password.trim() else null,
                     uuid = if (type == "vless" || type == "vmess" || type == "socks5" || type == "tuic") uuid.trim().ifBlank { null } else null,
                     sni = sni.trim().ifBlank { null },
                     insecure = insecure,
-                    tls = if (type == "hysteria2" || type == "tuic" || type == "anytls") true
+                    tls = if (type == "wireguard") false
+                    else if (type == "hysteria2" || type == "tuic" || type == "anytls") true
                     else if (realityPublicKey.isNotBlank()) true else tls,
                     wsPath = wsPath.trim().ifBlank { null },
                     wsHost = wsHost.trim().ifBlank { null },
                     flow = if (type == "vless") flow.trim().ifBlank { null }
                     else if (type == "hysteria2" && obfs.isNotBlank()) obfsPassword.trim().ifBlank { null } else null,
-                    realityPublicKey = if (type == "vless" || type == "trojan") realityPublicKey.trim().ifBlank { null } else null,
+                    realityPublicKey = if (type == "vless" || type == "trojan" || type == "wireguard") realityPublicKey.trim().ifBlank { null } else null,
                     realityShortId = if (type == "vless" || type == "trojan") realityShortId.trim().ifBlank { null } else null,
                     clientFingerprint = if (type == "vless" || type == "trojan") fingerprint.trim().ifBlank { null } else null,
+                    mtu = if (type == "wireguard") mtu.trim().toIntOrNull() else null,
+                    presharedKey = if (type == "wireguard") psk.trim().ifBlank { null } else null,
                     group = group.trim().ifBlank { "手动" },
                 ),
             )
         },
     ) {
         Text("协议", fontSize = 12.sp, color = NamuColors.TextSub)
-        Row(
+        // 9 个协议一行放不下：按 5 个一行折行，末行用等宽占位补齐保持网格对齐。
+        Column(
             Modifier.fillMaxWidth().padding(vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            protocols.forEach { (key, label) ->
-                Column(
-                    Modifier.weight(1f)
-                        .background(
-                            if (type == key) NamuColors.Brand.copy(alpha = 0.10f) else NamuColors.Fill,
-                            RoundedCornerShape(NamuTokens.RadiusControl),
-                        )
-                        .clickable { type = key; error = null }
-                        .padding(vertical = 11.dp),
-                    horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        label,
-                        fontSize = 12.sp,
-                        fontWeight = if (type == key) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (type == key) NamuColors.Brand else NamuColors.TextSub,
-                    )
+            protocols.chunked(5).forEach { rowItems ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    rowItems.forEach { (key, label) ->
+                        Column(
+                            Modifier.weight(1f)
+                                .background(
+                                    if (type == key) NamuColors.Brand.copy(alpha = 0.10f) else NamuColors.Fill,
+                                    RoundedCornerShape(NamuTokens.RadiusControl),
+                                )
+                                .clickable { type = key; error = null }
+                                .padding(vertical = 11.dp),
+                            horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 12.sp,
+                                fontWeight = if (type == key) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (type == key) NamuColors.Brand else NamuColors.TextSub,
+                            )
+                        }
+                    }
+                    repeat(5 - rowItems.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
@@ -219,6 +233,18 @@ fun AddNodeDialog(onDismiss: () -> Unit, onDone: (NodeInfo) -> Unit) {
                 NamuTextField(wsHost, { wsHost = it }, "WS Host（可空）", singleLine = true)
                 ToggleLine("TLS", tls) { tls = it }
                 ToggleLine("允许不安全证书", insecure) { insecure = it }
+            }
+            "wireguard" -> {
+                NamuTextField(password, { password = it; error = null }, "本机私钥（base64）", singleLine = true)
+                NamuTextField(realityPublicKey, { realityPublicKey = it; error = null }, "对端公钥（base64）", singleLine = true)
+                NamuTextField(wsHost, { wsHost = it; error = null }, "本机隧道地址，如 10.7.0.2/32", singleLine = true)
+                NamuTextField(psk, { psk = it; error = null }, "预共享密钥（可空）", singleLine = true)
+                NamuTextField(mtu, { mtu = it }, "MTU（可空，默认 1420）", singleLine = true)
+                Text(
+                    "IP 层隧道：TCP 走用户态协议栈，UDP 暂不转发（udp:false）。",
+                    fontSize = 11.sp,
+                    color = NamuColors.TextSub,
+                )
             }
             "socks5" -> {
                 NamuTextField(uuid, { uuid = it }, "用户名（可空）", singleLine = true)

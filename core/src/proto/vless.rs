@@ -21,6 +21,13 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
 
     // gRPC 自带 TLS + h2，必须最先分流：它不能复用下面的裸流升级路径
     // （h2 需要 ALPN 协商，普通 tls_connect 谈的是 h1）。
+    // h2 与 gRPC 同属「自带 TLS + ALPN=h2」，不能走下面的裸流升级路径。
+    if transport == "h2" {
+        if node.reality_public_key.is_some() {
+            return Err(io_err("REALITY 暂不支持 h2 传输"));
+        }
+        return crate::proto::h2::connect(node).await;
+    }
     if transport == "grpc" {
         if node.reality_public_key.is_some() {
             return Err(io_err("VLESS REALITY 暂不支持 gRPC 传输"));

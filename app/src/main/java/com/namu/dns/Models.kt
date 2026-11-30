@@ -45,6 +45,12 @@ data class NodeInfo(
     val grpcServiceName: String? = null,
     /** gRPC multiMode：false=tun（单流），true=tun-multi。 */
     val grpcMultiMode: Boolean? = null,
+    /** WireGuard 的 MTU；空则内核按 1420。 */
+    val mtu: Int? = null,
+    /** WireGuard 预共享密钥（base64/hex）。 */
+    val presharedKey: String? = null,
+    /** WireGuard 的 AllowedIPs，仅回显与诊断用。 */
+    val allowedIps: String? = null,
 ) {
     private fun enc(s: String): String =
         java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
@@ -80,6 +86,11 @@ data class NodeInfo(
                         grpcServiceName?.takeIf { it.isNotBlank() }?.let { q.add("serviceName=${enc(it)}") }
                         if (grpcMultiMode == true) q.add("mode=multi")
                     }
+                    "h2", "http2" -> {
+                        q.add("type=h2")
+                        wsPath?.takeIf { it.isNotBlank() }?.let { q.add("path=${enc(it)}") }
+                        wsHost?.takeIf { it.isNotBlank() }?.let { q.add("host=${enc(it)}") }
+                    }
                     "httpupgrade" -> {
                         q.add("type=httpupgrade")
                         wsPath?.takeIf { it.isNotBlank() }?.let { q.add("path=${enc(it)}") }
@@ -106,6 +117,11 @@ data class NodeInfo(
                         append("&type=grpc")
                         grpcServiceName?.takeIf { it.isNotBlank() }?.let { append("&serviceName=${enc(it)}") }
                         if (grpcMultiMode == true) append("&mode=multi")
+                    }
+                    "h2", "http2" -> {
+                        append("&type=h2")
+                        wsPath?.takeIf { it.isNotBlank() }?.let { append("&path=${enc(it)}") }
+                        wsHost?.takeIf { it.isNotBlank() }?.let { append("&host=${enc(it)}") }
                     }
                     "httpupgrade" -> {
                         append("&type=httpupgrade")
@@ -144,6 +160,10 @@ data class NodeInfo(
                         "grpc" -> {
                             put("path", grpcServiceName ?: "")
                             if (grpcMultiMode == true) put("mode", "multi")
+                        }
+                        "h2", "http2" -> {
+                            put("path", wsPath ?: "/")
+                            wsHost?.takeIf { it.isNotBlank() }?.let { put("host", it) }
                         }
                         "httpupgrade" -> {
                             put("path", wsPath ?: "/")
@@ -184,6 +204,13 @@ data class NodeInfo(
                 if (q.isNotEmpty()) append("?").append(q.joinToString("&"))
                 append("#$n")
             }
+            // Snell 无公开 URI 标准，沿用机场/客户端常见的 snell://<psk>@host:port?version=N
+            "snell" -> buildString {
+                append("snell://${enc(password ?: "")}@$hostPort")
+                // 缺省版本必须与内核一致取 1（参考实现默认 v1），否则 v1 节点会被当成 v3、加密算法选错
+                append("?version=").append(method?.takeIf { it.matches(Regex("^[1-6]$")) } ?: "1")
+                append("#$n")
+            }
             "socks5" -> {
                 val auth = if (!uuid.isNullOrBlank()) {
                     val u = enc(uuid!!)
@@ -191,6 +218,20 @@ data class NodeInfo(
                     "$u$pw@"
                 } else ""
                 "socks5://$auth$hostPort#$n"
+            }
+            // WireGuard 无统一 URI 标准，用 Loon / 常见客户端都认的
+            // wireguard://<私钥>@<host>:<port>?publickey=&address=&presharedkey=&mtu=
+            "wireguard", "wg" -> buildString {
+                append("wireguard://")
+                append(enc(password ?: ""))
+                append("@")
+                append(hostPort)
+                append("?publickey=").append(enc(realityPublicKey ?: ""))
+                append("&address=").append(enc(wsHost ?: ""))
+                presharedKey?.takeIf { it.isNotBlank() }?.let { append("&presharedkey=").append(enc(it)) }
+                mtu?.takeIf { it in 576..1500 }?.let { append("&mtu=").append(it) }
+                allowedIps?.takeIf { it.isNotBlank() }?.let { append("&allowedips=").append(enc(it)) }
+                append("#$n")
             }
             "http" -> {
                 val auth = if (!uuid.isNullOrBlank()) {
@@ -224,6 +265,10 @@ data class NodeInfo(
         transport?.let { put("transport", it) }
         grpcServiceName?.let { put("grpc_service_name", it) }
         grpcMultiMode?.let { put("grpc_multi_mode", it) }
+        // 越界 MTU 不写出去，避免内核侧整份配置解析失败
+        mtu?.takeIf { it in 576..1500 }?.let { put("mtu", it) }
+        presharedKey?.let { put("preshared_key", it) }
+        allowedIps?.let { put("allowed_ips", it) }
         if (group.isNotBlank()) put("group", group)
         udp?.let { put("udp", it) }
         put("nodeId", nodeId)
@@ -244,6 +289,8 @@ data class NodeInfo(
                 else -> "Hysteria2"
             }
             "tuic" -> "TUIC"
+            "wireguard", "wg" -> "WireGuard"
+            "snell" -> "Snell v${method?.takeIf { it.isNotBlank() } ?: "1"}"
             "http" -> if (tls) "HTTPS" else "HTTP"
             else -> type.uppercase()
         }
@@ -269,6 +316,9 @@ data class NodeInfo(
             transport = if (o.has("transport") && !o.isNull("transport")) o.optString("transport") else null,
             grpcServiceName = if (o.has("grpc_service_name") && !o.isNull("grpc_service_name")) o.optString("grpc_service_name") else null,
             grpcMultiMode = if (o.has("grpc_multi_mode") && !o.isNull("grpc_multi_mode")) o.optBoolean("grpc_multi_mode") else null,
+            mtu = if (o.has("mtu") && !o.isNull("mtu")) o.optInt("mtu").takeIf { it in 576..1500 } else null,
+            presharedKey = if (o.has("preshared_key") && !o.isNull("preshared_key")) o.optString("preshared_key") else null,
+            allowedIps = if (o.has("allowed_ips") && !o.isNull("allowed_ips")) o.optString("allowed_ips") else null,
             group = o.optString("group", ""),
             udp = if (o.has("udp") && !o.isNull("udp")) o.optBoolean("udp") else null,
             nodeId = o.optString("nodeId", "").trim(),

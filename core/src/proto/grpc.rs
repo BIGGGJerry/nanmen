@@ -116,15 +116,16 @@ async fn wrap(tls: tokio_rustls::client::TlsStream<BoxStream>, node: &Node, sni:
     }
 
     let mut body_rx = response.into_body();
-    let (app_side, pipe_app) = tokio::io::duplex(PIPE_CAP);
-    let (_pipe_net, net_side) = tokio::io::duplex(PIPE_CAP);
+    // 一条 duplex 承载双向：`app_side` 交给调用方，`inner` 拆成上下行两半。
+    // 拆成两条独立 duplex 时，下行的另一端无人持有，写第一块就 BrokenPipe。
+    let (app_side, inner) = tokio::io::duplex(PIPE_CAP);
+    let (mut up_r, mut down_w) = tokio::io::split(inner);
 
     // 上行：应用字节 → gRPC 帧 → h2 data。
     tokio::spawn(async move {
-        let mut app = pipe_app;
         let mut buf = vec![0u8; GRPC_CHUNK];
         loop {
-            let n = match app.read(&mut buf).await {
+            let n = match up_r.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(_) => break,
@@ -144,7 +145,7 @@ async fn wrap(tls: tokio_rustls::client::TlsStream<BoxStream>, node: &Node, sni:
 
     // 下行：h2 data → 剥帧头 → 应用字节。
     tokio::spawn(async move {
-        let mut net = net_side;
+        let mut net = down_w;
         let mut pending = BytesMut::new();
         loop {
             match body_rx.data().await {
@@ -152,6 +153,8 @@ async fn wrap(tls: tokio_rustls::client::TlsStream<BoxStream>, node: &Node, sni:
                     if chunk.is_empty() {
                         continue;
                     }
+                    // 同 h2：不归还窗口会在 65535 字节处卡死。
+                    let _ = body_rx.flow_control().release_capacity(chunk.len());
                     pending.extend_from_slice(&chunk);
                     // 一次 data 帧可能含多个 gRPC 帧，也可能只有一个半帧。
                     loop {

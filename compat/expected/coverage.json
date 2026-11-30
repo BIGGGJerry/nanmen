@@ -86,7 +86,7 @@
         "parse"
       ],
       "consumed_by": [
-        "compat_fixtures::ssr_and_wireguard_are_silently_dropped"
+        "compat_fixtures::ssr_is_diagnosed_and_wireguard_is_imported"
       ],
       "runtime_behavior_covered": false,
       "related_tests": [],
@@ -250,18 +250,18 @@
       "case_id": "N13",
       "category": "node",
       "fixture": "nodes/wireguard.txt",
-      "expected_status": "empty",
+      "expected_status": "supported",
       "consumed": true,
       "assertion_types": [
         "parse"
       ],
       "consumed_by": [
-        "compat_fixtures::ssr_and_wireguard_are_silently_dropped"
+        "compat_fixtures::ssr_is_diagnosed_and_wireguard_is_imported"
       ],
       "runtime_behavior_covered": false,
       "related_tests": [],
-      "note": "静默丢弃基线",
-      "blocker": null
+      "note": "导入断言；握手/隧道运行时未覆盖",
+      "blocker": "no_real_proxy"
     },
     {
       "case_id": "N14",

@@ -4,7 +4,7 @@
 不运行 Gradle/Cargo；构建与测试结果由 M0 报告记录。可在清洁解压目录直接执行。
 """
 from __future__ import annotations
-import hashlib, json, re, sys
+import hashlib, json, os, re, sys
 from pathlib import Path
 from collections import Counter
 
@@ -46,7 +46,11 @@ if not vm: fail("versionName not found")
 if not vc: fail("versionCode not found")
 version_name = vm.group(1) if vm else None
 version_code = vc.group(1) if vc else None
-if version_name != "2.6.4": fail(f"versionName={version_name}, expected 2.6.4")
+# 版本号不再写死：写死 2.6.4 的校验在 4.x 包里永远 exit 1，连带 m0_clean_build.sh 开头即中止。
+if version_name and not re.fullmatch(r"\d+\.\d+\.\d+", version_name):
+    fail(f"versionName={version_name} is not x.y.z")
+if version_code and int(version_code) <= 0:
+    fail(f"versionCode={version_code} must be positive")
 
 # 2) kernel source version + kernel_version.txt
 lib = (ROOT / "core/src/lib.rs").read_text(encoding="utf-8")
@@ -58,10 +62,16 @@ if len(stamp) < 5: fail(f"kernel_version.txt has {len(stamp)} lines, expected >=
 stamp_version = stamp[0] if stamp else None
 if stamp_version != kernel_version: fail(f"kernel_version.txt={stamp_version}, lib.rs={kernel_version}")
 
-# 3) kernel source hash
+# 3) kernel source hash：与 scripts/kernel_inputs.py（build-android.sh 与 Gradle verifyKernel 共用）同算法。
+#    旧算法只拼 core/src 内容、不含路径与 vendor，自 4.0.1 起永远 mismatch。
+sys.path.insert(0, str(ROOT / "scripts"))
+from kernel_inputs import collect as kernel_collect  # noqa: E402
+
+core_root = ROOT / "core"
 src_digest = hashlib.sha256()
-for p in sorted((ROOT / "core/src").rglob("*.rs")):
-    src_digest.update(p.read_bytes())
+for rel in kernel_collect(str(ROOT)):
+    src_digest.update((rel.replace(os.sep, "/") + "\n").encode("utf-8"))
+    src_digest.update((core_root / rel).read_bytes())
 src_hash = src_digest.hexdigest()
 if len(stamp) >= 2 and stamp[1] != src_hash:
     fail("kernel_version.txt source hash mismatch")
@@ -86,16 +96,25 @@ for idx, abi in enumerate(["arm64-v8a", "armeabi-v7a"]):
         fail(f"{abi} .so hash mismatch")
 
 # 6) fixtures / cases / coverage / matrix
-fixtures = [p for p in (ROOT / "compat/fixtures").rglob("*") if p.is_file()]
-if len(fixtures) != 48: fail(f"fixtures={len(fixtures)}, expected 48")
+# 计数不写死（曾写死 48/52）：只校验引用完整性——每个 case 的 fixture 必须存在，每个 fixture 必须被某个 case 引用。
+fixtures_root = ROOT / "compat/fixtures"
+fixtures = [p for p in fixtures_root.rglob("*") if p.is_file()]
 cases = read_json("compat/expected/cases.json")["cases"]
-if len(cases) != 52: fail(f"cases={len(cases)}, expected 52")
+if not cases: fail("cases.json is empty")
 ids = [c["id"] for c in cases]
 if len(set(ids)) != len(ids): fail("duplicate case IDs")
 case_fixtures = {c["fixture"] for c in cases if c["fixture"] != "n/a"}
 for rel in case_fixtures:
-    if not (ROOT / "compat/fixtures" / rel).is_file():
+    if not (fixtures_root / rel).is_file():
         fail(f"missing case fixture: {rel}")
+# 节点样本每个都必须对应一个 case（历史上 wireguard:// 被静默丢弃就是靠这条暴露的）；
+# 其余目录（synthetic 模块等）由 cargo 测试直接读取，不在此约束。
+orphaned = sorted(
+    p.relative_to(fixtures_root).as_posix()
+    for p in (fixtures_root / "nodes").rglob("*")
+    if p.is_file() and p.relative_to(fixtures_root).as_posix() not in case_fixtures
+)
+if orphaned: fail(f"node fixtures not referenced by any case: {orphaned}")
 
 coverage = read_json("compat/expected/coverage.json")
 cov_ids = [c["case_id"] for c in coverage["cases"]]

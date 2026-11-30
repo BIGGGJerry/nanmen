@@ -413,6 +413,34 @@ pub struct Node {
     /// gRPC 多路复用模式：true 用 `/TunMulti`，false 用 `/Tun`。Xray 默认 false。
     #[serde(default)]
     pub grpc_multi_mode: Option<bool>,
+    /// WireGuard：接口 MTU，缺省 1420（规范默认）。
+    /// 用宽松反序列化：外部写入 -1 / 70000 这类值时只丢弃该字段，
+    /// 不能让单个坏 MTU 把整份配置顶成解析失败。
+    #[serde(default, deserialize_with = "de_mtu_lossy")]
+    pub mtu: Option<u16>,
+    /// WireGuard：预共享密钥（base64/hex），参与握手 KDF。
+    #[serde(default)]
+    pub preshared_key: Option<String>,
+    /// WireGuard：AllowedIPs，仅回显与诊断用（内核把目标全视为 on-link）。
+    #[serde(default)]
+    pub allowed_ips: Option<String>,
+}
+
+/// 宽松读取 MTU：非数字或超范围一律当作未设置，避免整份配置反序列化失败。
+fn de_mtu_lossy<'de, D>(d: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(raw.and_then(|v| {
+        let n = v.as_i64()?;
+        if (576..=1500).contains(&n) {
+            Some(n as u16)
+        } else {
+            None
+        }
+    }))
 }
 
 impl Default for Node {
@@ -439,6 +467,9 @@ impl Default for Node {
             transport: None,
             grpc_service_name: None,
             grpc_multi_mode: None,
+            mtu: None,
+            preshared_key: None,
+            allowed_ips: None,
         }
     }
 }
@@ -463,6 +494,7 @@ impl Node {
                 return match t.to_ascii_lowercase().as_str() {
                     "ws" | "websocket" => "ws",
                     "grpc" | "gun" => "grpc",
+                    "h2" | "http2" => "h2",
                     "httpupgrade" | "http-upgrade" => "httpupgrade",
                     _ => "tcp",
                 };
@@ -752,5 +784,26 @@ mod lenient_tests {
         let err = "invalid type: integer `16648`, expected a string at line 1 column 33";
         let ctx = error_context(json, err);
         assert!(ctx.contains("value"), "上下文应包含出错键: {}", ctx);
+    }
+}
+
+#[cfg(test)]
+mod mtu_lossy_tests {
+    use super::Node;
+
+    #[test]
+    fn illegal_mtu_does_not_break_whole_config() {
+        // -1 / 70000 这类外部写入值只能丢掉该字段，不能把整份配置顶成解析失败。
+        let bad = r#"{"name":"n","type":"wireguard","server":"h","port":1,"mtu":-1}"#;
+        let n: Node = serde_json::from_str(bad).expect("非法 MTU 不应导致整体解析失败");
+        assert_eq!(n.mtu, None);
+
+        let over = r#"{"name":"n","type":"wireguard","server":"h","port":1,"mtu":70000}"#;
+        let n: Node = serde_json::from_str(over).expect("越界 MTU 不应导致整体解析失败");
+        assert_eq!(n.mtu, None);
+
+        let ok = r#"{"name":"n","type":"wireguard","server":"h","port":1,"mtu":1400}"#;
+        let n: Node = serde_json::from_str(ok).expect("合法 MTU 必须保留");
+        assert_eq!(n.mtu, Some(1400));
     }
 }

@@ -206,14 +206,14 @@ fn diagnose_uri(raw: &str, line: usize) -> NodeDiagnostic {
             | "hy2"
             | "tuic"
             | "anytls"
+            | "wireguard"
+            | "wg"
+            | "snell"
     );
     let known_unsupported = matches!(
         scheme.as_str(),
         "hysteria"
             | "ssr"
-            | "wireguard"
-            | "wg"
-            | "snell"
             | "shadowtls"
             | "juicity"
             | "mieru"
@@ -510,7 +510,7 @@ fn diagnostic_warnings(diags: &[NodeDiagnostic], counts: &DiagnosticCounts) -> V
 fn net_supported(net: &str) -> bool {
     matches!(
         net.to_ascii_lowercase().as_str(),
-        "tcp" | "ws" | "wss" | "grpc" | "gun" | "httpupgrade"
+        "tcp" | "ws" | "wss" | "grpc" | "gun" | "h2" | "http2" | "httpupgrade"
     )
 }
 
@@ -519,9 +519,36 @@ fn net_transport(net: &str) -> Option<String> {
     match net.to_ascii_lowercase().as_str() {
         "ws" | "wss" => Some("ws".into()),
         "grpc" | "gun" => Some("grpc".into()),
+        "h2" | "http2" => Some("h2".into()),
         "httpupgrade" => Some("httpupgrade".into()),
         _ => None,
     }
+}
+
+/// 从 Clash 节点取 h2 参数：`h2-opts: { path, host[] }`。
+/// host 在 Clash 里是数组（可多值），我们只取第一个用于 Host 头。
+fn clash_h2_opts(v: &serde_yaml::Value) -> (Option<String>, Option<String>) {
+    let opts = v.get("h2-opts");
+    let path = opts
+        .and_then(|o| yaml_str(o, "path"))
+        .or_else(|| yaml_str(v, "h2-path"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let host = opts
+        .and_then(|o| o.get("host"))
+        .and_then(|h| {
+            if let Some(s) = h.as_str() {
+                Some(s.trim().to_string())
+            } else {
+                h.as_sequence()
+                    .and_then(|seq| seq.first())
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+            }
+        })
+        .or_else(|| yaml_str(v, "h2-host"))
+        .filter(|s| !s.is_empty());
+    (path, host)
 }
 
 /// 从 Clash 节点取 gRPC 参数：serviceName 与 multiMode。
@@ -984,15 +1011,21 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 return None;
             }
             let transport = net_transport(&net);
+            // h2c（明文 h2）没有实现：非 TLS 的 h2 在导入期就拒绝，
+            // 否则会"导入成功、连接时 TLS 握手必失败"。
+            if transport.as_deref() == Some("h2") && !yaml_bool(v, "tls").unwrap_or(false) {
+                return None;
+            }
             let (grpc_service_name, grpc_multi_mode) = if transport.as_deref() == Some("grpc") {
                 clash_grpc_opts(v)
             } else {
                 (None, None)
             };
-            let (hu_path, hu_host) = if transport.as_deref() == Some("httpupgrade") {
-                clash_httpupgrade_opts(v)
-            } else {
-                (None, None)
+            // httpupgrade 与 h2 都把 path/host 存进同一组槽位（两者语义一致）。
+            let (hu_path, hu_host) = match transport.as_deref() {
+                Some("httpupgrade") => clash_httpupgrade_opts(v),
+                Some("h2") => clash_h2_opts(v),
+                _ => (None, None),
             };
             let ws = transport.as_deref() == Some("ws");
             Some(Node {
@@ -1031,12 +1064,96 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 ..Default::default()
             })
         }
+        // Snell：Clash 用 psk + version。obfs 混淆层未实现，带 obfs 的节点直接拒绝，
+        // 避免"能导入但握手就失败"的假支持。
+        "snell" => {
+            if v.get("obfs-opts").is_some() || yaml_str(v, "obfs").is_some() {
+                return None;
+            }
+            let psk = yaml_str(v, "psk").or_else(|| yaml_str(v, "password"))?;
+            if psk.is_empty() {
+                return None;
+            }
+            // 版本存 method 槽位（Snell 没有加密方法名，这个字段天然空置）。
+            let version = v
+                .get("version")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(1);
+            if !(1..=3).contains(&version) {
+                return None;
+            }
+            Some(Node {
+                name,
+                kind: "snell".into(),
+                server,
+                port,
+                method: Some(version.to_string()),
+                password: Some(psk),
+                uuid: None,
+                sni: None,
+                insecure: None,
+                tls: None,
+                ws_path: None,
+                ws_host: None,
+                flow: None,
+                // 只做 TCP 隧道，UDP 不转发：显式关掉，避免上层误判可用。
+                udp: Some(false),
+                ..Default::default()
+            })
+        }
+        // WireGuard：Clash 用 private-key / public-key / ip 这组字段。
+        // 映射进通用槽位：password=私钥、reality_public_key=对端公钥、ws_host=本地地址。
+        "wireguard" | "wg" => {
+            let private_key = yaml_str(v, "private-key")
+                .or_else(|| yaml_str(v, "private_key"))
+                .or_else(|| yaml_str(v, "privatekey"))?;
+            let public_key = yaml_str(v, "public-key")
+                .or_else(|| yaml_str(v, "public_key"))
+                .or_else(|| yaml_str(v, "publickey"))?;
+            if crate::proto::wireguard::parse_key(&private_key, "私钥").is_err()
+                || crate::proto::wireguard::parse_key(&public_key, "对端公钥").is_err()
+            {
+                return None;
+            }
+            let address = yaml_str(v, "ip")
+                .or_else(|| yaml_str(v, "address"))
+                .or_else(|| yaml_str(v, "ipv6"))?;
+            let psk = yaml_str(v, "pre-shared-key")
+                .or_else(|| yaml_str(v, "preshared-key"))
+                .or_else(|| yaml_str(v, "presharedkey"))
+                .filter(|k| crate::proto::wireguard::parse_key(k, "预共享密钥").is_ok());
+            Some(Node {
+                name,
+                kind: "wireguard".into(),
+                server,
+                port,
+                method: None,
+                password: Some(private_key),
+                uuid: None,
+                sni: None,
+                insecure: None,
+                tls: None,
+                ws_path: None,
+                ws_host: Some(address),
+                flow: None,
+                reality_public_key: Some(public_key),
+                mtu: yaml_u64(v, "mtu").map(|m| (m as u16).clamp(576, 1500)),
+                preshared_key: psk,
+                allowed_ips: yaml_str(v, "allowed-ips").or_else(|| yaml_str(v, "allowed_ips")),
+                // IP 隧道里我们只跑用户态 TCP，UDP 不转发：显式关掉，避免上层误判可用。
+                udp: Some(false),
+                ..Default::default()
+            })
+        }
         "trojan" => {
             let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
             if !net_supported(&net) {
                 return None;
             }
             let transport = net_transport(&net);
+            if transport.as_deref() == Some("h2") && !yaml_bool(v, "tls").unwrap_or(false) {
+                return None;
+            }
             let reality = v.get("reality-opts");
             let reality_public_key = reality.and_then(|r| yaml_str(r, "public-key"));
             let reality_short_id = reality.and_then(|r| yaml_str(r, "short-id"));
@@ -1054,10 +1171,11 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             } else {
                 (None, None)
             };
-            let (hu_path, hu_host) = if transport.as_deref() == Some("httpupgrade") {
-                clash_httpupgrade_opts(v)
-            } else {
-                (None, None)
+            // httpupgrade 与 h2 都把 path/host 存进同一组槽位（两者语义一致）。
+            let (hu_path, hu_host) = match transport.as_deref() {
+                Some("httpupgrade") => clash_httpupgrade_opts(v),
+                Some("h2") => clash_h2_opts(v),
+                _ => (None, None),
             };
             Some(Node {
                 name,
@@ -1099,6 +1217,9 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 return None;
             }
             let transport = net_transport(&net);
+            if transport.as_deref() == Some("h2") && !yaml_bool(v, "tls").unwrap_or(false) {
+                return None;
+            }
             let reality = v.get("reality-opts");
             let reality_public_key = reality.and_then(|r| yaml_str(r, "public-key"));
             let reality_short_id = reality.and_then(|r| yaml_str(r, "short-id"));
@@ -1129,10 +1250,11 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             } else {
                 (None, None)
             };
-            let (hu_path, hu_host) = if transport.as_deref() == Some("httpupgrade") {
-                clash_httpupgrade_opts(v)
-            } else {
-                (None, None)
+            // httpupgrade 与 h2 都把 path/host 存进同一组槽位（两者语义一致）。
+            let (hu_path, hu_host) = match transport.as_deref() {
+                Some("httpupgrade") => clash_httpupgrade_opts(v),
+                Some("h2") => clash_h2_opts(v),
+                _ => (None, None),
             };
             Some(Node {
                 name,
@@ -1359,6 +1481,8 @@ fn parse_uri(line: &str) -> Option<Node> {
         "hysteria2" | "hy2" => parse_hysteria2(line),
         "tuic" => parse_tuic(line),
         "anytls" => parse_anytls(line),
+        "wireguard" | "wg" => parse_wireguard(line),
+        "snell" => parse_snell(line),
         "socks5" | "socks" => parse_socks(line),
         "http" | "https" => parse_http(line),
         _ => None,
@@ -1465,6 +1589,123 @@ fn parse_hysteria2(line: &str) -> Option<Node> {
 /// TUIC 分享链接：`tuic://uuid:password@host:port?sni=...&insecure=1#name`。
 /// 兼容 `tuic://uuid@host:port?password=...` 的旧写法；UUID 必须能被内核解析成
 /// 16 字节认证 label，密码缺一不可。
+/// `wireguard://<私钥>@host:port?publickey=&address=&presharedkey=&mtu=&allowedips=#name`
+/// 私钥/公钥是 base64（可能含 + / =），必须先百分号解码再按长度校验。
+fn parse_wireguard(line: &str) -> Option<Node> {
+    let u = Url::parse(line).ok()?;
+    let host = host_of(&u)?;
+    let port = u.port().unwrap_or(51820);
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+    let private_key = percent_encoding::percent_decode_str(u.username())
+        .decode_utf8_lossy()
+        .to_string();
+    let public_key = q
+        .get("publickey")
+        .or_else(|| q.get("public-key"))
+        .or_else(|| q.get("peer"))
+        .cloned()?;
+    // 长度校验放在解析期：进到内核再失败，用户只会看到「连不上」。
+    crate::proto::wireguard::parse_key(&private_key, "私钥").ok()?;
+    crate::proto::wireguard::parse_key(&public_key, "对端公钥").ok()?;
+    let address = q
+        .get("address")
+        .or_else(|| q.get("ip"))
+        .cloned()
+        .filter(|s| !s.trim().is_empty())?;
+    let preshared = q
+        .get("presharedkey")
+        .or_else(|| q.get("pre-shared-key"))
+        .or_else(|| q.get("preshared-key"))
+        .cloned()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(psk) = preshared.as_deref() {
+        crate::proto::wireguard::parse_key(psk, "预共享密钥").ok()?;
+    }
+    let mtu = q
+        .get("mtu")
+        .and_then(|m| m.parse::<u16>().ok())
+        .map(|m| m.clamp(576, 1500));
+    Some(Node {
+        node_id: String::new(),
+        name: {
+            let n = decode_name(&u);
+            if n.is_empty() {
+                format!("{}:{}", host, port)
+            } else {
+                n
+            }
+        },
+        kind: "wireguard".into(),
+        server: host,
+        port,
+        method: None,
+        password: Some(private_key),
+        uuid: None,
+        sni: None,
+        insecure: None,
+        tls: None,
+        ws_path: None,
+        // 复用 ws_host 存本地隧道地址（10.x.x.x/32），与 Clash 分支一致。
+        ws_host: Some(address),
+        flow: None,
+        reality_public_key: Some(public_key),
+        preshared_key: preshared,
+        mtu,
+        allowed_ips: q.get("allowedips").or_else(|| q.get("allowed-ips")).cloned(),
+        udp: Some(false),
+        ..Default::default()
+    })
+}
+
+/// `snell://<psk>@host:port?version=2#name`
+fn parse_snell(line: &str) -> Option<Node> {
+    let u = Url::parse(line).ok()?;
+    let host = host_of(&u)?;
+    let port = u.port().unwrap_or(443);
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+    let psk = percent_encoding::percent_decode_str(u.username())
+        .decode_utf8_lossy()
+        .to_string();
+    if psk.is_empty() {
+        return None;
+    }
+    let version = q
+        .get("version")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1);
+    if !(1..=3).contains(&version) {
+        return None;
+    }
+    if q.get("obfs").is_some() {
+        return None;
+    }
+    Some(Node {
+        node_id: String::new(),
+        name: {
+            let n = decode_name(&u);
+            if n.is_empty() {
+                format!("{}:{}", host, port)
+            } else {
+                n
+            }
+        },
+        kind: "snell".into(),
+        server: host,
+        port,
+        method: Some(version.to_string()),
+        password: Some(psk),
+        uuid: None,
+        sni: None,
+        insecure: None,
+        tls: None,
+        ws_path: None,
+        ws_host: None,
+        flow: None,
+        udp: Some(false),
+        ..Default::default()
+    })
+}
+
 fn parse_tuic(line: &str) -> Option<Node> {
     let u = Url::parse(line).ok()?;
     let host = host_of(&u)?;
@@ -1741,6 +1982,7 @@ fn parse_trojan(line: &str) -> Option<Node> {
         transport,
         grpc_service_name,
         grpc_multi_mode,
+        ..Default::default()
     })
 }
 
@@ -1822,6 +2064,7 @@ fn parse_vless(line: &str) -> Option<Node> {
         transport,
         grpc_service_name,
         grpc_multi_mode,
+        ..Default::default()
     })
 }
 
@@ -2113,6 +2356,160 @@ pub fn value_of(json_text: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn h2c_nodes_are_rejected_at_import_time() {
+        // h2c（明文 h2）没实现：导入期就必须拒，不能导入后才在 TLS 握手失败。
+        let plain = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: vmess\nname: x\nserver: h\nport: 1\nuuid: 11111111-1111-1111-1111-111111111111\nnetwork: h2\ntls: false\n",
+        )
+        .unwrap();
+        assert!(super::clash_node(&plain).is_none(), "h2 无 TLS 必须拒绝");
+        let tls = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: vmess\nname: x\nserver: h\nport: 1\nuuid: 11111111-1111-1111-1111-111111111111\nnetwork: h2\ntls: true\n",
+        )
+        .unwrap();
+        assert!(super::clash_node(&tls).is_some(), "h2 + TLS 必须照常导入");
+    }
+
+    #[test]
+    fn snell_defaults_to_v1_like_reference_impl() {
+        // 未写版本时必须按 v1 处理：写 v3 会让 v1 节点的加密算法选错、握手必失败。
+        let n = super::parse_uri("snell://p@1.2.3.4:8388#x").expect("snell:// 应可导入");
+        assert_eq!(n.method.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn snell_clash_node_maps_psk_and_version() {
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            r#"
+type: snell
+name: snell-hk
+server: sn.example.com
+port: 8388
+psk: "my-secret"
+version: 2
+"#,
+        )
+        .unwrap();
+        let n = super::clash_node(&y).expect("snell 节点必须被识别");
+        assert_eq!(n.kind, "snell");
+        assert_eq!(n.password.as_deref(), Some("my-secret"));
+        // 版本寄存在 method 槽位，内核按它选 AEAD 与 cmd 字节。
+        assert_eq!(n.method.as_deref(), Some("2"));
+        assert_eq!(n.udp, Some(false));
+    }
+
+    #[test]
+    fn snell_with_obfs_is_rejected_not_faked() {
+        // obfs 层没实现：宁可导入期丢弃，也不要给一个握手必失败的节点。
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: snell\nname: x\nserver: h\nport: 1\npsk: p\nversion: 2\nobfs-opts:\n  mode: http\n",
+        )
+        .unwrap();
+        assert!(super::clash_node(&y).is_none());
+    }
+
+    #[test]
+    fn snell_uri_roundtrip() {
+        let n = super::parse_uri("snell://pass123@1.2.3.4:8388?version=3#hkg").expect("snell:// 必须可导入");
+        assert_eq!(n.kind, "snell");
+        assert_eq!(n.password.as_deref(), Some("pass123"));
+        assert_eq!(n.method.as_deref(), Some("3"));
+        assert!(super::parse_uri("snell://p@1.2.3.4:8388?version=4").is_none(), "v4 未实现必须拒绝");
+    }
+
+    #[test]
+    fn h2_transport_is_accepted_and_maps_opts() {
+        // 4.0.9 之前 h2 不在 net_supported 里，整条节点会被静默丢弃。
+        assert!(super::net_supported("h2"));
+        assert!(super::net_supported("H2"));
+        assert_eq!(super::net_transport("h2"), Some("h2".to_string()));
+
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            r#"
+type: vless
+name: h2-node
+server: h2.example.com
+port: 443
+uuid: 11111111-2222-3333-4444-555555555555
+network: h2
+tls: true
+h2-opts:
+  host:
+    - cdn.example.com
+  path: /tunnel
+"#,
+        )
+        .unwrap();
+        let n = super::clash_node(&y).expect("h2 节点必须被识别");
+        assert_eq!(n.transport.as_deref(), Some("h2"));
+        assert_eq!(n.ws_path.as_deref(), Some("/tunnel"));
+        assert_eq!(n.ws_host.as_deref(), Some("cdn.example.com"));
+    }
+
+    #[test]
+    fn wireguard_clash_node_parses_all_fields() {
+        // Clash 的 wireguard 用 private-key/public-key/ip 这组字段，
+        // 私钥必须进 password、对端公钥进 reality_public_key，否则内核拿不到密钥。
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            r#"
+type: wireguard
+name: wg-hk
+server: wg.example.com
+port: 51820
+private-key: "ERERERERERERERERERERERERERERERERERERERERERE="
+public-key: "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI="
+ip: 10.7.0.2/32
+mtu: 1380
+allowed-ips: 0.0.0.0/0
+"#,
+        )
+        .unwrap();
+        let n = super::clash_node(&y).expect("wireguard 必须被识别");
+        assert_eq!(n.kind, "wireguard");
+        assert_eq!(n.server, "wg.example.com");
+        assert_eq!(n.port, 51820);
+        assert_eq!(n.ws_host.as_deref(), Some("10.7.0.2/32"));
+        assert_eq!(n.mtu, Some(1380));
+        assert!(n.password.as_deref().unwrap().starts_with("ERER"));
+        assert!(n.reality_public_key.as_deref().unwrap().starts_with("IiIi"));
+        assert_eq!(n.udp, Some(false));
+    }
+
+    #[test]
+    fn wireguard_clash_node_rejects_bad_key() {
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: wireguard\nserver: h\nport: 51820\nprivate-key: short\npublic-key: x\nip: 10.0.0.2/32\n",
+        )
+        .unwrap();
+        assert!(super::clash_node(&y).is_none(), "非法私钥必须在导入期丢弃");
+    }
+
+    #[test]
+    fn wireguard_uri_roundtrip_from_share_link() {
+        // 与壳层 shareLink() 生成的格式对齐；私钥的 = 经百分号编码后必须还原。
+        let key = "ERERERERERERERERERERERERERERERERERERERERERE=";
+        let peer = "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=";
+        let line = format!(
+            "wireguard://{}@wg.example.com:51820?publickey={}&address=10.7.0.2%2F32&mtu=1380#wg-hk",
+            key.replace('=', "%3D"),
+            peer.replace('=', "%3D"),
+        );
+        let n = super::parse_uri(&line).expect("wireguard:// 必须可导入");
+        assert_eq!(n.kind, "wireguard");
+        assert_eq!(n.port, 51820);
+        assert_eq!(n.password.as_deref(), Some(key));
+        assert_eq!(n.reality_public_key.as_deref(), Some(peer));
+        assert_eq!(n.ws_host.as_deref(), Some("10.7.0.2/32"));
+        assert_eq!(n.mtu, Some(1380));
+    }
+
+    #[test]
+    fn wireguard_uri_rejects_bad_key() {
+        let line = "wireguard://short@1.2.3.4:51820?publickey=also-short&address=10.0.0.2%2F32";
+        assert!(super::parse_uri(line).is_none(), "非法密钥必须在导入期拒绝");
+    }
+
     use super::*;
 
     fn first(text: &str) -> Value {
