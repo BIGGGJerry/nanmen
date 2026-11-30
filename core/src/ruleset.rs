@@ -60,11 +60,11 @@ pub struct LoadReport {
     pub skipped: usize,
 }
 
-struct Line {
-    kind: String,
-    value: String,
-    action: String,
-    no_resolve: bool,
+pub(crate) struct Line {
+    pub(crate) kind: String,
+    pub(crate) value: String,
+    pub(crate) action: String,
+    pub(crate) no_resolve: bool,
 }
 
 fn is_policy(token: &str) -> bool {
@@ -82,7 +82,7 @@ fn unquote(text: &str) -> String {
 
 /// 与壳层 `RuleLineParser.split` 同口径：策略优先取末段，其次第三段；
 /// 未写策略时只剥掉已知尾随选项，其余整段算值（正则量词里的逗号不能被切开）。
-fn split_line(raw: &str, require_action: bool) -> Option<Line> {
+pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
     let parts: Vec<&str> = raw.split(',').collect();
     if parts.len() < 2 {
         return None;

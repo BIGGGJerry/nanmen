@@ -1043,7 +1043,10 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             if reality.is_some() && reality_public_key.is_none() {
                 return None;
             }
-            if reality.is_some() && transport.as_deref() != Some("tcp") {
+            // 4.0.7：net_transport("tcp") 返回 None（TCP 无独立传输层），
+            // 旧写法 `!= Some("tcp")` 会把所有 Reality+TCP 节点判死、全部导入失败。
+            // 只有明确是非 TCP 传输（ws/grpc/httpupgrade）才拒绝 Reality。
+            if reality.is_some() && transport.as_deref().is_some_and(|t| t != "tcp") {
                 return None;
             }
             let (grpc_service_name, grpc_multi_mode) = if transport.as_deref() == Some("grpc") {
@@ -1111,7 +1114,10 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             if reality.is_some() && yaml_str(v, "network").as_deref() == Some("ws") {
                 return None;
             }
-            if reality.is_some() && transport.as_deref() != Some("tcp") {
+            // 4.0.7：net_transport("tcp") 返回 None（TCP 无独立传输层），
+            // 旧写法 `!= Some("tcp")` 会把所有 Reality+TCP 节点判死、全部导入失败。
+            // 只有明确是非 TCP 传输（ws/grpc/httpupgrade）才拒绝 Reality。
+            if reality.is_some() && transport.as_deref().is_some_and(|t| t != "tcp") {
                 return None;
             }
             let tls_on = reality.is_some()
@@ -1690,7 +1696,8 @@ fn parse_trojan(line: &str) -> Option<Node> {
         return None;
     }
     let transport = net_transport(&network);
-    if reality && transport.as_deref() != Some("tcp") {
+    // 4.0.7：同上，TCP 的 transport 是 None，不能要求它等于 Some("tcp")。
+    if reality && transport.as_deref().is_some_and(|t| t != "tcp") {
         return None;
     }
     let insecure = q.get("allowInsecure").map(|v| v == "1" || v == "true");
@@ -1761,7 +1768,8 @@ fn parse_vless(line: &str) -> Option<Node> {
     if reality && reality_public_key.is_none() {
         return None;
     }
-    if reality && transport.as_deref() != Some("tcp") {
+    // 4.0.7：同上，TCP 的 transport 是 None，不能要求它等于 Some("tcp")。
+    if reality && transport.as_deref().is_some_and(|t| t != "tcp") {
         return None;
     }
     let flow = q.get("flow").cloned().filter(|f| !f.is_empty());

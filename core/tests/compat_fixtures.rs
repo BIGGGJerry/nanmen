@@ -86,7 +86,7 @@ fn ssr_and_wireguard_are_diagnosed() {
 }
 
 #[test]
-fn vless_reality_is_imported_and_grpc_is_rejected() {
+fn vless_reality_is_imported_and_grpc_is_supported() {
     let v = parse("nodes/vless-reality.txt");
     assert_eq!(nodes(&v), 1);
     assert_eq!(unsupported(&v), 0);
@@ -98,10 +98,35 @@ fn vless_reality_is_imported_and_grpc_is_rejected() {
     assert_eq!(v["nodes"][0]["reality_short_id"], "0123456789abcdef");
     assert_eq!(v["nodes"][0]["client_fingerprint"], "chrome");
 
+    // 4.0.4 起内核已支持 gRPC/HTTPUpgrade 传输，这里从「拒绝」改为锁定「可导入」。
     let v = parse("nodes/vless-grpc.txt");
+    assert_eq!(nodes(&v), 1);
+    assert_eq!(unsupported(&v), 0);
+    assert_eq!(v["nodes"][0]["type"], "vless");
+    assert_eq!(v["nodes"][0]["method"], "grpc");
+    assert_eq!(v["nodes"][0]["transport"], "grpc");
+    assert_eq!(v["nodes"][0]["grpc_service_name"], "grpc-demo");
+}
+
+#[test]
+fn reality_over_tcp_is_not_rejected_for_vless_and_trojan() {
+    // 4.0.7 回归：net_transport("tcp") 是 None，旧判定把它当成非 TCP，
+    // 导致 VLESS/Trojan 的 Reality 节点全部导入失败。
+    for line in [
+        "vless://11111111-1111-4111-8111-111111111111@a.example.com:443?encryption=none&security=reality&sni=a.example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&fp=chrome&type=tcp#R1",
+        "trojan://pw@a.example.com:443?security=reality&sni=a.example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&fp=chrome&type=tcp#R2",
+    ] {
+        let v: serde_json::Value =
+            serde_json::from_str(&nanmen_core::subscribe::parse_to_json(line)).unwrap();
+        assert_eq!(nodes(&v), 1, "Reality+TCP 必须可导入: {line}");
+        assert_eq!(unsupported(&v), 0);
+    }
+    // Reality 套 WS 仍必须拒绝。
+    let bad = "vless://11111111-1111-4111-8111-111111111111@a.example.com:443?encryption=none&security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&type=ws#R3";
+    let v: serde_json::Value =
+        serde_json::from_str(&nanmen_core::subscribe::parse_to_json(bad)).unwrap();
     assert_eq!(nodes(&v), 0);
     assert_eq!(unsupported(&v), 1);
-    assert_eq!(diag_count(&v, "unsupported_param"), 1);
 }
 
 #[test]

@@ -491,6 +491,46 @@ internal object DnsRuleContent {
                 continue
             }
             if (COSMETIC.any { line.contains(it) }) continue
+            // Loon/Surge 规则行：与内核 add_line 完全同口径（4.0.7 对齐）。
+            // 复用与内核 split_line 一致的取值：策略优先取末段、正则量词里的逗号
+            // 不被切开、no-resolve 等尾随单独剥；DIRECT/PROXY/组名是白名单，
+            // 仍然计入「可识别规则数」（它们是有意义的放行规则，不是垃圾）。
+            val comma = line.indexOf(',')
+            if (comma > 0) {
+                val kind = line.substring(0, comma).trim()
+                if (kind.isNotEmpty() && kind[0].isUpperCase() &&
+                    kind.all { it.isUpperCase() || it.isDigit() || it == '-' }
+                ) {
+                    val parts = line.split(',')
+                    val policyIdx = when {
+                        parts.size >= 3 && isPolicy(parts.last()) -> parts.size - 1
+                        parts.size >= 3 && isPolicy(parts[2]) -> 2
+                        else -> -1
+                    }
+                    val value = if (policyIdx > 0) {
+                        parts.subList(1, policyIdx).joinToString(",")
+                    } else {
+                        var endIdx = parts.size
+                        while (endIdx > 2 && isTrailing(parts[endIdx - 1])) endIdx--
+                        parts.subList(1, endIdx).joinToString(",")
+                    }.trim().trim('"', '\'').trim()
+                    val action = if (policyIdx > 0) parts[policyIdx].trim().lowercase() else ""
+                    val isBlock = action.isEmpty() || action.startsWith("reject") ||
+                        action == "block" || action == "deny"
+                    when (kind.uppercase()) {
+                        "DOMAIN" -> if (validHost(strip(value))) n++
+                        "DOMAIN-SUFFIX" -> if (validHost(value.trimStart('.').lowercase())) n++
+                        // 白名单 keyword/regex 内核不进拦截集（等于放行），不计入拦截条数。
+                        "DOMAIN-KEYWORD" -> if (isBlock && value.isNotEmpty()) n++
+                        "DOMAIN-REGEX", "DOMAIN-WILDCARD" ->
+                            if (isBlock && value.isNotEmpty() &&
+                                runCatching { Regex(value) }.isSuccess
+                            ) n++
+                    }
+                    continue
+                }
+            }
+            // Loon 行必须先于 $ 修饰符判定：正则里的 $ 是行尾锚，不是修饰符。
             if (!line.startsWith('/')) {
                 val dollar = line.indexOf('$')
                 if (dollar >= 0) {
@@ -508,25 +548,6 @@ internal object DnsRuleContent {
             if (bare.startsWith("@@")) {
                 if (strip(bare.removePrefix("@@")).isNotEmpty()) n++
                 continue
-            }
-            // Loon/Surge 规则行（DOMAIN-SUFFIX,xxx / DOMAIN-KEYWORD,xxx 等）：与内核
-            // add_line 同口径——域名类计数，IP-CIDR/URL-REGEX/GEOIP 等 DNS 层表达不了的跳过。
-            val comma = bare.indexOf(',')
-            if (comma > 0) {
-                val kind = bare.substring(0, comma).trim()
-                if (kind.isNotEmpty() && kind[0].isUpperCase() &&
-                    kind.all { it.isUpperCase() || it.isDigit() || it == '-' }
-                ) {
-                    val rest = bare.substring(comma + 1).trim()
-                    when (kind.uppercase()) {
-                        "DOMAIN" -> if (validHost(strip(rest.substringBefore(',').trim()))) n++
-                        "DOMAIN-SUFFIX" -> if (validHost(rest.substringBefore(',').trim().trimStart('.').lowercase())) n++
-                        "DOMAIN-KEYWORD" -> if (rest.isNotEmpty()) n++
-                        "DOMAIN-REGEX", "DOMAIN-WILDCARD" ->
-                            if (rest.isNotEmpty() && runCatching { Regex(rest) }.isSuccess) n++
-                    }
-                    continue
-                }
             }
             val fields = bare.split(Regex("\\s+"))
             if (fields.size >= 2 && fields[0] in HOSTS_SINKS && validHost(strip(fields[1]))) {
@@ -548,6 +569,23 @@ internal object DnsRuleContent {
         }
         return n
     }
+
+    private val POLICIES = setOf(
+        "reject", "reject-drop", "reject-tinygif", "reject-no-drop",
+        "block", "direct", "proxy",
+    )
+
+    private val TRAILING = setOf(
+        "no-resolve", "no-drop", "pre-matching", "force-remote-dns",
+        "dns-failed", "extended-matching",
+    )
+
+    private fun isPolicy(token: String): Boolean {
+        val t = token.trim().lowercase()
+        return t in POLICIES || t.startsWith("reject-")
+    }
+
+    private fun isTrailing(token: String): Boolean = token.trim().lowercase() in TRAILING
 
     private fun strip(s: String): String =
         s.trim().trimEnd('^').trimEnd('|').trimStart('|').lowercase().trim('.')

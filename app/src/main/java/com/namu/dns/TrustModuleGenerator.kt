@@ -212,8 +212,26 @@ description=由模块管理器管理的南门 DNS 系统 CA。安装或更新后
             fi
             exec >>"§LOG" 2>&1
             LOCK=§STATE/inject_lock.§BOOT_ID
-            mkdir "§LOCK" 2>/dev/null || exit 1
-            trap 'rmdir "§LOCK"' EXIT
+            if ! mkdir "§LOCK" 2>/dev/null; then
+              # 锁由 EXIT trap 释放，kill -9 不触发 trap → 同 boot 残留会让后续注入
+              # 永远静默 exit 1（连日志都不写）。这里探活回收：持有者还活着就让路，
+              # 持有者已死且锁超过 120s（正常注入秒级完成）才回收，不误伤进行中的注入。
+              LP=§(cat "§LOCK/pid" 2>/dev/null)
+              case "§LP" in ""|*[!0-9]*) LP="" ;; esac
+              if [ -n "§LP" ] && [ -d "/proc/§LP" ]; then
+                echo "BUSY: 另一注入正在进行 pid=§LP"
+                exit 1
+              fi
+              NOW=§(date +%s); MT=§(stat -c %Y "§LOCK" 2>/dev/null)
+              case "§NOW§MT" in ""|*[!0-9]*) exit 1 ;; esac
+              [ §((NOW - MT)) -ge 120 ] || { echo "BUSY: 锁刚创建，稍后重试"; exit 1; }
+              rm -f "§LOCK/pid"
+              rmdir "§LOCK" 2>/dev/null || exit 1
+              mkdir "§LOCK" 2>/dev/null || exit 1
+              echo "RECOVER: 回收异常退出残留的注入锁"
+            fi
+            echo §§ > "§LOCK/pid"
+            trap 'rm -f "§LOCK/pid"; rmdir "§LOCK"' EXIT
             echo "=== §(date) inject start (§1) ==="
             write_status() {
               ST="§1"; shift
@@ -230,6 +248,9 @@ description=由模块管理器管理的南门 DNS 系统 CA。安装或更新后
             fail() {
               echo "ERROR: §1"
               write_status error "cert=§NAME" "target=§TARGET" "error=§1"
+              # 失败也要清旧 boot 的副本，否则反复失败会让副本无限累积。
+              # prune 只动旧 boot_id，不碰本次注入的任何目录。
+              sh "§MODDIR/prune.sh" "§STATE" "§BOOT_ID" >/dev/null 2>&1 || :
               exit 1
             }
             [ -f "§SRC" ] || fail "模块内证书缺失: §SRC"
@@ -306,7 +327,8 @@ description=由模块管理器管理的南门 DNS 系统 CA。安装或更新后
                 check_or_bind "§SOURCE_PID" "§NEW" "§TARGET" "§NAME" --verify ||
                   fail "系统证书库副本校验失败，未挂载"
                 [ ! -e "§STAGING" ] && [ ! -L "§STAGING" ] || fail "已有证书目录，未替换"
-                mv -T "§NEW" "§STAGING" || fail "无法发布证书目录"
+                # 目标 STAGING 在此分支已确认不存在，无需 -T（旧 toybox 不一定支持）。
+                mv "§NEW" "§STAGING" || fail "无法发布证书目录"
                 NEW=""
               fi
 

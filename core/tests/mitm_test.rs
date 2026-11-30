@@ -539,10 +539,21 @@ async fn mitm_reject_rewrite_passthrough_keepalive() {
     let (status, body) = client_request(&mut tls, "/feed").await;
     assert_eq!(status, 200);
     assert_eq!(body, br#"{"items":[1,2],"ok":1}"#);
-    // 3) gzip 响应同样可改写
+    // 3) gzip 响应同样可改写。改写后按原 Content-Encoding 重新压缩回给客户端
+    // （客户端声明了 gzip 就必须按 gzip 收），所以这里先解压再断言明文。
     let (status, body) = client_request(&mut tls, "/gz").await;
     assert_eq!(status, 200);
-    assert_eq!(body, br#"{"list":[1],"tail":2}"#);
+    let plain = if body.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&body[..])
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    } else {
+        body
+    };
+    assert_eq!(plain, br#"{"list":[1],"tail":2}"#);
     // 4) 无规则命中的内容原样透传
     let (status, body) = client_request(&mut tls, "/plain").await;
     assert_eq!(status, 200);

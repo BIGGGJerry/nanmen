@@ -2051,7 +2051,11 @@ object Actions {
         val file = ConfigStore.globalRuleSetFile(App.context, target)
         ConfigStore.writeAtomicPublic(file, text)
         check(file.readText() == text) { "规则缓存写入失败" }
-        val routing = action != "block"
+        // 4.0.7：拦截动作是一整个家族（block/reject/reject-*/deny，且可能大写）。
+        // 只认小写 "block" 会把订阅里的 REJECT 规则集误判成分流源，生成引用行、
+        // 不进 ads_files，DNS 拦截静默失效。
+        val a = action.trim().lowercase()
+        val routing = !(a == "block" || a == "deny" || a.startsWith("reject"))
         withContext(Dispatchers.Main) {
             // 3.8.9：一个 URL 只保留一条源（id 是 URL 哈希，同 URL 异策略复用并切换 routingOnly）。
             GlobalRuleStore.update(App.context) { st ->
@@ -2097,7 +2101,11 @@ object Actions {
         }
         if (target == old.url) {
             // 同一个 URL：按导入路径刷新缓存与元数据即可。
-            return@withContext importRuleSetTyped(ref?.type ?: "RULE-SET", target, ref?.action ?: "block")
+            // 引用行可能已被用户删掉：此时必须沿用该源自身记录的口径，
+            // 不能默认 block——那会把分流源静默改成 DNS 过滤源。
+            val fallbackType = if (old.format == "domain") "DOMAIN-SET" else "RULE-SET"
+            val fallbackAction = if (old.routingOnly) "proxy" else "block"
+            return@withContext importRuleSetTyped(ref?.type ?: fallbackType, target, ref?.action ?: fallbackAction)
         }
         val text = fetchText(target, maxBytes = 8 * 1024 * 1024, headers = headerMapFor(settings.current(), target))
         validateRules(text)

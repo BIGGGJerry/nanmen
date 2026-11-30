@@ -383,6 +383,91 @@ impl FilterEngine {
             self.skipped_cosmetic += 1;
             return;
         }
+        // Loon/Surge 规则行格式（`DOMAIN-SUFFIX,xxx[,策略]` 等）：DNS 过滤源文件
+        // 也可能是这种格式（如广告 MITM 补充表）。这里复用分流引擎同一套 split_line：
+        // 策略优先取末段、正则量词里的逗号不被切开、no-resolve/pre-matching 等尾随单独剥。
+        // 域名类且策略为拦截 → 进拦截集；策略为 DIRECT/PROXY/组名 → 按白名单放行
+        // （Loon 的白名单就是 DIRECT 行，不是 @@），绝不把白名单整行当域名误杀。
+        if let Some(comma) = line.find(',') {
+            let kind_head = line[..comma].trim();
+            if !kind_head.is_empty()
+                && kind_head.as_bytes()[0].is_ascii_uppercase()
+                && kind_head
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+            {
+                if let Some(p) = crate::ruleset::split_line(line, false) {
+                    let act = p.action.trim().to_ascii_lowercase();
+                    let is_block = act.is_empty()
+                        || act.starts_with("reject")
+                        || act == "block"
+                        || act == "deny";
+                    let m = meta.clone();
+                    match p.kind.as_str() {
+                        "DOMAIN" => {
+                            let d = normalize_domain(&p.value);
+                            if valid_host(&d) {
+                                if is_block { self.block_exact(&d, m) } else { self.allow_exact(&d, m) }
+                                self.lines += 1;
+                            } else { self.skip_invalid(&d); }
+                        }
+                        "DOMAIN-SUFFIX" => {
+                            let d = p.value.trim().trim_start_matches('.').to_ascii_lowercase();
+                            if valid_host(&d) {
+                                if is_block { self.block_suffix(&d, m) } else { self.allow_suffix(&d, m) }
+                                self.lines += 1;
+                            } else { self.skip_invalid(&d); }
+                        }
+                        "DOMAIN-KEYWORD" => {
+                            if is_block {
+                                let kw = p.value.to_ascii_lowercase();
+                                if !kw.is_empty() {
+                                    self.keywords.push(kw);
+                                    self.keyword_meta.push(m);
+                                    self.keywords_ac = once_cell::sync::OnceCell::new();
+                                    self.lines += 1;
+                                }
+                            } else {
+                                // 白名单 keyword：不进拦截集即等于放行；计为跳过更诚实。
+                                self.skipped += 1;
+                                self.skipped_other += 1;
+                            }
+                        }
+                        "DOMAIN-REGEX" | "DOMAIN-WILDCARD" => {
+                            if !is_block {
+                                self.skipped += 1;
+                                self.skipped_other += 1;
+                            } else {
+                                let compiled = if p.kind == "DOMAIN-REGEX" {
+                                    Regex::new(&p.value)
+                                } else {
+                                    wildcard_regex(&p.value)
+                                };
+                                match compiled {
+                                    Ok(re) => {
+                                        self.regexes.push(re);
+                                        self.regex_meta.push(m);
+                                        self.lines += 1;
+                                    }
+                                    Err(_) => {
+                                        self.skipped += 1;
+                                        self.skipped_other += 1;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            // IP-CIDR / URL-REGEX / USER-AGENT / PORT / GEOIP：DNS 层表达不了，跳过。
+                            self.skipped += 1;
+                            self.skipped_other += 1;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        // Loon 规则行必须先于 $ 修饰符判定：正则里的 `$` 是行尾锚，
+        // 不是 adblock 修饰符；`DOMAIN-REGEX,^ad{1,3}s\.foo$,REJECT` 被 $ 截断会整条丢失。
         // 带 $ 条件（$third-party、$document、$important 等）的规则无法在 DNS 层判断。
         // 例外规则按放宽处理，允许整域；拦截规则跳过，避免误杀。
         if !line.starts_with('/') {
@@ -408,83 +493,6 @@ impl FilterEngine {
         if let Some(rest) = line.strip_prefix("@@") {
             self.add_allow(rest, &meta);
             return;
-        }
-        // Loon/Surge 规则行格式（DOMAIN-SUFFIX,xxx / DOMAIN-KEYWORD,xxx 等）：
-        // DNS 过滤源文件也可能是这种格式（如广告 MITM 补充表），与分流引擎同一套
-        // 类型口径。域名类进拦截集；IP-CIDR/URL-REGEX/GEOIP 等 DNS 层表达不了的跳过，
-        // 绝不能把整行当域名截断误杀。
-        if let Some(comma) = line.find(',') {
-            let kind = line[..comma].trim();
-            if !kind.is_empty()
-                && kind.as_bytes()[0].is_ascii_uppercase()
-                && kind
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
-            {
-                let rest = line[comma + 1..].trim();
-                match kind.to_ascii_uppercase().as_str() {
-                    "DOMAIN" => {
-                        let d = normalize_domain(rest.split(',').next().unwrap_or("").trim());
-                        if valid_host(&d) {
-                            self.block_exact(&d, meta);
-                            self.lines += 1;
-                        } else {
-                            self.skip_invalid(&d);
-                        }
-                    }
-                    "DOMAIN-SUFFIX" => {
-                        let d = rest
-                            .split(',')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .trim_start_matches('.')
-                            .to_ascii_lowercase();
-                        if valid_host(&d) {
-                            self.block_suffix(&d, meta);
-                            self.lines += 1;
-                        } else {
-                            self.skip_invalid(&d);
-                        }
-                    }
-                    "DOMAIN-KEYWORD" => {
-                        let kw = rest.to_ascii_lowercase();
-                        if !kw.is_empty() {
-                            self.keywords.push(kw);
-                            self.keyword_meta.push(meta);
-                            self.keywords_ac = once_cell::sync::OnceCell::new();
-                            self.lines += 1;
-                        }
-                    }
-                    "DOMAIN-REGEX" => match Regex::new(rest) {
-                        Ok(re) => {
-                            self.regexes.push(re);
-                            self.regex_meta.push(meta);
-                            self.lines += 1;
-                        }
-                        Err(_) => {
-                            self.skipped += 1;
-                            self.skipped_other += 1;
-                        }
-                    },
-                    "DOMAIN-WILDCARD" => match wildcard_regex(rest) {
-                        Ok(re) => {
-                            self.regexes.push(re);
-                            self.regex_meta.push(meta);
-                            self.lines += 1;
-                        }
-                        Err(_) => {
-                            self.skipped += 1;
-                            self.skipped_other += 1;
-                        }
-                    },
-                    _ => {
-                        self.skipped += 1;
-                        self.skipped_other += 1;
-                    }
-                }
-                return;
-            }
         }
         // hosts 格式
         let mut parts = line.split_whitespace();
@@ -821,6 +829,7 @@ impl Action {
             "direct" | "dir" => Action::Direct,
             "proxy" | "proxies" => Action::Proxy,
             "block" | "reject" | "deny" => Action::Block,
+            _ if lower.starts_with("reject") => Action::Block,
             _ => {
                 if let Some(name) = t.strip_prefix("node:") {
                     Action::Node(name.trim().to_string())
@@ -845,6 +854,7 @@ pub fn classify_action(
         "direct" | "dir" => return Action::Direct,
         "proxy" | "proxies" => return Action::Proxy,
         "block" | "reject" | "deny" => return Action::Block,
+        _ if lower.starts_with("reject") => return Action::Block,
         // 空串 / 字面 "null" 是上游解析残留（org.json optString 对 JSON null
         // 返回字符串 "null"），不是真实策略名。按直连兜底，绝不落成 Missing→Block
         // 把正常流量误拦成重试风暴。
@@ -2283,10 +2293,11 @@ fn proxy_to_direct(a: Action) -> Action {
 }
 
 fn action_is_block(action: &str) -> bool {
-    let a = action.trim();
-    a.eq_ignore_ascii_case("block")
-        || a.eq_ignore_ascii_case("reject")
-        || a.eq_ignore_ascii_case("reject-drop")
+    let a = action.trim().to_ascii_lowercase();
+    // Loon/Surge 的拦截策略有一整个家族：REJECT / REJECT-DROP / REJECT-TINYGIF /
+    // REJECT-NO-DROP。DNS-only 模式下拦截必须并进 DNS 过滤索引，漏认任何一个
+    // 都会让该条规则在 DNS 层静默失效。
+    a == "block" || a == "deny" || a.starts_with("reject")
 }
 
 pub fn build_filter(cfg: &Config) -> FilterEngine {
@@ -2380,28 +2391,40 @@ mod tests {
 
     #[test]
     fn loon_rule_line_dns_source_loads() {
-        // 4.0.6：DNS 过滤源文件也可能是 Loon 规则行格式（广告 MITM 补充表）。
-        // 域名类进拦截集；IP-CIDR/URL-REGEX 等 DNS 层表达不了的跳过，不能误杀。
+        // 4.0.6/4.0.7：DNS 过滤源文件也可能是 Loon 规则行格式（广告 MITM 补充表）。
+        // 真实 Loon 行几乎都带第三段策略，必须剥掉再取值；DIRECT/PROXY 是白名单，
+        // 不能当拦截（误拦比漏拦更糟）。
         let mut f = FilterEngine::new();
         f.load_text(
-            "# NAME: 广告拦截（MITM 补充）\n\
-             DOMAIN-KEYWORD,-logging.nextmedia.com\n\
-             DOMAIN-KEYWORD,adserv\n\
-             DOMAIN-SUFFIX,.tracker.net\n\
+            "#!name=南门DNS 广告拦截（MITM 补充）\n\
+             # NAME: advertising\n\
+             DOMAIN-KEYWORD,-logging.nextmedia.com,REJECT\n\
+             DOMAIN-KEYWORD,adserv,REJECT\n\
+             DOMAIN-SUFFIX,.tracker.net,REJECT\n\
              DOMAIN,exact.example.com\n\
              DOMAIN-SUFFIX,policy.example.com,REJECT\n\
+             DOMAIN,white.example.com,DIRECT\n\
+             DOMAIN-SUFFIX,overlap.net,REJECT\n\
+             DOMAIN,sub.overlap.net,DIRECT\n\
+             DOMAIN-REGEX,^ad{1,3}s\\.foo\\.com$,REJECT\n\
              IP-CIDR,192.0.2.0/24,no-resolve\n\
-             URL-REGEX,^https://example\\.com/ads/\n",
+             URL-REGEX,^https://example\\.com/ads/,REJECT\n",
         );
         assert!(f.is_blocked("x-logging.nextmedia.com"));
         assert!(f.is_blocked("cdn.adserv.io"));
         assert!(f.is_blocked("a.tracker.net"));
         assert!(f.is_blocked("exact.example.com"));
         assert!(f.is_blocked("policy.example.com"));
-        assert!(!f.is_blocked("good.com"));
+        // 正则量词 {1,3} 里的逗号不能被当成策略分隔符切走。
+        assert!(f.is_blocked("ads.foo.com"));
+        assert!(f.is_blocked("addds.foo.com"));
+        // 白名单（DIRECT 行）必须放行，且优先级高于同域名的拦截。
+        assert!(!f.is_blocked("white.example.com"));
+        assert!(!f.is_blocked("sub.overlap.net"));
+        assert!(f.is_blocked("other.overlap.net"));
         // IP-CIDR/URL-REGEX 不进 DNS 拦截集，也不要把整行当域名误杀。
         assert!(!f.is_blocked("192.0.2.1"));
-        assert!(!f.is_blocked("example.com"));
+        assert!(!f.is_blocked("good.com"));
     }
 
     #[test]

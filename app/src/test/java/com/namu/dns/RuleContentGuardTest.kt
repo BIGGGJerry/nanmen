@@ -126,4 +126,24 @@ class RuleContentGuardTest {
         // 2 KEYWORD + 2 SUFFIX + 1 DOMAIN = 5；IP-CIDR/URL-REGEX 不计。
         assertEquals(5, DnsRuleContent.count(text))
     }
+
+    @Test
+    fun `dns rule count strips loon policy and keeps regex dollar`() {
+        // 4.0.7：真实 Loon 行几乎都带第三段策略，必须剥掉再取值；
+        // 正则里的 `$` 是行尾锚，不能被当成 adblock 修饰符截断；
+        // DIRECT/PROXY 是白名单——域名类仍算可识别规则，keyword/regex 白名单不计拦截条数。
+        val text = """
+            #!name=广告拦截（MITM 补充）
+            DOMAIN-KEYWORD,adserv,REJECT
+            DOMAIN-SUFFIX,.tracker.net,REJECT
+            DOMAIN,white.example.com,DIRECT
+            DOMAIN-REGEX,^ad{1,3}s\.foo\.com$,REJECT
+            DOMAIN-REGEX,^allow\.foo\.com$,DIRECT
+            DOMAIN-KEYWORD,allowme,DIRECT
+            IP-CIDR,192.0.2.0/24,no-resolve
+            DOMAIN-SUFFIX,tail.example.com,REJECT,no-resolve
+        """.trimIndent()
+        // KEYWORD(adserv) + SUFFIX(tracker) + DOMAIN(white) + REGEX(ad{1,3}s) + SUFFIX(tail) = 5
+        assertEquals(5, DnsRuleContent.count(text))
+    }
 }
