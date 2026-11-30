@@ -534,6 +534,9 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     let (sr, sw) = tokio::io::split(stream);
     let (pr, pw) = tokio::io::split(pipe_a);
     let label = node.label();
+    // 4.0.8：失败日志带上目标。只有节点名时，周期性握手超时永远查不出
+    // 是哪个域名/哪个 App 在反复拨号（真机曾每 8s 一条却无从定位）。
+    let target_label = format!("{}:{}", target.domain.clone().unwrap_or_else(|| target.ip.to_string()), target.port);
     tokio::spawn(async move {
         let mut request = request;
         let write_loop = async {
@@ -563,12 +566,12 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
                 r = &mut response_fut => match r {
                     Ok(r) => r,
                     Err(e) => {
-                        logging::warn("vmess", format!("{} 响应头握手失败: {}", label, e));
+                        logging::warn("vmess", format!("{} 响应头握手失败 -> {}: {}", label, target_label, e));
                         return;
                     }
                 },
                 r = &mut write_loop => {
-                    if let Err(e) = r { logging::warn("vmess", format!("{} 写失败 {}", label, e)); }
+                    if let Err(e) = r { logging::warn("vmess", format!("{} 写失败 -> {} {}", label, target_label, e)); }
                     return;
                 }
             }

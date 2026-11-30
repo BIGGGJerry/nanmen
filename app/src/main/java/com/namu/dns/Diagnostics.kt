@@ -88,12 +88,16 @@ object Diagnostics {
                     "从未"
                 },
         )
-        runCatching {
-            val f = ConfigStore.rulesFile(context, cfg.rulesUrl)
-            sb.appendLine(
-                "规则文件：${f.name}，${if (f.exists()) formatBytes(f.length()) else "不存在"}，" +
-                    "${if (f.exists()) countLines(f) else 0} 行",
-            )
+        // rulesUrl 是已废弃的旧订阅入口；未配置时不要打印「文件不存在」，
+        // 否则会被误读成规则集缓存丢失（实际生效的是 ads_files / RULE-SET 直读）。
+        if (cfg.rulesUrl.isNotBlank()) {
+            runCatching {
+                val f = ConfigStore.rulesFile(context, cfg.rulesUrl)
+                sb.appendLine(
+                    "旧订阅规则文件：${f.name}，${if (f.exists()) formatBytes(f.length()) else "不存在"}，" +
+                        "${if (f.exists()) countLines(f) else 0} 行",
+                )
+            }
         }
         runCatching {
             val f = ConfigStore.moduleBlockFile(context)

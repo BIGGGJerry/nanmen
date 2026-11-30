@@ -103,7 +103,23 @@ object ApplyCoordinator {
             out.add("生效 hijack：${dns?.optBoolean("hijack", true)}，block_aaaa：${dns?.optBoolean("block_aaaa", false)}")
             out.add("生效 ipv6：${json.optBoolean("ipv6", true)}，prefer_ipv6：${json.optBoolean("prefer_ipv6", false)}")
             out.add("生效 Fake-IP 排除：${dns?.optJSONArray("fake_ip_filter")?.length() ?: 0} 条，按域名策略：${dns?.optJSONArray("policies")?.length() ?: 0} 条")
-            out.add("内核已加载分流规则：${json.optJSONArray("rules")?.length() ?: 0} 条")
+            // 顶层 cfg.rules 只有十几行（RULE-SET 是引用行），直接报它的条数会误导成
+            // 「规则没加载」。真实条数以内核 ruleSources 展开统计为准，两项都给出。
+            val top = json.optJSONArray("rules")?.length() ?: 0
+            val expanded = runCatching {
+                val st = JSONObject(if (NativeCore.available) NativeCore.nativeStats() else "{}")
+                val rs = st.optJSONObject("ruleSources")
+                if (rs == null) -1 else {
+                    var total = 0
+                    val keys = rs.keys()
+                    while (keys.hasNext()) total += rs.optInt(keys.next())
+                    total
+                }
+            }.getOrDefault(-1)
+            out.add(
+                if (expanded > 0) "内核已加载分流规则：$expanded 条（展开后，含规则集；顶层引用行 $top 条）"
+                else "内核已加载分流规则：$top 条（顶层引用行，展开统计不可用）",
+            )
         } else {
             out.add("内核生效配置：尚未连接或尚未应用")
         }

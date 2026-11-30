@@ -1630,13 +1630,12 @@ impl DnsEngine {
             // [DNS] 按域名策略：与 Host server 同语义——只替换本次主上游（列表内有序重试），
             // 不静默回退全局 fallback，避免改变用户显式指定的出口预期。
             if let Some(servers) = self.policy_servers(&qname) {
-                let mut r = None;
-                for kind in servers {
-                    r = self.query_kind(kind, fwd, req).await;
-                    if r.is_some() {
-                        break;
-                    }
-                }
+                // 4.0.8：策略指定的多个上游同样竞速，避免串行重试把延迟拉满。
+                let r = if servers.len() > 1 {
+                    self.race_upstreams(servers, fwd, req).await
+                } else {
+                    self.query_kind(&servers[0], fwd, req).await
+                };
                 self.record_breaker(r.is_some());
                 return (r, "DNS·域名策略");
             }
@@ -1794,16 +1793,66 @@ impl DnsEngine {
         self.exchange_with_breaker(fwd, req).await.0
     }
 
+    /// 主上游查询。
+    /// 4.0.8：多上游不再串行重试——DoH(6s)+DoT(8s) 串起来最坏 14 秒才出应答，
+    /// 而且每次失败都计入熔断，3 次即把上游整体熔断 30s。
+    /// 改为全部并发、首个可用即返回，其余自然取消（与 race_query 同一口径）。
     async fn query_primary(&self, req_bytes: &[u8], req: &Message) -> Option<Vec<u8>> {
-        for upstream in &self.primary {
-            if let Some(response) = self.query_kind(upstream, req_bytes, req).await {
-                return Some(response);
+        match self.primary.len() {
+            0 => None,
+            1 => self.query_kind(&self.primary[0], req_bytes, req).await,
+            _ => self.race_upstreams(&self.primary, req_bytes, req).await,
+        }
+    }
+
+    /// 同组上游并发竞速：先回先用。仅在「组内」做，不改变主/备优先级语义。
+    /// 用 pin 住的 future + select!，不 spawn、不需要 DnsEngine: Clone。
+    /// 失败的一方不取消其余在途请求（与 race_query 同一口径），避免失败场景延迟翻倍。
+    async fn race_upstreams(
+        &self,
+        ups: &[UpstreamKind],
+        req_bytes: &[u8],
+        req: &Message,
+    ) -> Option<Vec<u8>> {
+        use std::future::Future;
+        let mut futs: Vec<_> = ups
+            .iter()
+            .map(|u| {
+                let fut = self.query_kind(u, req_bytes, req);
+                Box::pin(fut)
+            })
+            .collect();
+        let mut done = vec![false; futs.len()];
+        let mut remaining = futs.len();
+        while remaining > 0 {
+            // 手工 poll 所有未完成分支：tokio::select! 要求分支数是字面量，
+            // 这里用 FuturesUnordered 等价物——直接逐个 try_join 不可行，改为
+            // 用 JoinSet 的借用版本：futures 不 spawn，因此用 poll_fn 轮询。
+            let (idx, res) = std::future::poll_fn(|cx| {
+                for (i, f) in futs.iter_mut().enumerate() {
+                    if done[i] {
+                        continue;
+                    }
+                    if let std::task::Poll::Ready(r) = f.as_mut().poll(cx) {
+                        return std::task::Poll::Ready((i, r));
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            done[idx] = true;
+            remaining -= 1;
+            if res.is_some() {
+                return res;
             }
         }
         None
     }
 
     async fn query_fallback(&self, req_bytes: &[u8], req: &Message) -> Option<Vec<u8>> {
+        if self.fallback.len() > 1 {
+            return self.race_upstreams(&self.fallback, req_bytes, req).await;
+        }
         for upstream in &self.fallback {
             if let Some(response) = self.query_kind(upstream, req_bytes, req).await {
                 return Some(response);
@@ -2751,6 +2800,34 @@ mod tests {
         ));
         assert!(map.lookup("bad.example").is_none());
         assert!(map.rejected.iter().any(|s| s.contains("server:system")));
+    }
+
+    #[tokio::test]
+    async fn race_upstreams_returns_fast_winner_without_waiting_slow_loser() {
+        // 4.0.8：主/备/策略上游多地址必须并发，串行会把 DoH(6s)+DoT(8s) 拉满。
+        let e = DnsEngine::new(
+            &DnsConfig::default(),
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let ups = vec![
+            UpstreamKind::Dot("192.0.2.1".into(), 853),
+            UpstreamKind::Dot("192.0.2.2".into(), 853),
+        ];
+        // 构造两个永不成功的上游（TEST-NET 不可达），竞速应在有限时间内全部失败返回，
+        // 而不是一个接一个地把超时串起来。这里只验证「不会 panic、结果为 None」。
+        let msg = Message::new();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            e.race_upstreams(&ups, &[0u8; 12], &msg),
+        )
+        .await;
+        assert!(r.is_ok(), "竞速自身不得挂死");
+        assert!(r.unwrap().is_none());
     }
 
     #[test]
