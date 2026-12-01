@@ -53,6 +53,7 @@ data class NodeInfo(
     val allowedIps: String? = null,
     /** Hysteria2 端口跳跃表达式（Clash `ports` / 分享链接 `mport`），如 20000-30000,50000。 */
     val portHop: String? = null,
+    val pinSha256: String? = null,
 ) {
     private fun enc(s: String): String =
         java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
@@ -179,8 +180,22 @@ data class NodeInfo(
                 "vmess://" + Base64.encodeToString(json.toString().toByteArray(), Base64.NO_WRAP)
             }
             "hysteria2" -> buildString {
-                append("hysteria2://${enc(password ?: "")}@$hostPort")
+                val ports = portHop.orEmpty().split(',').mapNotNull { segment ->
+                    val bounds = segment.split('-', limit = 2)
+                    val first = bounds[0].trim().toIntOrNull()?.takeIf { it in 1..65535 }
+                        ?: return@mapNotNull null
+                    if (bounds.size == 1) {
+                        first.toString()
+                    } else {
+                        bounds[1].trim().toIntOrNull()
+                            ?.takeIf { it in first..65535 }
+                            ?.let { "$first-$it" }
+                    }
+                }.joinToString(",")
+                val address = if (ports.isBlank()) hostPort else "${hostPort.substringBeforeLast(':')}:$ports"
+                append("hysteria2://${enc(password ?: "").replaceFirst("%3A", ":")}@$address")
                 val q = mutableListOf<String>()
+                pinSha256?.let { q.add("pinSHA256=${enc(it)}") }
                 if ((method.equals("salamander", true) || method.equals("gecko", true)) && !flow.isNullOrBlank()) {
                     q.add("obfs=${method!!.lowercase()}")
                     q.add("obfs-password=${enc(flow)}")
@@ -272,6 +287,7 @@ data class NodeInfo(
         presharedKey?.let { put("preshared_key", it) }
         allowedIps?.let { put("allowed_ips", it) }
         portHop?.takeIf { it.isNotBlank() }?.let { put("port_hop", it) }
+        pinSha256?.let { put("pin_sha256", it) }
         if (group.isNotBlank()) put("group", group)
         udp?.let { put("udp", it) }
         put("nodeId", nodeId)
@@ -323,6 +339,7 @@ data class NodeInfo(
             presharedKey = if (o.has("preshared_key") && !o.isNull("preshared_key")) o.optString("preshared_key") else null,
             allowedIps = if (o.has("allowed_ips") && !o.isNull("allowed_ips")) o.optString("allowed_ips") else null,
             portHop = if (o.has("port_hop") && !o.isNull("port_hop")) o.optString("port_hop") else null,
+            pinSha256 = if (o.has("pin_sha256") && !o.isNull("pin_sha256")) o.optString("pin_sha256") else null,
             group = o.optString("group", ""),
             udp = if (o.has("udp") && !o.isNull("udp")) o.optBoolean("udp") else null,
             nodeId = o.optString("nodeId", "").trim(),

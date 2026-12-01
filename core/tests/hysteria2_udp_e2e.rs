@@ -9,18 +9,20 @@ use nanmen_core::config::{Node, Target};
 use nanmen_core::proto::hysteria2;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 
 fn io_err(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::Other, msg.into())
 }
 
-async fn start_hysteria_udp_server(
-    password: String,
-) -> io::Result<(SocketAddr, tokio::task::JoinHandle<io::Result<()>>)> {
+type Hy2Server = (SocketAddr, String, tokio::task::JoinHandle<io::Result<()>>);
+
+async fn start_hysteria_udp_server(password: String) -> io::Result<Hy2Server> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
         .map_err(|e| io_err(format!("生成测试证书失败: {}", e)))?;
     let cert_der = CertificateDer::from(cert.cert);
+    let pin = format!("{:x}", Sha256::digest(cert_der.as_ref()));
     let key_der = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
 
     let mut tls = rustls::ServerConfig::builder()
@@ -114,13 +116,13 @@ async fn start_hysteria_udp_server(
         let _ = echo.await;
         Ok(())
     });
-    Ok((addr, task))
+    Ok((addr, pin, task))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hysteria2_udp_datagram_round_trip_and_fragments() -> io::Result<()> {
     let password = "hy-udp-pass".to_string();
-    let (server_addr, server_task) = start_hysteria_udp_server(password.clone()).await?;
+    let (server_addr, _, server_task) = start_hysteria_udp_server(password.clone()).await?;
     let node = Node {
         name: "hysteria2-udp-e2e".into(),
         kind: "hysteria2".into(),
@@ -163,6 +165,81 @@ async fn hysteria2_udp_datagram_round_trip_and_fragments() -> io::Result<()> {
     assert_eq!(echoed, big);
 
     drop(assoc);
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "等待真实的 30 秒端口切换周期"]
+async fn hysteria2_quic_session_survives_port_hop() -> io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::time::{sleep, timeout};
+
+    let password = "hy-hop-pass".to_string();
+    let (backend, _, server_task) = start_hysteria_udp_server(password.clone()).await?;
+    let mut ports = Vec::new();
+    let mut seen = Vec::new();
+    let mut tasks = Vec::new();
+    // 两个前端 UDP 端口转发到同一 QUIC 服务端，各自使用独立源地址。
+    for _ in 0..2 {
+        let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        upstream.connect(backend).await?;
+        ports.push(front.local_addr()?.port().to_string());
+        let used = Arc::new(AtomicBool::new(false));
+        seen.push(used.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut peer = None;
+            let mut from_client = vec![0; 65535];
+            let mut from_server = vec![0; 65535];
+            loop {
+                tokio::select! {
+                    recv = front.recv_from(&mut from_client) => {
+                        let (len, addr) = recv?;
+                        peer = Some(addr);
+                        upstream.send(&from_client[..len]).await?;
+                        used.store(true, Ordering::Relaxed);
+                    }
+                    recv = upstream.recv(&mut from_server) => {
+                        let len = recv?;
+                        if let Some(addr) = peer {
+                            front.send_to(&from_server[..len], addr).await?;
+                        }
+                    }
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), io::Error>(())
+        }));
+    }
+
+    let node = Node {
+        name: "hy2-hopping".into(),
+        kind: "hysteria2".into(),
+        server: "127.0.0.1".into(),
+        port: backend.port(),
+        password: Some(password),
+        sni: Some("localhost".into()),
+        insecure: Some(true),
+        port_hop: Some(ports.join(",")),
+        ..Default::default()
+    };
+    let mut session = hysteria2::connect_udp(&node).await?;
+    let target = Target { ip: "192.0.2.1".parse().unwrap(), port: 5353, domain: None };
+    session.send_packet(&target, b"before-hop")?;
+    let (_, before) = timeout(Duration::from_secs(5), session.recv_packet()).await??;
+    assert_eq!(before, b"before-hop");
+
+    timeout(Duration::from_secs(43), async {
+        while !seen.iter().all(|port| port.load(Ordering::Relaxed)) {
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await?;
+    session.send_packet(&target, b"after-hop")?;
+    let (_, after) = timeout(Duration::from_secs(5), session.recv_packet()).await??;
+    assert_eq!(after, b"after-hop");
+    drop(session);
+    for task in tasks { task.abort(); }
     server_task.abort();
     Ok(())
 }
@@ -228,7 +305,7 @@ async fn start_obfs_server_proxy(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hysteria2_salamander_obfs_udp_round_trip() -> io::Result<()> {
     let password = "hy-salamander-pass".to_string();
-    let (server_addr, server_task) = start_hysteria_udp_server(password.clone()).await?;
+    let (server_addr, _, server_task) = start_hysteria_udp_server(password.clone()).await?;
     let psk: &'static [u8] = b"obfs-pass";
     let (front_addr, proxy_task) = start_obfs_server_proxy(server_addr, psk, false).await?;
     let node = Node {
@@ -274,7 +351,7 @@ async fn hysteria2_salamander_obfs_udp_round_trip() -> io::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hysteria2_gecko_obfs_udp_round_trip() -> io::Result<()> {
     let password = "hy-gecko-pass".to_string();
-    let (server_addr, server_task) = start_hysteria_udp_server(password.clone()).await?;
+    let (server_addr, _, server_task) = start_hysteria_udp_server(password.clone()).await?;
     let psk: &'static [u8] = b"gecko-pass";
     let (front_addr, proxy_task) = start_obfs_server_proxy(server_addr, psk, true).await?;
     let node = Node {
@@ -314,5 +391,29 @@ async fn hysteria2_gecko_obfs_udp_round_trip() -> io::Result<()> {
     drop(assoc);
     proxy_task.abort();
     server_task.abort();
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn hysteria2_pins_self_signed_leaf_and_keeps_default_chain_validation() -> io::Result<()> {
+    let auth = "user:pass".to_owned();
+    for (matched, insecure, expected) in [(true, true, true), (false, true, false), (true, false, false)] {
+        let (addr, pin, server) = start_hysteria_udp_server(auth.clone()).await?;
+        let uri = format!(
+            "hy2://{auth}@127.0.0.1:{}/?sni=localhost&insecure={}&pinSHA256={}",
+            addr.port(),
+            u8::from(insecure),
+            if matched { pin } else { "00".repeat(32) },
+        );
+        let nodes = nanmen_core::subscribe::parse_subscription(&uri).nodes;
+        assert_eq!(nodes.len(), 1);
+        let result = tokio::time::timeout(Duration::from_secs(3), hysteria2::connect_udp(&nodes[0]))
+            .await
+            .expect("本机 QUIC TLS 握手应在时限内结束");
+        assert_eq!(result.is_ok(), expected);
+        drop(result);
+        server.abort();
+    }
     Ok(())
 }

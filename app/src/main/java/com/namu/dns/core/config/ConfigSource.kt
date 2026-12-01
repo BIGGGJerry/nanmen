@@ -1085,6 +1085,7 @@ private fun parseLoonNode(
                 tls = true, flow = hysteria2Obfs,
                 // 端口跳跃：Clash 用 ports=，hy2 分享链接用 mport=，原样交给内核随机选端口。
                 portHop = (opts["ports"] ?: opts["mport"])?.takeIf { it.isNotBlank() },
+                pinSha256 = opts["pinsha256"] ?: opts["pin-sha256"],
             )
         }
         "anytls" -> {

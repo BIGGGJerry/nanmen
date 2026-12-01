@@ -6,6 +6,35 @@ import org.junit.Test
 
 class Hysteria2ShareLinkTest {
     @Test
+    fun `hysteria2 share link keeps IPv6 and the port range`() {
+        val node = NodeInfo(
+            name = "HY2",
+            type = "hysteria2",
+            server = "2001:db8::1",
+            port = 443,
+            password = "test pass",
+            portHop = "20000-20005, 30000",
+        )
+        assertEquals("hysteria2://test%20pass@[2001:db8::1]:20000-20005,30000#HY2", node.shareLink())
+    }
+
+    @Test
+    fun `hysteria2 stores and exports the certificate pin and full auth`() {
+        val pin = List(32) { "AB" }.joinToString(":")
+        val node = NodeInfo(
+            name = "HY2", type = "hysteria2", server = "hy.example.com", port = 443,
+            password = "user:p@ss:word", insecure = true, pinSha256 = pin,
+        )
+        val restored = NodeInfo.fromJson(node.toJson())
+        assertEquals(pin, restored.pinSha256)
+        assertEquals(node.password, restored.password)
+        val link = restored.shareLink()
+        assertTrue(link.startsWith("hysteria2://user:p%40ss%3Aword@hy.example.com:443?"))
+        assertTrue(link.contains("pinSHA256=" + pin.replace(":", "%3A")))
+        assertTrue(link.contains("insecure=1"))
+    }
+
+    @Test
     fun `hysteria2 salamander share link keeps obfs password`() {
         val node = NodeInfo(
             name = "Salamander 节点",

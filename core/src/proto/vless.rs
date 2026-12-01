@@ -3,6 +3,7 @@ use crate::logging;
 use crate::outbound::{encode_vless_addr, io_err, tls_connect, BoxStream};
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
@@ -230,8 +231,10 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     }
 
     let (pipe_a, pipe_b) = tokio::io::duplex(128 * 1024);
+    let error = BridgeError::default();
+    let bridge_error = error.clone();
     tokio::spawn(async move {
-        bridge_stream(stream, pipe_a).await;
+        bridge_stream(stream, pipe_a, bridge_error).await;
     });
 
     logging::info(
@@ -242,7 +245,7 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
             crate::outbound::display_target(&target)
         ),
     );
-    Ok(Box::new(pipe_b))
+    Ok(Box::new(VlessStream { inner: pipe_b, error }))
 }
 
 /// 建立 VLESS UDP 会话：只写请求头（命令 2 + 唯一目标地址），返回裸流。
@@ -289,7 +292,63 @@ fn hex_val(b: u8) -> io::Result<u8> {
     }
 }
 
-async fn bridge_stream(mut stream: BoxStream, pipe: DuplexStream) {
+/// 桥接层读到的错误要交回应用侧：直接记日志会让调用方看到「正常 EOF」，
+/// 上层只能报「未返回数据」（gRPC 拒绝就是典型）。
+#[derive(Clone, Default)]
+struct BridgeError(Arc<Mutex<Option<io::Error>>>);
+
+impl BridgeError {
+    fn set(&self, err: io::Error) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+    }
+
+    fn take(&self) -> Option<io::Error> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+struct VlessStream {
+    inner: DuplexStream,
+    error: BridgeError,
+}
+
+impl AsyncRead for VlessStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let can_read = buf.remaining() > 0;
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if can_read && matches!(result, Poll::Ready(Ok(()))) && before == buf.filled().len() {
+            if let Some(err) = self.error.take() {
+                return Poll::Ready(Err(err));
+            }
+        }
+        result
+    }
+}
+
+impl AsyncWrite for VlessStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn bridge_stream(mut stream: BoxStream, pipe: DuplexStream, error: BridgeError) {
     let (mut sr, mut sw) = tokio::io::split(&mut stream);
     let (mut pr, mut pw) = tokio::io::split(pipe);
     let read_loop = async {
@@ -312,16 +371,26 @@ async fn bridge_stream(mut stream: BoxStream, pipe: DuplexStream) {
             }
             sw.write_all(&buf[..n]).await?;
         }
-        Ok::<(), io::Error>(())
+        // 客户端写侧结束必须**传到传输层**：h2/gRPC 要看到 END_STREAM 才会
+        // 把请求体判为完整，否则服务端一直等剩余字节，双方超时。
+        sw.shutdown().await
     };
     tokio::pin!(read_loop);
     tokio::pin!(write_loop);
     // 半关闭语义：写侧先结束（客户端 FIN）时继续读完服务端响应，不能直接丢弃读侧。
     tokio::select! {
-        r = &mut read_loop => { if let Err(e) = r { logging::warn("vless", format!("读失败 {}", e)); } }
+        r = &mut read_loop => {
+            if let Err(e) = r {
+                logging::warn("vless", format!("读失败 {}", e));
+                error.set(e);
+            }
+        }
         r = &mut write_loop => {
             if let Err(e) = r { logging::warn("vless", format!("写失败 {}", e)); }
-            if let Err(e) = read_loop.await { logging::warn("vless", format!("读失败 {}", e)); }
+            if let Err(e) = read_loop.await {
+                logging::warn("vless", format!("读失败 {}", e));
+                error.set(e);
+            }
         }
     }
 }

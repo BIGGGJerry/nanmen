@@ -28,9 +28,12 @@ object PrivateDnsController {
         val mode = Settings.Global.getString(cr, "private_dns_mode") ?: "opportunistic"
         val host = Settings.Global.getString(cr, "private_dns_specifier") ?: ""
         val settings = App.container.settings
-        settings.setPrivateDnsSnapshot(mode, host, pending = true)
+        val pending = settings.privateDnsPending()
+        // 快速重连时继承原来的备份，不能用已被接管的 off 覆盖它。
+        if (pending && mode == "off") return true
+        if (!pending) settings.setPrivateDnsSnapshot(mode, host, pending = true)
         val ok = su("settings put global private_dns_mode off") == 0
-        if (!ok) settings.setPrivateDnsPending(false)
+        if (!ok && !pending) settings.setPrivateDnsPending(false)
         return ok
     }
 

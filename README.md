@@ -1,33 +1,117 @@
+# 南门 DNS 4.2（内核 1.17.15，versionCode 207）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+>
+> **历史版本**：[4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [4.1.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.9) · [4.1.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-01 4.2 正式版（由 4.1.11 增量升级后统一版本号，4.1.11 未单独发布）。本版是**进程级所有权 + 提交版本化**的一轮，四条主线：
+> ① **VPN 内核/状态/Private DNS 按进程级所有权归属**（`NamuVpnService.kt`、`NamuApp.kt`、`PrivateDnsController.kt`）：新增 `owner`、`nativeOwner`、`privateDnsOwner` 三个所有者指针，`isCurrent(gen) = owner === this && gen == vpnGen && !stopping`。`startNative()` 在 `nativeLock` 内先结束旧实例的引擎再移交所有权；`stopNativeIfOwned()` 只停自己持有的引擎，旧服务的 `onDestroy` 回调不会再关掉新连接的 native。Private DNS 接管同样按 owner 归还；快速重连时若备份仍处于 pending，不用已被接管的 `off` 覆盖它。进程启动时的残留恢复改走 `NamuVpnService.restoreStalePrivateDns()`，只在没有活跃 owner 时执行。
+> ② **配置提交按版本编号**（`ApplyCoordinator.kt`）：`revision` 单调递增，每次 `requestApply` 都进一版；`onServiceResult(attempt, …)` 只有 `attempt == revision` 才清「应用中」并写结果，**过期结果不影响新请求的状态**；应用失败不再回滚壳层配置，用户已保存的改动保留下来供修正后再次应用（内核侧的回退仍由服务负责）。`onServiceStopped()` 统一清 `applying`/`lastAppliedJson`。
+> ③ **Hysteria2 证书指纹与凭据**（`config.rs`、`hysteria2.rs`、`outbound.rs`、`subscribe.rs`、`Models.kt`）：新增 `pin_sha256`（别名 `pinSHA256`/`pin-sha256`），接受十六进制与冒号分隔两种写法，校验服务端叶证书 DER 的 SHA-256 并覆盖 TLS 握手签名；格式非法直接报错而不是静默放行。导入与分享保留完整的 `username:password`（含 URI 百分号编码字符）。**4.1.10 及更早版本导入过的指纹/用户名密码节点需要用原链接重新导入，订阅节点刷新订阅即可。**
+> ④ **WireGuard 复用与健康检查**（`wg_tunnel.rs`、`wireguard.rs`）：隧道复用前比对握手与接口参数（对端公钥、PSK、内层地址、MTU），参数变了就重握手，不再拿旧隧道硬套。健康检查的 DNS 解析、拨号与 HTTP 请求共用一个超时；`resolve_target_ip()` 让拨号与探测走同一套地址选择，allowed-ips 之外的地址直接给「旁路」诊断，不会把直连 200 当成隧道健康。
+> ⑤ **HTTP/2 与 gRPC 传输**（`h2.rs`、`grpc.rs`）：h2 用 `ResponseStream` 同时驱动上传与响应头，响应头没到也能先上行；遇到 400 时用保留的可重放前缀退回裸 Host，只重试一次。gRPC 解析响应头与 trailers 里的 `grpc-status`，Trailers-Only 响应（错误直接放在首批头）也能把 RPC 错误返回给调用方。
+> ⑥ 内核升级为 nanmen_core-1.17.15；Rust 548 项、壳层 383 项。
+
+
+- VPN 内核和状态归当前服务会话所有，旧服务停止回调不能关闭新的连接。配置应用结果按提交版本区分，失败时保留已保存的改动，供检查和重新应用。
+- Hy2 导入和分享保留完整的用户名密码及 SHA-256 证书指纹。提供指纹时校验服务端叶证书及握手签名。已用 4.1.10 或更早版本导入过的相关节点需用原链接重新导入，订阅节点可刷新原订阅。
+- WireGuard 更换对端公钥、预共享密钥、内层地址或 MTU 后会使用新配置建隧道。健康检查的 DNS、拨号及 HTTP 请求共用一个超时，且拒绝把直连响应当作隧道可用。
+- HTTP/2 在响应头到达前即可上传，保留可完整重放的裸 Host 重试。gRPC 将响应头或尾部的 RPC 错误传递给调用方。
+
+## 南门 DNS 4.1.10（内核 1.17.13，versionCode 206）
+
+> **4.1.10 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.10-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.10-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.10-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+>
+> **历史版本**：[4.1.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.9) · [4.1.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.8) · [4.1.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.7) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-01 4.1.10 正式版：第五轮审计 5 项，全部对照官方实现定修法。
+> ① **WireGuard 停止取消在途首连**（`proto/wg_tunnel.rs`）：`shutdown_all()` 在同时持有隧道表与 flight 表的锁时推进代际，并给每个在途 flight 发取消信号；建连任务 `select!` 竞速「取消」与「建隧道」，停止时连 DNS、UDP 初始化与第一个握手一起取消，不再等 5s 超时。重连拿到的是当前代际的 flight，旧任务结束只释放自己的 key，不会清掉新登记。`connect()` 入口、复用命中、等待结果后各核对一次 epoch。
+> ② **失败发布与回滚不再脱离会话**（`NamuVpnService.kt` / `ApplyCoordinator.kt`）：所有失败路径统一走 `reportApplyFailure(gen)` → `publishIfLive(gen)`，代际核对、`onServiceResult` 与壳状态回滚在同一个 `lifecycleLock` 临界区；热重载的 native 调用在 `nativeLock` 内复核 `gen != vpnGen`，停止后不再进入回滚。重建连续失败时，只有仍在当前会话才执行 `stopVpn()`。
+> ③ **Hysteria2 多端口**（`proto/hysteria2.rs` / `subscribe.rs` / `Models.kt`）：导入接受官方 authority 端口范围、`mport` 与 Clash `ports`；分享链接导出范围（IPv6 保留方括号）。运行侧把端口跳跃下沉到 UDP 中继——**同一条 QUIC 会话每 30 秒换一个外部端口**，旧 socket 多留一轮让在途包落地；首拨超时或瞬态失败可在候选池里换端口重试。对照 sing-box `server_ports` 与 mihomo `ports` 的会话级换端口语义。
+> ④ **gRPC / HTTP2 上行按发送窗口分块**（`proto/grpc.rs` / `proto/h2.rs`）：新增 `send_with_capacity`，`reserve_capacity` 后按 `poll_capacity` 返回的可用窗口分块 `send_data`；窗口为 0 时挂起等待，应用侧读得慢会真正传回上游背压。h2 下行改为「写成功才归还窗口」。
+> ⑤ **互操作判定收紧**（`core/tests/interop_official.rs` / `anytls_e2e.rs`）：响应必须是完整 HTTP——2xx、`Content-Length` 与实际正文一致、chunked 终止块与 trailer 读完；读超时、读错误、HTTP 错误、正文截断一律判失败。AnyTLS 测试保留内部读取错误。
+
+> 验证：Rust 主机测试 539 项；单独跑真实 30 秒 Hy2 同会话换端口收发；NDK r28c 重编双 ABI（LOAD 段 16KB 对齐）；`verifyKernel` + 378 项 JVM 单测 + 调试包构建通过。设备侧仍需真机验收。
+
+# 南门DNS 4.1.9 正式版（内核 1.17.12，versionCode 205）
+
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.1.9/NanmenDNS-4.1.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.1.9/NanmenDNS-4.1.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.1.9/NanmenDNS-4.1.9-mapping.zip)
+
+> 2026-12-01 4.1.9 正式版：第四轮审计 5 项。
+> ① WireGuard 关闭信号独立于建连队列（`AtomicBool` + `Notify`），队列满也不漏关；rekey 握手可被 50ms 粒度的关闭信号打断；新增 `EPOCH` 代际，`shutdown_all` 与 `registry_put` 同锁比对，停止期间完成的握手不会重新登记；登记改为按身份（`Arc::ptr_eq`）摘表。
+> ② 壳层回滚把代际核对与写盘放进同一 `lifecycleLock`（`restoreShellIfLive(gen)`），重建成功提交整体并入 `publishIfLive`。
+> ③ Hysteria2 `ports`/`mport` 接进 Rust 导入器，坏表达式回落固定端口；补握手期 reset/超时换端口重试。
+> ④ gRPC `MultiHunk` 按 Xray `stream.proto` 遍历所有 `0x0A+varint+data` 段按序拼接，旧实现只认单段会把 protobuf 包装当数据交给上层。
+> ⑤ AnyTLS 测试改按现行语义（settings v≥2、空 SYN、目标地址在首个 PSH），互操作测试从「只打印」改为汇总断言——收紧后首次运行即抓出端口跳跃的一例瞬态失败。
+
 # 南门DNS 4.1.8 正式版（内核 1.17.11，versionCode 204）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
->
-> **历史版本**：[4.1.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.2) · [4.0.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.1.8/NanmenDNS-4.1.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.1.8/NanmenDNS-4.1.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.1.8/NanmenDNS-4.1.8-mapping.zip)
 
-> 2026-12-01 4.1.8 正式版（含 4.1.3–4.1.7 中间构建，均未单独发布）：对照官方服务端做全协议互操作实测，修复实测暴露的协议缺陷，并修复两组代码审计发现的 DNS 规则 / WireGuard / VPN 生命周期问题。
-> ① Snell v1–v3（`proto/snell.rs`）：官方协议没有「连接状态块」，旧实现发完请求头先等状态，与 mihomo 服务端互相等死（服务端已拨通目标，客户端仍在等）。改为发完请求头即返回，读任务懒初始化密钥，首个下行块剥 `0x00`(CommandTunnel)、`0x02` 错误块正确报错；读侧任何失败立即关闭内层写端，调用方不再挂起。
-> ② gRPC/gun（`proto/grpc.rs`）：消息体从裸字节改为官方 protobuf `Hunk{bytes data=1}`（`0x0A`＋varint 长度＋数据，Xray 与 sing-box 默认 proto codec），下行非 Hunk 兼容裸数据；响应头校验移入下行任务——grpc-go/sing-box 要等首条请求消息才回响应头，旧实现在建连路径等头会互等。
-> ③ h2（`proto/h2.rs`）：sing-box 服务端按 request.Host 精确匹配 host 列表，官方客户端 `:authority` 不自动加端口。先试 `host:port`（CDN 友好），HTTP 400 时自动退回不带端口重试一次。
-> ④ Hysteria2 端口跳跃：支持 Clash `ports=` 与分享链接 `mport=`（如 `20000-30000,50000`），每次新连接随机选端口（与官方一致）；节点编辑器新增「端口跳跃」字段，TCP/UDP 共用。
-> ⑤ AnyTLS（4.1.7 修复，本版包含）：SYN 不带数据、目标地址走流内首条 PSH、settings `v=2`、补心跳 8/9 应答。
-> ⑥ DNS 引擎（`engine.rs`）：sing-box `domain:["."]` 等空值不再「计 1 条实插 0 条」，与纯文本同口径 normalize＋valid_host，计数＝实际入库；空 `domain_regex`（含 Loon `DOMAIN-REGEX,` 空值）拒载——空正则匹配一切会误拦全网；`@@` 白名单与 `$important` 计入条数，只含这两类的源不再被按 0 条误拒。
-> ⑦ WireGuard 测速（`outbound.rs`/`wireguard.rs`/`strategy.rs`）：预检认 `wg` 别名；抽出 `select_inner_target_ip` 与 connect 共用，多 IP 域名按内层地址族选出「将拨的 IP」再判 allowed-ips，预检 IP 与实际拨号 IP 必然一致；allowed-ips 之外记 `ProbeFail::Bypass`，策略组不累计失败、不剔除正常分流节点。
-> ⑧ WireGuard 生命周期（`wg_tunnel.rs`/`lib.rs`）：`stop_engine()` 向所有存活隧道发 `Cmd::Close` 并清空复用表，VPN 断开后旧隧道不再 rekey/保活发包；共享握手 flight 改为建连任务完成时自己摘登记，全部等待者取消也不残留上次结果。
-> ⑨ VPN 服务代际（`NamuVpnService.kt`）：热重载因停止/换代取消时不再走失败回滚、不再把旧壳快照写回用户刚保存的配置；隧道重建的成功提交/配置拒绝/失败停止三分支全部校验 `vpnGen`。
-> ⑩ 内核升级为 nanmen_core-1.17.11。
+> 2026-12-01 4.1.8 正式版：全协议互操作实测（sing-box 1.14.6 + mihomo）后修的协议层缺陷：WireGuard 隧道生命周期与复用、Hysteria2 端口跳跃、gRPC 多段解码、AnyTLS v2 语义对齐。
 
-> 验证：内核单测 430/430、壳层单测 377/377 通过。官方服务端互操作（sing-box 1.14.6＋mihomo 1.19.34）21 项全过：TCP 11 项（SS/SOCKS5/HTTP/Trojan/VLESS/VMess/TUIC/Hysteria2/Hysteria2＋Salamander/AnyTLS/Snell v3）、传输变体 4 项（VLESS-WS/VMess-WS/VLESS-H2/VLESS-gRPC）、端口跳跃 6 连测。互操作用例已转正为 `core/tests/interop_official.rs`（默认 ignore，头部注明服务端准备方式）。`verifyKernel`/`lintVitalRelease`/`assembleRelease` 通过，签名与上一版一致，可覆盖安装。边界：Snell v1/v2 未单独跑服务端实测（v3 已实测 AES 路径）；Reality 与 TUIC/SS 的 UDP 变体本轮未测；AnyTLS padding scheme 未实现（不影响互通）。
 
-# 南门DNS 4.1.2 正式版（内核 1.17.6，versionCode 198）
+- VPN 热重载的失败结果和旧配置恢复与会话代际一起检查，覆盖 MITM 证书失败。
+- WireGuard 停止时取消在途首连。重连使用当前会话的握手结果。
+- Hysteria2 支持官方多端口分享链接，保留订阅端口范围。每 30 秒切换当前 QUIC 会话的外部 UDP 端口。首拨超时可在预算内改用另一候选端口。
+- gRPC 和 HTTP/2 上传等待发送窗口。互操作测试将超时、读取错误、HTTP 错误和正文截断判为失败。
 
-> 2026-11-30 4.1.2 正式版：修复 4.1.1 的 WireGuard 阻断缺陷与发布流程问题。
-> ① WireGuard 握手 KDF 不符合规范（`proto/wireguard.rs::kdf`）：原实现把 prk 直接当新链密钥、后续 HMAC 仍以旧链密钥为 key，与内核 noise.c 的 HKDF 不一致，任何真实服务端都解不开 encrypted_static，表现为 5 秒「握手超时」。改为 RFC 5869 HKDF（prk = HMAC(ck, 输入)，T1 = HMAC(prk, 0x1) 作新 ck，Ti = HMAC(prk, T(i-1) || i)），并加入按内核实现独立算出的已知答案向量；包内原「responder」测试复用同一个 kdf，自洽但抓不到此错，现改为独立展开。
-> ② WireGuard 隧道（`proto/wg_tunnel.rs`）：socket 发送缓冲满时不再直接拆连接，未写入的尾部留到 ACK 腾出空间后再送（旧实现上传超过 64KiB 几乎必断）；背压信号量改在块被隧道吃下时归还（旧实现在下行路径归还，纯上传 64 块后写端永久挂起）；rekey 等待期间到达的下行数据包回灌接收队列而不是丢弃；忽略上一次握手的迟到响应。
-> ③ 发布流程：`scripts/m0_validate.py` 不再写死 versionName 2.6.4 / fixtures 48，源码哈希改用 `kernel_inputs.py` 同算法，新增节点样本孤儿校验——此前在 4.0.1+ 包里永远 exit 1，连带 `m0_clean_build.sh` 开头即中止；`core/tests/compat_fixtures.rs` 的过期断言（WireGuard 不支持）改为导入断言，兼容矩阵 N13 / NODE-WG 同步为 supported（runtime_verified: false）。
-> ④ Loon `[Proxy]` WireGuard 节点补齐 `allowed-ips`（此前被丢弃，内核会按全量走隧道处理）；README 补 4.0.9–4.1.1 变更记录；`docs/M4_PROTOCOL_CAPABILITY_MATRIX.md` 登记 Snell / WireGuard / h2 传输。
-> ⑤ 内核升级为 nanmen_core-1.17.6。Rust 测试 510/510 通过（4.1.1 为 509/510），壳层单测 373/373，lint 0 错误 0 警告。WireGuard 握手仅完成协议层已知答案与环回验证，未在真实服务端上跑过，待真机验证。
+# 南门DNS 4.1.7 正式版（内核 1.17.11，versionCode 203）
 
-> 验证：Rust 测试 510 项、壳层 373 项单测通过；lint 0 error、0 warning；`verifyKernel` 通过，双 ABI 16KB 对齐；签名与上一版一致，可覆盖安装。`scripts/m0_validate.py` 在本包内 errors: []。
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.7-source.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+
+> 2026-12-01 4.1.7 正式版：修复第六轮审计 7 条（DNS 全入口内核校验、WG 测速与隧道生命周期、VPN 全路径代际）。
+> ① DNS 换源/同步的真正口径：新增 `nativeCountDnsRules`——壳层把文本（或 sing-box JSON）交给内核 `FilterEngine` 逐行 `add_line`/`load_singbox_source` 解析，返回**内核真能装进拦截表的条数**。导入、换源、日常同步三处都以它为准（native 不可用才回退 Kotlin 计数）。同时修正 Kotlin fallback：`||ads.example^$third-party` 这类带 `$` 条件、内核整条 skip 的规则不再计入；`\Q…\E`、`\h/\H/\G/\R/\X` 这些 JVM 认而 Rust regex 拒的构造一并拦截。
+> ② WireGuard 测速与隧道分离：allowed-ips 未覆盖测速目标时，探测直接返回新的 `bypass` 失败桶「测速目标不经过 WireGuard 隧道」，不再把「直连拿到 200」记成节点健康。业务流量的分流行为不变。
+> ③ VPN 全路径代际：热重载、切网重建、配置回滚、启动失败回调统一走 `publishIfLive(gen)`——代际与运行态校验和 `markConnected`/`onServiceResult` 在同一临界区，停止后旧任务不会再写回「已连接」。`onDestroy` 改为只要未进入停止流程就作废代际并清理，服务在启动阶段被销毁时旧启动线程不会继续提交 TUN。
+> ④ 隧道驱动迁到常驻 runtime：WireGuard 的建连任务与 driver 一律 spawn 到 `wg_runtime()`，不再挂在调用方的临时 Tokio 运行时上。手动测速用临时 runtime 建出的隧道，测速返回后不会被一起 drop，VPN 正在复用的隧道不会被带断。
+> ⑤ 并发首连补两处窗口：`build_tunnel` 开头再查一次全局隧道表（查表与登记是两步，避免「刚建好又被握手一遍」）；建连任务独立 spawn，发起请求超时取消时等待者仍共享同一次尝试，不会各自重发。
+> ⑥ IPv6 字面量测速：`probe_host()` 用类型化 `Url::host()` 归一化主机——`host_str()` 的 `[::1]` 方括号不再让 `parse::<IpAddr>()` 失败而留下 `0.0.0.0` 占位，TLS 也不再用带方括号的 ServerName；只有 HTTP `Host:` 头按规范保留方括号。
+> ⑦ sing-box DNS 源日常同步：`DnsRuleContent.count` 遇到 `{"rules":…}` 走 sing-box 解析分支，合法 JSON 不再被纯文本计数误判成 0 条。
+
+> 2026-11-30 4.1.6 正式版：修复第五轮审计 5 条（WireGuard 失败合并与端点族、DNS 全入口正则校验、VPN 启停串行化、测速 IP 目标）。
+> ① WireGuard 并发首连：建隧道改为 single-flight——同一节点的并发请求共享**同一次尝试**，失败结果也共享。此前只共享成功：无人应答时每个等待者各等 5s 超时，6 个并发就是 30s，并把握手包放大成 6 倍；旧失败用例因提前 `abort` 收包端触发 ICMP `Connection refused` 而假通过，现已改为「端口全程监听、每次握手都等满超时」并验证 6 个请求共用一次失败。
+> ② DNS 正则校验补齐全部入口：`RustRegexCompat.accepts()` 统一判定（JVM 编得过且 Rust `regex` 认），日常同步的 `DnsRuleContent` 与 sing-box JSON 的 `domain_regex` 都接入——只含 `(?=ads)` 的源不会再被当成有效规则替换旧缓存、装入 0 条。
+> ③ VPN 启停串行化：新增 `lifecycleLock`，`startVpn` 的检查与置位、提交、发布（`onServiceResult`/`markConnected`/监听注册/UID 发布）与 `stopVpn` 的置位/清场、停止收尾回调全部进同一临界区，消除「检查通过后停止先清场、启动随后又注册回来」的 TOCTOU。
+> ④ WireGuard 外层 UDP 按**服务端端点**选地址族：内层配 IPv4、服务端只有 AAAA 的双栈节点不再绑 `0.0.0.0` 跨族连接失败。
+> ⑤ 测速 URL 写成 IP 时直接把该 IP 写入目标：`https://1.1.1.1/` 不再拿占位 `0.0.0.0` 参与 allowed-ips 判定与内层拨号。
+> ⑥ 内核升级为 nanmen_core-1.17.10。
+
+> 2026-11-30 4.1.5 正式版：修复第四轮审计 4 条（WireGuard Fake-IP 与地址族、DNS 正则兼容性、VPN 副作用代际、并发成功路径）。
+> ① WireGuard 目标地址：Fake-IP 判定改为直接复用内核 `outbound::is_fake_ip`，同时覆盖 IPv4 `198.18.0.0/15` 与 IPv6 `fc00:1:0:1::/64`（4.1.4 只排除了 v4，v6 合成地址仍会被当成真实地址）；域名解析返回多个地址时，按**内层已配置的地址族**筛选候选，只配 IPv4 的节点不会再选到 v6 结果。
+> ② DNS 换源校验：新增 Rust regex 兼容性检查——`(?=…)` 前瞻、`(?<=…)` 后顾、`\1` 反向引用、`(?P=name)`、`(?{`、`(?#` 这些 JVM 接受但 Rust `regex` crate 直接拒绝的构造不再计为可用，避免「Kotlin 校验通过、内核装入 0 条」。命名分组 `(?<sub>…)` 两边都支持，不误杀。
+> ③ VPN 启停副作用：提交成功后的发布段改为「代际 + 运行态」双条件放行，`onServiceResult("连接成功")`、`markConnected`、`startNetworkMonitor`、`startNotifUpdates` 全部受约束；`stopVpn` 的延迟收尾回调记录本次停止的代际，发现已重新连接就只关自己的 TUN、不覆盖新一轮状态。
+> ④ 并发首连测试补成功路径：新增一个能真正应答握手的测试服务端（Noise_IKpsk2 responder + 极简 TCP，回 `HTTP/1.0 200` 后 FIN），验证 6 个并发请求**全部拿到响应**、且整场只握手一次；原「无人应答」用例保留，继续覆盖失败合并。
+> ⑤ 内核升级为 nanmen_core-1.17.9。
+
+# 南门DNS 4.1.4 正式版（内核 1.17.8，versionCode 200）
+
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.4-source.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+
+> 2026-11-30 4.1.4 正式版：修复第三轮审计 6 条 + 4 处 UI。
+> ① WireGuard 目标地址：只在地址明显不可用（未指定 / 回环 / 广播 / 组播 / Fake-IP）时才解析域名，不再覆盖已有真实 IP；解析失败直接报错；`allowed-ips` 之外用同一个已判定 IP 直连。
+> ② 双栈节点：`10.0.0.2/32,fd00::2/128` 两个内层地址都装上隧道接口，内层源地址按目标族选择。
+> ③ TCP 半关闭补齐反方向：服务端先 FIN 且缓冲读空时主动摘掉下行发送端，应用立刻读到 EOF。
+> ④ DNS 换源校验按内核 `add_line` 口径重写：hosts 行计入、`DOMAIN,invalid` 不计入、`DOMAIN-REGEX` 要求可编译、纯 `IP-CIDR` 仍拒绝。
+> ⑤ VPN 启停：新增 `vpnGen` 代际号，TUN 提交与 `running` 置位在 `nativeLock` 内核对；停止落在 `nativeStart` 返回与提交之间时启动线程放弃提交并关掉自己的 TUN。
+> ⑥ 并发首连测试收包窗口扩到覆盖整场测试，断言只握手一次、6 个请求耗时接近一次握手超时；README 与协议矩阵版本号统一。
+> ⑦ UI：模块菜单「同步全部模块」（宽度 220→188dp）、规则集右上角「同步」改图标、添加节点协议改 3 列 chip 网格、订阅导入框不再回填上次链接。
+> ⑧ 内核升级为 nanmen_core-1.17.8。
+
+# 南门DNS 4.1.3 正式版（内核 1.17.7，versionCode 199）
+
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.1.3-source.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+
+> 2026-11-30 4.1.3 正式版：修复第二轮审计 9 条。
+> ① WireGuard `mac1` 算法错：WireGuard 的 `mac()` 是 keyed BLAKE2s-128（`Blake2sMac<U16>`），旧实现用 HMAC-BLAKE2s-256 截断 16 字节，同一报文结果不同（`ae9759ae…` vs `5484805a…`）。配合 4.1.2 修正前的 KDF，WireGuard 从首版起就没真正连通成功过一次。
+> ② 测速 / Fake-IP 的 `0.0.0.0` 占位地址：先按域名 `resolve_all` 取真实 IP 再判 `allowed-ips`，不再「测速必失败」或把该走隧道的请求判成直连。
+> ③ 并发首连不再各建一条隧道：`tokio::sync::Mutex` 建隧道锁 + 拿锁后二次查表（std `Mutex` 跨 `await` 会让 future 非 `Send`）。
+> ④ rekey 等待期间到达的下行包回灌接收队列，不再丢包造成周期性卡顿。
+> ⑤ TCP 半关闭的客户端方向：应用关写侧后先排空上传队列再发 FIN，不再提前拆 socket 丢响应。
+> ⑥ DNS 换源装 0 条：新增 `RuleContentGuard.dnsUsableCount`，纯 `IP-CIDR` 等 DNS 层装不进去的列表直接拒绝。
+> ⑦ `startVpn` 防重入：`@Volatile starting` 串起整段启动，第二条启动指令不再建第二份 TUN。
+> ⑧ 源码 ZIP 的非法文件名（`core/` 下一个 29 字节垃圾文件）已删，Windows 解压不再报错。
+> ⑨ 内核升级为 nanmen_core-1.17.7。
 
 # 南门DNS 4.1.1 正式版（内核 1.17.5，versionCode 197）
 
@@ -38,17 +122,9 @@
 > ④ gRPC 传输修复：4.0.5–4.0.8 的 gRPC 用两条独立 duplex，下行管道无人读导致 BrokenPipe、65535 字节后卡死，即已发布的 4.0.x gRPC 节点实际不通；改为单 duplex split 并补 release_capacity。
 > ⑤ 内核升级为 nanmen_core-1.17.5。
 
-# 南门DNS 4.0.8 正式版（内核 1.17.2，versionCode 194）
-
-> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
->
-> **历史版本**：[4.0.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.7) · [4.0.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.0.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
-
-> 2026-11-30 4.0.8 正式版：DNS 同组多上游改为并发竞速，首个可用响应即返回，避免 DoH / DoT 串行失败时最坏等待约 14 秒；主备优先级不变，单上游保持原路径。VMess 响应头及写入失败日志补充「节点 -> 域名:端口」。诊断中的分流规则数改报规则集展开后的真实条数，未配置旧订阅入口时不再误报规则文件不存在。配套规则库已补充微信支付、支付宝相关直连域名，更新规则源即可生效。
-
-> 验证：内核 387 项测试、壳层 373 项单测通过；lint 0 error、0 warning；双 ABI 16KB 对齐，24 个 native 方法与源码声明一致，签名与上一版一致，可覆盖安装。
-
 # 南门DNS 4.0 正式版（内核 1.16.8，versionCode 186）
+
+> **下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.0-source.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
 
 > 2026-11-29 4.0 正式版：iOS27 风格 UI 全量落地 + 三项内核/启动优化，正式包改走 release 变体。
 > ① 视觉层：GlassDock 收窄至 340×64，卡片圆角 24dp / 对话框 30dp，Success 色统一 0xFF34C759，设置页改彩色图标 + 分区标题（路由 / 重写与脚本 / 配置管理 / 诊断与恢复）。

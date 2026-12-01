@@ -36,9 +36,6 @@ class FakeSettingsRepository(initial: AppConfig = AppConfig()) : SettingsReposit
 
     override fun save() = Unit
 
-    override fun restoreSilent(cfg: AppConfig) {
-        _config.value = cfg
-    }
 
     override fun assetStamp(): Int = stamp
 

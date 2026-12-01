@@ -1,4 +1,4 @@
-# M4 协议能力矩阵（南门DNS 4.1.7 / 内核 1.17.11）
+# M4 协议能力矩阵（南门DNS 4.2 / 内核 1.17.15）
 
 > 目标版本：Loon 3.5.3、Shadowrocket 2.2.66（版本来源见 `compat/targets.json`）。
 > 原则：只声明经过解析或本地受控服务端验证的组合；未实现组合必须明确拒绝，不能“导入成功但连不上”。
@@ -13,14 +13,14 @@
 | VLESS | TCP / WebSocket / gRPC / h2 | TLS 可选；Reality（仅 TCP） | 支持（长度分帧） | 支持 | `protocol_e2e::vless_plain_connects_roundtrip_and_reconnects`；`udp::udp_proto_tests::vless_udp_roundtrip_with_local_server` |
 | VMess | TCP / WebSocket / gRPC / h2 | TLS 可选 | 不支持 | 支持 | `core_test`、`protocol_e2e::vmess_*`；h2 走 `proto::h2`（每流独立 TLS+h2 握手） |
 | HTTP / HTTPS CONNECT | TCP | HTTPS 时 TLS | 不支持 | 支持 | `core_test::http_connect_keeps_early_data`、`https_proxy_connects_with_tls_before_connect` |
-| AnyTLS | TCP | TLS（固定开） | 不支持 | 支持 | `core/tests/anytls_e2e.rs`：SHA256 密码认证、padding、Settings、SYN 域名目标与 PSH 回显 |
-| Hysteria2 | QUIC | TLS | 支持 | 支持（3.6.3 起） | `core/tests/hysteria2_udp_e2e.rs` |
+| AnyTLS | TCP | TLS（固定开） | 不支持 | 支持 | `core/tests/anytls_e2e.rs`：SHA256 密码认证、padding、Settings v2、空 SYN、首条 PSH 目标地址与回显 |
+| Hysteria2 | QUIC | TLS（可指定叶证书 SHA-256 指纹） | 支持 | 支持（3.6.3 起） | `core/tests/hysteria2_udp_e2e.rs` |
 | TUIC | QUIC | TLS | 支持 | 支持（3.6.4 起） | `core/tests/tuic_e2e.rs` |
 | Snell v1 / v2 / v3 | TCP | 否（自有 AEAD） | 不支持 | 支持（4.1.1 起） | `proto::snell`：argon2id(m=8KiB,t=3,p=1) 独立参考向量、分块/nonce 单测、握手环回；v4–v6 与 obfs 明确拒绝 |
 | WireGuard | UDP（IP 隧道） | — | 不转发（仅 TCP 流） | 支持（4.1.1 起；4.1.2 修正握手 KDF，4.1.3 修正 mac1 算法，4.1.4 修目标地址与双栈内层地址，4.1.5 修 v6 Fake-IP 与地址族筛选，4.1.6 修失败合并与外层端点族，4.1.7 修隧道常驻运行时与测速旁路，**未在真实服务端验证**） | `proto::wireguard::tests::kdf_matches_kernel_reference_vectors`（内核 noise.c HKDF 已知答案）、`responder_side_handshake_matches_spec`（独立 responder）、重放窗口；`compat_fixtures::ssr_is_diagnosed_and_wireguard_is_imported` |
 
 说明：
-- gRPC / h2 传输（VMess/VLESS/Trojan）：gRPC 自 4.0.7 起支持，4.1.1 修正了 4.0.5–4.0.8 中双 duplex 导致下行不通的真实缺陷；h2 为 4.1.1 新增，仅 TLS 上的 h2，h2c 在导入期拒绝；Reality + h2 拒绝。
+- gRPC / h2 传输（VMess/VLESS/Trojan）：gRPC 自 4.0.7 起支持，4.1.1 修正了 4.0.5–4.0.8 中双 duplex 导致下行不通的真实缺陷；h2 为 4.1.1 新增，仅 TLS 上的 h2，h2c 在导入期拒绝；Reality + h2 拒绝。4.1.11 并行处理 h2 首包与响应头，gRPC 解析响应头和 trailers 中的状态码。
 - WireGuard：自写 Noise_IKpsk2 握手 + 64 位重放窗口 + smoltcp 用户态 TCP；每节点一条隧道、一个 UDP socket、120s rekey；`allowed-ips` 之外的目标按直连处理；MTU 取 576–1500（缺省 1420）。客户端不作为 responder，不处理服务端发起的握手。
 - SSH、ShadowTLS、SSR、Juicity、Mieru 等均未实现，按 `unsupported_protocol` 诊断跳过。
 - UDP 对 SS、SOCKS5、Trojan、VLESS、Hysteria2、TUIC 声明可用；HTTP、AnyTLS、Snell、WireGuard 不声明。所有节点都受节点级 `udp: false` 约束，策略组按 UDP 解析时只认节点真实能力，不做“TCP 探测成功即 UDP 可用”的推断。
@@ -56,5 +56,5 @@
 
 - 本轮完成：本地受控服务端的协议握手、双向传输、失败与重连；SS/SOCKS5 UDP 单独验证；未实现组合诊断。
 - 未完成/受阻：无 Android 真机、无真实订阅节点、无公网测速端点；TLS 证书链和真实网络抖动仍需设备侧复核。
-- 版本基线：应用 `4.1.7 (versionCode 203)`，内核 `1.17.11`，`minSdk 31`。
+- 版本基线：应用 `4.2 (versionCode 207)`，内核 `1.17.15`，`minSdk 31`。
 - WireGuard 仅完成协议层已知答案与环回验证，握手/隧道未在真实 WireGuard 服务端上跑过（`runtime_verified: false`）。

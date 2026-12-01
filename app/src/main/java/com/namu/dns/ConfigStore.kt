@@ -709,6 +709,75 @@ object ConfigStore {
         return root.toString()
     }
 
+    /**
+     * 把 JSON 里引用的规则文件冻结成内容快照，返回可安全重放的 JSON。
+     *
+     * 只存路径时，规则文件被新版本覆盖后，重放旧 JSON 实际加载的是新规则：
+     * 所谓「回滚」看起来成功，跑的却不是上一版规则。这里按内容哈希把
+     * `ads_files` 复制到 filesDir/rollback，回滚 JSON 指向快照路径。
+     * 二进制段表（geoip/asn/cnip）与 cn_domains 不进快照：它们由规则同步
+     * 整体替换、体积大，回滚语义在验收说明里单独标注。
+     */
+    fun freezeRollbackRules(context: Context, json: String): String =
+        freezeRollbackRules(File(context.filesDir, "rollback"), json)
+
+    /** 纯文件版本：便于单测覆盖「旧 JSON 不能指向被覆盖后的规则文件」。 */
+    internal fun freezeRollbackRules(snapshotDir: File, json: String): String {
+        return try {
+            val root = JSONObject(json)
+            val files = root.optJSONArray("ads_files") ?: return json
+            val labels = root.optJSONObject("ads_file_labels")
+            val dir = snapshotDir.apply { mkdirs() }
+            val frozen = JSONArray()
+            val frozenLabels = JSONObject()
+            for (i in 0 until files.length()) {
+                val path = files.optString(i, "")
+                val src = File(path)
+                if (path.isEmpty() || !src.isFile) {
+                    frozen.put(path)
+                    continue
+                }
+                val digest = runCatching {
+                    java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(src.readBytes())
+                        .joinToString("") { "%02x".format(it) }
+                }.getOrNull()
+                if (digest == null) {
+                    frozen.put(path)
+                    continue
+                }
+                val dst = File(dir, "$digest.rule")
+                if (!dst.isFile || dst.length() != src.length()) {
+                    val tmp = File(dir, "$digest.tmp")
+                    runCatching {
+                        src.copyTo(tmp, overwrite = true)
+                        if (!tmp.renameTo(dst)) {
+                            tmp.delete()
+                        }
+                    }
+                }
+                val target = if (dst.isFile) dst.absolutePath else path
+                frozen.put(target)
+                labels?.optString(path, null)?.let { frozenLabels.put(target, it) }
+            }
+            root.put("ads_files", frozen)
+            if (frozenLabels.length() > 0) root.put("ads_file_labels", frozenLabels)
+            pruneRollbackSnapshots(dir, 48)
+            root.toString()
+        } catch (_: Throwable) {
+            json
+        }
+    }
+
+    /** 只保留最近若干份规则快照；旧文件按最后修改时间清理，避免无限增长。 */
+    private fun pruneRollbackSnapshots(dir: File, keep: Int) {
+        runCatching {
+            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".rule") } ?: return
+            if (files.size <= keep) return
+            files.sortedByDescending { it.lastModified() }.drop(keep).forEach { it.delete() }
+        }
+    }
+
     /** S6：Profile 名单 + 模块 [General] 的 ssid-trigger 合并；仍要求本地 opt-in。 */
     fun effectiveSsidTriggers(context: Context, cfg: AppConfig): List<String> {
         val out = LinkedHashSet(cfg.ssidTriggerNames.map { it.trim() }.filter { it.isNotBlank() })

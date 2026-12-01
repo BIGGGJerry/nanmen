@@ -13,12 +13,38 @@ use crate::outbound::{io_err, tls_connect_h2, BoxStream};
 use bytes::Bytes;
 use http::{HeaderValue, Request};
 use std::io;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf,
+};
 
 /// 本地双工管道容量（与 gRPC / ws 同档）。
 const PIPE_CAP: usize = 128 * 1024;
 /// 单次上行切片，h2 data 帧通常按 16KB 切。
 const UP_CHUNK: usize = 16 * 1024;
+
+/// 等到 h2 实际分配对端窗口，再分段发送。每条流只保留一块待发数据。
+pub(super) async fn send_with_capacity(
+    stream: &mut ::h2::SendStream<Bytes>,
+    mut data: Bytes,
+) -> io::Result<()> {
+    stream.reserve_capacity(data.len());
+    while !data.is_empty() {
+        let mut capacity = stream.capacity();
+        if capacity == 0 {
+            capacity = std::future::poll_fn(|cx| stream.poll_capacity(cx))
+                .await
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "h2 发送流已关闭"))?
+                .map_err(io_err)?;
+        }
+        let chunk = data.split_to(capacity.min(data.len()));
+        stream.send_data(chunk, false).map_err(io_err)?;
+    }
+    Ok(())
+}
 
 /// 建 h2 传输：TCP → TLS(ALPN=h2) → h2 PUT 双向流。
 /// 组装 h2 的 `:authority`：`host[:port]`，IPv6 补方括号，443 省略端口。
@@ -72,7 +98,11 @@ async fn wrap(
         .clone()
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| "/".into());
-    let path = if path.starts_with('/') { path } else { format!("/{}", path) };
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        format!("/{}", path)
+    };
     let host_header = node
         .ws_host
         .clone()
@@ -91,128 +121,322 @@ async fn wrap(
         }
     });
 
-    let mut send = send
-        .ready()
-        .await
-        .map_err(|e| io_err(format!("h2 连接不可用: {}", e)))?;
-
-    // xray 客户端用的是 PUT；少数反代会拒绝没有 content-type 的 PUT，
-    // 但加 content-type 会让 h2 服务端按普通请求体处理、不做流式隧道，故不加。
-    // 官方客户端（sing-box / xray）不会自动给 :authority 加端口，
-    // sing-box 服务端按 request.Host 精确匹配 Host 列表，带端口直接 400 bad host。
-    // 先按 CDN 友好的 host:port 试，400 时退回官方写法重试一次。
-    let mut attempts = vec![authority.clone()];
-    if authority != host_header {
-        attempts.push(host_header.clone());
-    }
-    let (response, mut body_tx) = 'req: {
-        for (idx, auth) in attempts.iter().enumerate() {
-            let uri = format!("https://{}{}", auth, path);
-            let req = Request::builder()
-                .method(http::Method::PUT)
-                .uri(uri.as_str())
-                .header(http::header::HOST, HeaderValue::from_str(&host_header).map_err(|_| io_err("h2 host 头非法"))?)
-                .header("user-agent", HeaderValue::from_static("Mozilla/5.0"))
-                .body(())
-                .map_err(|e| io_err(format!("h2 请求构造失败: {}", e)))?;
-            let (resp_fut, body_tx) = send
-                .send_request(req, false)
-                .map_err(|e| io_err(format!("h2 请求发送失败: {}", e)))?;
-            let resp = resp_fut
-                .await
-                .map_err(|e| io_err(format!("h2 响应头失败: {}", e)))?;
-            if resp.status() == 400 && idx + 1 < attempts.len() {
-                crate::logging::info("h2", "带端口的 authority 被 400，改用官方 Host（不加端口）重试".to_string());
-                drop(body_tx);
-                continue;
-            }
-            break 'req (resp, body_tx);
-        }
-        unreachable!()
-    };
-
-    let status = response.status();
-    if !status.is_success() {
-        return Err(io_err(format!(
-            "h2 传输被拒: HTTP {}（检查 path 与 Host 是否被反代拦下）",
-            status.as_u16()
-        )));
-    }
-
-    let mut body_rx = response.into_body();
-    // 与 grpc 同样只用一条 duplex：另一条会让下行写进无人读的管道。
     let (app_side, inner) = tokio::io::duplex(PIPE_CAP);
-    let (mut up_r, mut down_w) = tokio::io::split(inner);
-
-    // 上行：应用字节 → h2 data 帧（无额外封装）。
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; UP_CHUNK];
-        loop {
-            let n = match up_r.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
+    let (mut up, mut down) = tokio::io::split(inner);
+    let error = StreamError::default();
+    let worker_error = error.clone();
+    let worker = tokio::spawn(async move {
+        let run = async {
+            // 先试 CDN 使用的 host:port。部分 Xray/sing-box 服务端只接受
+            // 裸 Host，遇到 HTTP 400 时重放已经读取的开头，且只重试一次。
+            let start = |auth: &str| {
+                Request::builder()
+                    .method(http::Method::PUT)
+                    .uri(format!("https://{auth}{path}"))
+                    .header(
+                        http::header::HOST,
+                        HeaderValue::from_str(&host_header).map_err(io_err)?,
+                    )
+                    .header("user-agent", HeaderValue::from_static("Mozilla/5.0"))
+                    .body(())
+                    .map_err(io_err)
             };
-            body_tx.reserve_capacity(n);
-            if body_tx.send_data(Bytes::copy_from_slice(&buf[..n]), false).is_err() {
-                break;
+            let mut sender = send.clone().ready().await.map_err(io_err)?;
+            let (response, body) = sender
+                .send_request(start(&authority)?, false)
+                .map_err(io_err)?;
+            let retry = (authority != host_header).then(Vec::new);
+            if let Some(prefix) =
+                drive_request(response, body, &mut up, &mut down, Vec::new(), retry).await?
+            {
+                logging::info("h2", "带端口的 authority 被拒，使用裸 Host 重试");
+                let mut sender = send.ready().await.map_err(io_err)?;
+                let (response, body) = sender
+                    .send_request(start(&host_header)?, false)
+                    .map_err(io_err)?;
+                drive_request(response, body, &mut up, &mut down, prefix, None).await?;
             }
+            Ok::<_, io::Error>(())
+        };
+        if let Err(err) = run.await {
+            logging::warn("h2", format!("传输失败: {err}"));
+            worker_error.set(err);
         }
-        let _ = body_tx.send_data(Bytes::new(), true);
     });
+    Ok(Box::new(ResponseStream::new(app_side, error, worker)))
+}
 
-    // 下行：h2 data 帧 → 应用字节。
-    tokio::spawn(async move {
-        loop {
-            match body_rx.data().await {
-                Some(Ok(chunk)) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    // 必须显式归还流控窗口：默认只有 65535 字节，读完不释放
-                    // 服务端会停在窗口耗尽处，表现是下载到 64KiB 整好卡死。
-                    let _ = body_rx.flow_control().release_capacity(chunk.len());
-                    if down_w.write_all(&chunk).await.is_err() {
-                        return;
+/// 同时驱动上传和响应头。只有可完整重放已读数据时才在 400 后换 Host。
+async fn drive_request(
+    response: ::h2::client::ResponseFuture,
+    mut body: ::h2::SendStream<Bytes>,
+    up: &mut ReadHalf<DuplexStream>,
+    down: &mut WriteHalf<DuplexStream>,
+    prefix: Vec<u8>,
+    mut replay: Option<Vec<u8>>,
+) -> io::Result<Option<Vec<u8>>> {
+    {
+        let upload = async {
+            if !prefix.is_empty() {
+                send_with_capacity(&mut body, Bytes::from(prefix)).await?;
+            }
+            let mut buf = vec![0; UP_CHUNK];
+            loop {
+                let n = up.read(&mut buf).await?;
+                if n == 0 {
+                    return body.send_data(Bytes::new(), true).map_err(io_err);
+                }
+                if let Some(saved) = replay.as_mut() {
+                    if saved.len() + n <= PIPE_CAP {
+                        saved.extend_from_slice(&buf[..n]);
+                    } else {
+                        replay = None;
                     }
                 }
-                Some(Err(e)) => {
-                    logging::warn("h2", format!("下行读失败: {}", e));
-                    return;
-                }
-                None => break,
+                send_with_capacity(&mut body, Bytes::copy_from_slice(&buf[..n])).await?;
+            }
+        };
+        tokio::pin!(upload);
+        let response = tokio::time::timeout(Duration::from_secs(12), response);
+        tokio::pin!(response);
+        let (reply, sent) = tokio::select! {
+            biased;
+            reply = &mut response => (reply, false),
+            _ = &mut upload => (response.await, true),
+        };
+        let reply = reply
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "h2 响应头超时"))?
+            .map_err(io_err)?;
+        if reply.status().as_u16() != 400 {
+            if !reply.status().is_success() {
+                return Err(io_err(format!(
+                    "h2 传输被拒: HTTP {}",
+                    reply.status().as_u16()
+                )));
+            }
+            let receive = download(reply.into_body(), down);
+            if sent {
+                receive.await?;
+            } else {
+                // 上行提前关闭时也要把服务端剩余的下行响应交给应用。
+                tokio::try_join!(receive, async {
+                    let _ = upload.await;
+                    Ok(())
+                })?;
+            }
+            return Ok(None);
+        }
+    }
+    replay
+        .map(Some)
+        .ok_or_else(|| io_err("h2 传输被拒: HTTP 400（检查 path 与 Host）"))
+}
+
+async fn download(
+    mut body: ::h2::RecvStream,
+    down: &mut WriteHalf<DuplexStream>,
+) -> io::Result<()> {
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(io_err)?;
+        if !chunk.is_empty() {
+            down.write_all(&chunk).await?;
+            body.flow_control()
+                .release_capacity(chunk.len())
+                .map_err(io_err)?;
+        }
+    }
+    down.shutdown().await
+}
+
+/// 响应错误随下行返回给调用方，已缓冲的数据仍可先读完。
+#[derive(Clone, Default)]
+pub(super) struct StreamError(Arc<Mutex<Option<io::Error>>>);
+
+impl StreamError {
+    pub(super) fn set(&self, err: io::Error) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+    }
+}
+
+pub(super) struct ResponseStream {
+    inner: DuplexStream,
+    error: StreamError,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl ResponseStream {
+    pub(super) fn new(
+        inner: DuplexStream,
+        error: StreamError,
+        worker: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            inner,
+            error,
+            worker,
+        }
+    }
+}
+
+impl Drop for ResponseStream {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+impl AsyncRead for ResponseStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let can_read = buf.remaining() > 0;
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if can_read && matches!(result, Poll::Ready(Ok(()))) && before == buf.filled().len() {
+            if let Some(err) = self
+                .error
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                return Poll::Ready(Err(err));
             }
         }
-        let _ = down_w.shutdown().await;
-    });
+        result
+    }
+}
 
-    logging::info("h2", format!("h2 传输已建立 {}（{}）", path, sni));
-    Ok(Box::new(app_side))
+impl AsyncWrite for ResponseStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn upload_waits_for_peer_window() {
+        use tokio::sync::oneshot;
+        use tokio::time::{timeout, Duration};
+
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let (observed, first_chunk) = oneshot::channel();
+        let (resume, wait_for_resume) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut conn = ::h2::server::Builder::new()
+                .initial_window_size(1024)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let (request, _response) = conn.accept().await.unwrap().unwrap();
+            let mut body = request.into_body();
+            let read = async {
+                let first = body.data().await.unwrap().unwrap();
+                observed.send(first.len()).unwrap();
+                wait_for_resume.await.unwrap();
+                let mut total = first.len();
+                body.flow_control().release_capacity(total).unwrap();
+                while let Some(data) = body.data().await {
+                    let data = data.unwrap();
+                    total += data.len();
+                    body.flow_control().release_capacity(data.len()).unwrap();
+                }
+                total
+            };
+            tokio::select! {
+                total = read => total,
+                _ = async { while conn.accept().await.is_some() {} } => panic!("h2 连接提前退出"),
+            }
+        });
+
+        let (sender, conn) = ::h2::client::handshake(client_io).await.unwrap();
+        let client = tokio::spawn(conn);
+        let mut sender = sender.ready().await.unwrap();
+        let (_response, mut stream) = sender
+            .send_request(
+                Request::put("https://example.test/upload")
+                    .body(())
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+        let upload = tokio::spawn(async move {
+            send_with_capacity(&mut stream, Bytes::from(vec![0; 128 * 1024]))
+                .await
+                .unwrap();
+            stream.send_data(Bytes::new(), true).unwrap();
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(3), first_chunk)
+                .await
+                .unwrap()
+                .unwrap(),
+            1024
+        );
+        assert!(!upload.is_finished(), "窗口耗尽时上传必须等待");
+        resume.send(()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            128 * 1024
+        );
+        upload.await.unwrap();
+        client.abort();
+    }
+
     /// h2 与 ws 复用同一组字段，路径归一化必须在建连前完成，
     /// 否则 "abc" 会被拼成 `https://hostabc` 这种非法 URI。
     #[test]
     fn authority_uses_host_and_keeps_nondefault_port() {
         assert_eq!(build_authority("cdn.example.com", 443), "cdn.example.com");
-        assert_eq!(build_authority("cdn.example.com", 8443), "cdn.example.com:8443");
+        assert_eq!(
+            build_authority("cdn.example.com", 8443),
+            "cdn.example.com:8443"
+        );
         // ws_host 自带端口时不能重复拼接
-        assert_eq!(build_authority("cdn.example.com:2096", 443), "cdn.example.com:2096");
+        assert_eq!(
+            build_authority("cdn.example.com:2096", 443),
+            "cdn.example.com:2096"
+        );
         // 裸 IPv6 需要方括号
         assert_eq!(build_authority("2001:db8::1", 8443), "[2001:db8::1]:8443");
         assert_eq!(build_authority("2001:db8::1", 443), "[2001:db8::1]");
-        assert_eq!(build_authority("[2001:db8::1]:8443", 443), "[2001:db8::1]:8443");
+        assert_eq!(
+            build_authority("[2001:db8::1]:8443", 443),
+            "[2001:db8::1]:8443"
+        );
     }
 
     #[test]
     fn path_is_normalized_to_absolute() {
         let norm = |p: Option<&str>| {
-            let path = p.map(|s| s.to_string()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/".into());
-            if path.starts_with('/') { path } else { format!("/{}", path) }
+            let path = p
+                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/".into());
+            if path.starts_with('/') {
+                path
+            } else {
+                format!("/{}", path)
+            }
         };
         assert_eq!(norm(None), "/");
         assert_eq!(norm(Some("")), "/");

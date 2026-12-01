@@ -74,15 +74,32 @@ async fn start_anytls_server(
         if settings_cmd != 4 || settings_sid != 0 {
             return Err(io_err("AnyTLS 测试首帧不是 cmdSettings"));
         }
-        if !String::from_utf8_lossy(&settings).contains("v=1") {
-            return Err(io_err("AnyTLS 测试 Settings 缺少 v=1"));
+        // 官方 anytls-go 当前是 v=2；旧断言写死 v=1，客户端一升版这里就误报。
+        // 只要求 v 存在且不小于 2，避免以后再升级时又改一遍测试。
+        let settings_text = String::from_utf8_lossy(&settings).to_string();
+        let version = settings_text
+            .lines()
+            .find_map(|l| l.strip_prefix("v="))
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        if !matches!(version, Some(v) if v >= 2) {
+            return Err(io_err(format!(
+                "AnyTLS 测试 Settings 版本不合法: {settings_text}"
+            )));
         }
         let (syn_cmd, syn_sid, syn_data) = read_frame(&mut tls).await?;
         if syn_cmd != 1 || syn_sid != 1 {
             return Err(io_err("AnyTLS 测试第二帧不是 cmdSYN"));
         }
+        // 官方语义：SYN 不带数据，目标地址是这条流的首个 PSH。
+        if !syn_data.is_empty() {
+            return Err(io_err("AnyTLS 测试 SYN 不应携带数据"));
+        }
+        let (addr_cmd, addr_sid, syn_data) = read_frame(&mut tls).await?;
+        if addr_cmd != 2 || addr_sid != 1 {
+            return Err(io_err("AnyTLS 测试第三条不是 cmdPSH"));
+        }
         if syn_data.is_empty() || syn_data[0] != 3 {
-            return Err(io_err("AnyTLS 测试 SYN 未携带域名目标"));
+            return Err(io_err("AnyTLS 测试首个 PSH 未携带域名目标"));
         }
 
         loop {
@@ -110,6 +127,7 @@ async fn start_anytls_server(
 async fn anytls_tls_auth_settings_syn_and_tcp_echo() -> io::Result<()> {
     let password = "anytls-pass".to_string();
     let (addr, server_task) = start_anytls_server(password.clone()).await?;
+    let mut server_task = Some(server_task);
     let node = Node {
         name: "anytls-e2e".into(),
         kind: "anytls".into(),
@@ -132,16 +150,26 @@ async fn anytls_tls_auth_settings_syn_and_tcp_echo() -> io::Result<()> {
         port: 8080,
         domain: Some("example.com".into()),
     };
-    let mut stream = tokio::time::timeout(Duration::from_secs(10), anytls::connect(&node, target))
-        .await
-        .map_err(|_| io_err("AnyTLS 建连超时"))??;
-    stream.write_all(b"hello-anytls").await?;
+    let mut stream = match tokio::time::timeout(Duration::from_secs(10), anytls::connect(&node, target)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let srv = tokio::time::timeout(Duration::from_secs(2), server_task.take().unwrap()).await;
+            return Err(io_err(format!("AnyTLS 建连失败: {e}；服务端: {srv:?}")));
+        }
+        Err(_) => return Err(io_err("AnyTLS 建连超时")),
+    };
+    if let Err(e) = stream.write_all(b"hello-anytls").await {
+        let srv = tokio::time::timeout(Duration::from_secs(2), server_task.take().unwrap()).await;
+        return Err(io_err(format!("AnyTLS 写入失败: {e}；服务端: {srv:?}")));
+    }
     let mut echo = vec![0u8; 12];
-    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echo))
-        .await
-        .map_err(|_| io_err("AnyTLS 回显超时"))??;
+    let result = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echo)).await;
+    if !matches!(result, Ok(Ok(_))) {
+        let srv = tokio::time::timeout(Duration::from_secs(2), server_task.take().unwrap()).await;
+        return Err(io_err(format!("AnyTLS 回显失败: {result:?}；服务端: {srv:?}")));
+    }
     assert_eq!(echo, b"hello-anytls");
     let _ = stream.shutdown().await;
-    server_task.abort();
+    if let Some(t) = server_task.take() { t.abort(); }
     Ok(())
 }

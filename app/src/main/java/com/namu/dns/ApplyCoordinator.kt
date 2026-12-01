@@ -5,14 +5,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONObject
-import java.io.File
 
 /**
  * 3.0.18 统一应用入口：DNS 配置切换、模块启停/排序/同步结果都走这里。
  *
  * - 服务确认前显示「应用中」；
- * - 成功后更新生效状态并冻结一份「上一份可用」壳快照；
- * - 失败时恢复上一份可用配置与模块规则（内核回滚由服务负责）。
+ * - 运行状态反映内核确认的配置，结果提示只属于最新提交；
+ * - 服务负责回退运行中的配置，用户保存的版本保留以便修改后再次应用。
  */
 object ApplyCoordinator {
     data class ApplyResult(val ok: Boolean, val message: String, val at: Long)
@@ -26,70 +25,37 @@ object ApplyCoordinator {
     var lastAppliedJson by mutableStateOf<String?>(null)
         private set
 
-    private data class ShellSnapshot(
-        val globalJson: String,
-        val profileName: String,
-        val profileFileText: String?,
-        val settingsJson: String,
-        val aggregates: Map<String, String>,
-    )
+    private val lock = Any()
+    private var revision = 0L
 
-    private var lastGoodShell: ShellSnapshot? = null
+    internal fun currentRevision(): Long = synchronized(lock) { revision }
 
-    private fun captureShell(context: Context): ShellSnapshot {
-        val dir = context.filesDir
-        val name = ConfigFileStore.activeName(context)
-        val profileFile = File(File(dir, "configs"), name)
-        return ShellSnapshot(
-            globalJson = runCatching { GlobalRuleStore.file(context).readText() }.getOrDefault(""),
-            profileName = name,
-            profileFileText = runCatching { profileFile.readText() }.getOrNull(),
-            settingsJson = App.container.settings.current().toJson().toString(),
-            aggregates = listOf("modules_block.txt", "modules_rules.json", "modules_mitm.json").associateWith { n ->
-                runCatching { File(dir, n).readText() }.getOrDefault("")
-            },
-        )
-    }
-
-    /** 唯一应用入口：置「应用中」后交给服务；未连接时落盘即视为生效待连接。 */
+    /** 已保存的更改单独编号，过期结果不会清掉新请求的「应用中」。 */
     fun requestApply(context: Context, reason: String) {
-        if (!NamuVpnService.isRunning()) {
-            applying = false
+        if (NamuVpnService.registerApply(reason)) NamuVpnService.reload(context)
+    }
+
+    internal fun registerRequest(queued: Boolean, reason: String) = synchronized(lock) {
+        revision++
+        applying = queued
+        if (!queued) {
             lastResult = ApplyResult(true, "已保存（$reason），连接后生效", System.currentTimeMillis())
-            lastGoodShell = captureShell(context)
-            return
         }
-        applying = true
-        NamuVpnService.reload(context)
     }
 
-    /** 服务热重载/重启确认后回调；失败恢复上一份可用壳状态。 */
-    fun onServiceResult(context: Context, ok: Boolean, message: String, appliedJson: String?) {
+    internal fun onServiceResult(attempt: Long, ok: Boolean, message: String, appliedJson: String?): Boolean =
+        synchronized(lock) {
+            if (ok && appliedJson != null) lastAppliedJson = appliedJson
+            if (attempt != revision) return@synchronized false
+
+            applying = false
+            lastResult = ApplyResult(ok, message, System.currentTimeMillis())
+            true
+        }
+
+    internal fun onServiceStopped() = synchronized(lock) {
         applying = false
-        lastResult = ApplyResult(ok, message, System.currentTimeMillis())
-        if (ok) {
-            if (appliedJson != null) lastAppliedJson = appliedJson
-            lastGoodShell = captureShell(context)
-        } else {
-            restoreShell(context)
-        }
-    }
-
-    private fun restoreShell(context: Context) {
-        val snap = lastGoodShell ?: return
-        runCatching {
-            ConfigStore.writeAtomicPublic(GlobalRuleStore.file(context), snap.globalJson)
-            snap.aggregates.forEach { (n, text) ->
-                ConfigStore.writeAtomicPublic(File(context.filesDir, n), text)
-            }
-            snap.profileFileText?.let { text ->
-                ConfigStore.writeAtomicPublic(File(File(context.filesDir, "configs"), snap.profileName), text)
-            }
-            GlobalRuleStore.load(context)
-            runCatching {
-                App.container.settings.restoreSilent(AppConfig.fromJson(snap.settingsJson))
-            }
-        }
+        lastAppliedJson = null
     }
 
     /** 诊断摘要：内核实际生效的 DNS 配置 / 已加载模块与规则数 / 最近应用结果。 */

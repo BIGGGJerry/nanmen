@@ -18,12 +18,12 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskCtx, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 /// 有活连接或有待发包时的轮询间隔。
 const BUSY_MS: u64 = 1;
@@ -249,7 +249,36 @@ enum Cmd {
 }
 
 struct Tunnel {
+    config_key: [u8; 32],
     cmd: mpsc::Sender<Cmd>,
+    /// 关闭信号单独一个标志 + Notify，不走 Cmd 队列：队列满（64）时
+    /// `try_send(Cmd::Close)` 会被静默丢弃，VPN 停了隧道还在 rekey/保活。
+    closing: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+impl Tunnel {
+    fn new(cmd: mpsc::Sender<Cmd>, config_key: [u8; 32]) -> Arc<Tunnel> {
+        Arc::new(Tunnel {
+            config_key,
+            cmd,
+            closing: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(Notify::new()),
+        })
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// 停止这条隧道：置标志并唤醒 driver。幂等，可多线程调用。
+    fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        // 保留队列通知作为兜底（driver 可能正卡在别的 await 上），
+        // 但正确性不依赖它送达。
+        let _ = self.cmd.try_send(Cmd::Close);
+        self.wake.notify_waiters();
+    }
 }
 
 /// 会话槽：rekey 时新会话顶上，旧会话再留一轮，用来接住切换瞬间在途的旧包。
@@ -268,32 +297,69 @@ impl Sessions {
 }
 
 static REGISTRY: Mutex<Option<HashMap<String, Weak<Tunnel>>>> = Mutex::new(None);
+/// 引擎代际：每次 shutdown_all 自增。建连任务在握手前读一次、登记前再比一次，
+/// 期间引擎停过就丢弃这次隧道——否则「停止时正在握手」的任务会在断开后
+/// 重新把隧道登记进表里，VPN 已停却仍有 rekey/保活流量。
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// 建隧道串行化：get → 握手 → put 之间有 await，并发首连会各自握手。
 /// 服务端按 peer 公钥索引 endpoint，多个源端口互相顶掉，表现为「刚连上就断」。
 /// 同一节点的并发首连合并表：一次建隧道尝试（含失败结果）由 flight 共享。
 static FLIGHTS: std::sync::Mutex<Option<HashMap<String, Arc<Flight>>>> = std::sync::Mutex::new(None);
 
+pub(super) fn epoch_now() -> u64 {
+    EPOCH.load(Ordering::SeqCst)
+}
+
+/// 等到隧道被标记关闭。50ms 粒度只为打断长 await（握手）用，
+/// 常态循环仍靠 Notify 唤醒，不做空闲轮询。
+async fn wait_closing(t: &Arc<Tunnel>) {
+    loop {
+        if t.is_closing() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn registry_get(key: &str) -> Option<Arc<Tunnel>> {
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let map = reg.as_mut()?;
-    match map.get(key).and_then(|w| w.upgrade()) {
-        Some(t) if !t.cmd.is_closed() => Some(t),
+    let mine = map.get(key)?.clone();
+    match mine.upgrade() {
+        // 已停止的隧道不能复用：它的 driver 正在退出，Open 会落到没人读的队列。
+        Some(t) if !t.cmd.is_closed() && !t.is_closing() => Some(t),
         _ => {
-            map.remove(key);
+            // 只摘掉自己看过的那一条：查表到摘表之间可能有新隧道登记同一个 key，
+            // 盲删会把刚建好的隧道从复用表里踢掉（下次连接再握手一遍）。
+            if let Some(w) = map.get(key) {
+                if Weak::ptr_eq(w, &mine) {
+                    map.remove(key);
+                }
+            }
             None
         }
     }
 }
 
-fn registry_put(key: String, t: &Arc<Tunnel>) {
+/// 登记隧道。返回 false 表示期间引擎已停止，调用方必须丢弃这条隧道。
+fn registry_put(key: String, t: &Arc<Tunnel>, epoch: u64) -> bool {
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    // 与 shutdown_all 的 take 在同一把锁内，保证「停止后不会再有新登记」
+    if epoch_now() != epoch {
+        return false;
+    }
     reg.get_or_insert_with(HashMap::new)
         .insert(key, Arc::downgrade(t));
+    true
 }
 
-fn registry_drop(key: &str) {
+/// 摘登记，但只在表里那一条确实是自己时才摘。
+/// 旧隧道收到 Close 退出时，同 key 可能已被快速重连的新隧道占用。
+fn registry_drop(key: &str, me: &Arc<Tunnel>) {
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = reg.as_mut() {
+    let Some(map) = reg.as_mut() else { return };
+    let Some(w) = map.get(key) else { return };
+    if w.upgrade().is_some_and(|t| Arc::ptr_eq(&t, me)) {
         map.remove(key);
     }
 }
@@ -302,13 +368,19 @@ fn registry_drop(key: &str) {
 /// 不调用的话，常驻 runtime 会让旧隧道在空闲回收前继续 rekey，
 /// 有残留连接时还会发保活包——VPN 已断开，节点上却仍有我们的流量。
 pub fn shutdown_all() {
-    let tunnels: Vec<Arc<Tunnel>> = {
-        let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(mut map) = reg.take() else { return };
-        map.drain().filter_map(|(_, w)| w.upgrade()).collect()
-    };
-    for t in tunnels {
-        let _ = t.cmd.try_send(Cmd::Close);
+    // 持有两把锁推进代际，阻止旧任务登记隧道或在此之后认领握手。
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut flights = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+    if let Some(pending) = flights.take() {
+        for flight in pending.into_values() {
+            flight.cancel.send_replace(true);
+        }
+    }
+    if let Some(tunnels) = reg.take() {
+        for tunnel in tunnels.into_values().filter_map(|weak| weak.upgrade()) {
+            tunnel.close();
+        }
     }
 }
 
@@ -316,43 +388,97 @@ fn now_smol(base: Instant) -> SmolInstant {
     SmolInstant::from_micros(base.elapsed().as_micros() as i64)
 }
 
-/// 建连入口：同一节点（同服务端、同本地私钥）共享一条隧道。
+/// 同一对端地址和客户端公钥只能有一个有效隧道。配置指纹区分其
+/// 握手参数和接口参数，避免更换密钥后复用旧会话。
+fn tunnel_config_key(params: &WgParams) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(params.peer_public.as_bytes());
+    hasher.update(params.psk.unwrap_or_default());
+    hasher.update((params.mtu as u64).to_be_bytes());
+    for addr in &params.local_addresses {
+        match addr {
+            std::net::IpAddr::V4(ip) => {
+                hasher.update([4]);
+                hasher.update(ip.octets());
+            }
+            std::net::IpAddr::V6(ip) => {
+                hasher.update([6]);
+                hasher.update(ip.octets());
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// 配置指纹的短标签，拼进注册表键。
+///
+/// 只按「服务端 + 本地公钥」做键时，同一端点、同一客户端公钥但密钥/接口参数
+/// 不同的节点（典型是测速用的副本节点）会命中同一条在线隧道：旧实现直接
+/// `close()` 掉它再握手，握手失败也已经把正在用的连接断掉。把配置指纹并进键，
+/// 不同配置各自建隧道——失败只影响本次尝试，在线隧道照常跑（空闲 300s 自行退出）。
+fn config_tag(config_key: &[u8; 32]) -> String {
+    config_key[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 建连入口：同一节点（同服务端、同本地私钥、同配置）共享一条隧道。
 ///
 /// 握手必须放在这里：如果调用方先建 socket、先握手、再查复用表，
 /// 复用表就等于不存在——每来一个连接都先付一次完整握手的代价。
-pub async fn connect(node: &crate::config::Node, target: Target) -> io::Result<BoxStream> {
+pub async fn connect(
+    node: &crate::config::Node,
+    target: Target,
+    epoch: u64,
+) -> io::Result<BoxStream> {
+    if epoch_now() != epoch {
+        return Err(io_err(STOPPED));
+    }
     let params = crate::proto::wireguard::params(node)?;
-    // 服务端按 peer 公钥索引 endpoint：公钥相同才能共用一条隧道。
-    let key = format!("{}:{}:{}", node.server, node.port, params.local_public);
-    if let Some(t) = registry_get(&key) {
-        return request_open(&t, target).await;
-    }
-    // 同一节点的并发首连合并成一次尝试：成功与**失败**都共享。
-    // 只共享成功不够 —— 无人应答时每个等待者都会各自重新握手 5s，
-    // 6 个并发就是 30s，并且把发出的握手包放大成 N 倍。
-    let (flight, owner) = flight_claim(&key);
-    if owner {
-        let f = Arc::clone(&flight);
-        let n = node.clone();
-        let p = params.clone();
-        let k = key.clone();
-        let key_for_release = key.clone();
-        // 建连放常驻 runtime：发起者（如测速的临时 runtime）被取消时
-        // 握手仍然推进到底，等待者不会各自重发一次。
-        wg_runtime().spawn(async move {
-            let r = build_tunnel(&n, &p, k).await;
-            let _ = f.cell.set(r);
-            f.done.notify_waiters();
-            // 登记由建连任务在完成时自己摘掉：等待者可能已全部超时/取消，
-            // 靠等待者清理会把上一次的结果（含失败）留在表里给下一批请求。
-            // 同批等待者持有 Arc，仍能读到这次结果；新请求重新发起尝试。
-            flight_release(&key_for_release, &f);
-        });
-    }
-    let outcome = flight_wait(&flight).await;
-    match outcome {
-        Ok(t) => request_open(&t, target).await,
-        Err(e) => Err(io_err(e)),
+    let config_key = tunnel_config_key(&params);
+    let key = format!(
+        "{}:{}:{}:{}",
+        node.server,
+        node.port,
+        params.local_public,
+        config_tag(&config_key)
+    );
+    loop {
+        if epoch_now() != epoch {
+            return Err(io_err(STOPPED));
+        }
+        if let Some(t) = registry_get(&key).filter(|t| t.config_key == config_key) {
+            return request_open(&t, target).await;
+        }
+        // 相同配置共享成功与失败。不同配置依次握手，避免两个源端口
+        // 同时向同一服务端声明同一个客户端公钥。
+        let (flight, owner) = flight_claim(&key, config_key, epoch).ok_or_else(|| io_err(STOPPED))?;
+        if owner {
+            let f = Arc::clone(&flight);
+            let n = node.clone();
+            let p = params.clone();
+            let k = key.clone();
+            let key_for_release = key.clone();
+            let mut cancel = f.cancel.subscribe();
+            wg_runtime().spawn(async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|stopped| *stopped) => Err(STOPPED.to_owned()),
+                    result = build_tunnel(&n, &p, k, config_key, epoch) => result,
+                };
+                flight_release(&key_for_release, &f);
+                let _ = f.cell.set(result);
+                f.done.notify_waiters();
+            });
+        }
+        let outcome = flight_wait(&flight).await;
+        if flight.config_key != config_key {
+            continue;
+        }
+        if epoch_now() != epoch {
+            return Err(io_err(STOPPED));
+        }
+        let tunnel = outcome.map_err(io_err)?;
+        return request_open(&tunnel, target).await;
     }
 }
 
@@ -375,7 +501,11 @@ fn wg_runtime() -> &'static tokio::runtime::Runtime {
 /// 一次「建隧道尝试」的共享单元：`Ok` 是已注册的隧道，`Err` 是失败原因文本。
 /// 建连任务独立 spawn 到常驻 runtime，发起请求被取消也不会中断握手；
 /// 等待者靠 `done` 唤醒，拿到的始终是同一个结果。
+const STOPPED: &str = "VPN 已停止，取消 WireGuard 建连";
+
 struct Flight {
+    config_key: [u8; 32],
+    cancel: watch::Sender<bool>,
     cell: tokio::sync::OnceCell<Result<Arc<Tunnel>, String>>,
     done: tokio::sync::Notify,
 }
@@ -396,18 +526,23 @@ async fn flight_wait(f: &Flight) -> Result<Arc<Tunnel>, String> {
     }
 }
 
-fn flight_claim(key: &str) -> (Arc<Flight>, bool) {
+fn flight_claim(key: &str, config_key: [u8; 32], epoch: u64) -> Option<(Arc<Flight>, bool)> {
     let mut g = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+    if epoch_now() != epoch {
+        return None;
+    }
     let map = g.get_or_insert_with(HashMap::new);
     if let Some(f) = map.get(key) {
-        return (Arc::clone(f), false);
+        return Some((Arc::clone(f), false));
     }
     let f = Arc::new(Flight {
+        config_key,
+        cancel: watch::channel(false).0,
         cell: tokio::sync::OnceCell::new(),
         done: tokio::sync::Notify::new(),
     });
     map.insert(key.to_string(), Arc::clone(&f));
-    (f, true)
+    Some((f, true))
 }
 
 fn flight_release(key: &str, done: &Arc<Flight>) {
@@ -436,9 +571,16 @@ async fn build_tunnel(
     node: &crate::config::Node,
     params: &crate::proto::wireguard::WgParams,
     key: String,
+    config_key: [u8; 32],
+    epoch: u64,
 ) -> Result<Arc<Tunnel>, String> {
+    // 引擎在这之前已经停过：不要再建，否则断开后凭空多一条会 rekey 的隧道。
+    if epoch_now() != epoch {
+        return Err(STOPPED.to_owned());
+    }
     // 查表与登记是两步：前一个请求刚建好、把 flight 摘掉之后，本请求才
     // claim 到新的 flight；这里先再查一次全局表，避免「隧道已存在又握手一遍」。
+    // 键里已带配置指纹，命中就一定是同配置；即使出现不一致也绝不 close 别人的隧道。
     if let Some(t) = registry_get(&key) {
         return Ok(t);
     }
@@ -472,20 +614,29 @@ async fn build_tunnel(
     crate::logging::info("wireguard", format!("已连接 {}（握手完成）", node.label()));
 
     let (tx, rx) = mpsc::channel(64);
-    let t = Arc::new(Tunnel { cmd: tx });
+    let t = Tunnel::new(tx, config_key);
+    // 登记失败＝握手期间引擎停了：不能把隧道交给调用方，否则它会在
+    // 无人管理的情况下继续 rekey/保活（表已清空，没人能再关它）。
+    if !registry_put(key.clone(), &t, epoch) {
+        t.close();
+        return Err(STOPPED.to_owned());
+    }
     // driver 必须自己持强引用：只放 Weak 进表的话，connect 一返回 Arc 就归零，
     // 表里的弱引用永远 upgrade 不到，表现就是「每次连接都重新握手」。
     let keep = Arc::clone(&t);
     let k = key.clone();
     let p = params.clone();
+    let wake = Arc::clone(&t.wake);
     wg_runtime().spawn(async move {
-        driver(sock, session, p, rx, k, keep).await;
+        driver(sock, session, p, rx, k, keep, wake).await;
     });
-    registry_put(key, &t);
     Ok(t)
 }
 
 async fn request_open(t: &Tunnel, target: Target) -> io::Result<BoxStream> {
+    if t.is_closing() {
+        return Err(io_err(STOPPED));
+    }
     let (reply, wait) = oneshot::channel();
     t.cmd
         .send(Cmd::Open(target, reply))
@@ -499,13 +650,15 @@ async fn driver(
     sock: tokio::net::UdpSocket,
     first_session: Arc<Session>,
     params: WgParams,
-    mut cmd_rx: mpsc::Receiver<Cmd>,
+    cmd_rx: mpsc::Receiver<Cmd>,
     key: String,
     _keep: Arc<Tunnel>,
+    wake: Arc<Notify>,
 ) {
-    driver_with(sock, first_session, params, cmd_rx, key, _keep, TUNNEL_IDLE_SECS).await
+    driver_with(sock, first_session, params, cmd_rx, key, _keep, wake, TUNNEL_IDLE_SECS).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn driver_with(
     sock: tokio::net::UdpSocket,
     first_session: Arc<Session>,
@@ -513,10 +666,13 @@ async fn driver_with(
     mut cmd_rx: mpsc::Receiver<Cmd>,
     key: String,
     _keep: Arc<Tunnel>,
+    wake: Arc<Notify>,
     idle_secs: u64,
 ) {
     let base = Instant::now();
-    let notify = Arc::new(Notify::new());
+    // 复用 Tunnel 的唤醒器：应用写入与「停止」共用一个 Notify，
+    // select 醒来后由循环顶部的 is_closing 判断该干哪件事。
+    let notify = wake;
     let rxq = Arc::new(Mutex::new(VecDeque::with_capacity(RX_QUEUE_PKTS)));
     let txq = Arc::new(Mutex::new(VecDeque::with_capacity(TX_QUEUE_PKTS)));
     let congested = Arc::new(AtomicBool::new(false));
@@ -560,6 +716,13 @@ async fn driver_with(
     let mut last_tx = Instant::now();
 
     loop {
+        // 关闭优先于一切：停止后不再 rekey、不再保活、不再发任何包。
+        // 关标志独立于命令队列，队列满时也不会漏（shutdown_all 用 try_send 兜底）。
+        if _keep.is_closing() {
+            registry_drop(&key, &_keep);
+            return;
+        }
+
         // 0) 拥塞：txq 满说明链路发不出去。继续丢包只会让内层 TCP 序列错乱，
         //    直接拆掉所有连接让上层重连，语义比静默丢包干净。
         if congested.swap(false, Ordering::Relaxed) {
@@ -572,14 +735,27 @@ async fn driver_with(
         // 0.5) rekey：WireGuard 要求定期换密钥，否则服务端会话老化后长连接必断。
         if Instant::now() >= rekey_at {
             let mut spill = Vec::new();
-            match crate::proto::wireguard::handshake(
-                &sock,
-                &params.peer_public,
-                &params.local_secret,
-                params.psk,
-                &mut spill,
-            )
-            .await
+            // 握手最长 5s；期间收到停止信号立刻放弃，不等它自然超时。
+            // 只发一次握手：可取消靠轮询关闭标志（50ms，仅此窗口内有开销）。
+            // 外层块保证 match 前结束对 spill 的可变借用。
+            let hs = {
+                let mut fut = Box::pin(crate::proto::wireguard::handshake(
+                    &sock,
+                    &params.peer_public,
+                    &params.local_secret,
+                    params.psk,
+                    &mut spill,
+                ));
+                tokio::select! {
+                    r = &mut fut => Some(r),
+                    _ = wait_closing(&_keep) => None,
+                }
+            };
+            let Some(hs) = hs else {
+                registry_drop(&key, &_keep);
+                return;
+            };
+            match hs
             {
                 Ok(s) => {
                     sessions.prev = Some(std::mem::replace(&mut sessions.cur, Arc::new(s)));
@@ -616,7 +792,7 @@ async fn driver_with(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 Cmd::Close => {
-                    registry_drop(&key);
+                    registry_drop(&key, &_keep);
                     return;
                 }
                 Cmd::Open(target, reply) => {
@@ -819,7 +995,7 @@ async fn driver_with(
 
         // 4.6) 长时间没有任何连接就自毁：否则换节点后旧隧道会常驻，越积越多。
         if conns.is_empty() && last_active.elapsed() > Duration::from_secs(idle_secs) {
-            registry_drop(&key);
+            registry_drop(&key, &_keep);
             return;
         }
         if !conns.is_empty() {
@@ -863,7 +1039,7 @@ async fn driver_with(
             }
             Err(e) => {
                 crate::logging::warn("wireguard", format!("隧道接收失败: {e}"));
-                registry_drop(&key);
+                registry_drop(&key, &_keep);
                 return;
             }
         }
@@ -885,22 +1061,140 @@ fn inner_ip_len(pkt: &[u8]) -> usize {
 mod tests {
     use super::*;
 
+    /// 复用表与停机代际都是进程级全局状态：并行跑会互相踩
+    /// （例如「代际递增」的用例会让并发首连的登记被拒）。
+    /// 所有碰全局表的用例都在这个锁里串行执行。
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn registry_drops_entry_when_tunnel_is_released() {
+        let _serial = TEST_LOCK.lock().await;
         // 复用表只能弱引用：强引用在 driver 手里，driver 一退出表项就该失效，
         // 否则下次连接会拿到一条已经死掉的隧道。
         let (tx, _rx) = mpsc::channel::<Cmd>(1);
-        let t = Arc::new(Tunnel { cmd: tx });
-        registry_put("k1".into(), &t);
+        let t = Tunnel::new(tx, [0; 32]);
+        assert!(registry_put("k1".into(), &t, epoch_now()), "正常引擎代际必须能登记");
         assert!(registry_get("k1").is_some(), "活着的时候必须能复用");
         drop(t);
         assert!(registry_get("k1").is_none(), "释放后必须查不到，触发重新握手");
     }
 
+    /// 旧隧道退出时不能摘掉同 key 新隧道的登记：快速重连会短暂出现两条同 key。
+    /// 旧实现 `map.remove(key)` 盲删，新隧道从此查不到，下个连接又握手一遍。
+    #[tokio::test]
+    async fn stale_driver_does_not_drop_new_registration() {
+        let _serial = TEST_LOCK.lock().await;
+        let (tx1, _rx1) = mpsc::channel::<Cmd>(1);
+        let old = Tunnel::new(tx1, [0; 32]);
+        assert!(registry_put("k-reconnect".into(), &old, epoch_now()));
+        let (tx2, _rx2) = mpsc::channel::<Cmd>(1);
+        let new = Tunnel::new(tx2, [0; 32]);
+        assert!(registry_put("k-reconnect".into(), &new, epoch_now()));
+        registry_drop("k-reconnect", &old);
+        assert!(
+            registry_get("k-reconnect").is_some(),
+            "旧隧道退出不能删掉新隧道的登记"
+        );
+        registry_drop("k-reconnect", &new);
+        assert!(registry_get("k-reconnect").is_none(), "自己退出时应当摘掉");
+    }
+
+    /// 停止后才完成握手的建连必须被拒：否则 VPN 已停，隧道还在 rekey/保活。
+    #[tokio::test]
+    async fn registration_after_shutdown_is_rejected() {
+        let _serial = TEST_LOCK.lock().await;
+        let (tx, _rx) = mpsc::channel::<Cmd>(1);
+        let t = Tunnel::new(tx, [0; 32]);
+        let epoch = epoch_now();
+        // 等价于 shutdown_all 的第一步（它随后会 take 整张表，直接调会干扰并行用例）
+        EPOCH.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !registry_put("k-late".into(), &t, epoch),
+            "停机代际不同必须拒绝登记"
+        );
+        assert!(registry_get("k-late").is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_the_old_flight_and_reconnect_claims_its_own() {
+        let _serial = TEST_LOCK.lock().await;
+        let key = "flight-reconnect";
+        let epoch = epoch_now();
+        let (old, owner) = flight_claim(key, [0; 32], epoch).unwrap();
+        assert!(owner);
+        shutdown_all();
+        assert!(*old.cancel.borrow());
+        assert!(flight_claim(key, [0; 32], epoch).is_none());
+
+        let (new, owner) = flight_claim(key, [0; 32], epoch_now()).unwrap();
+        assert!(owner);
+        assert!(!Arc::ptr_eq(&old, &new));
+        flight_release(key, &old);
+        let (joined, owner) = flight_claim(key, [0; 32], epoch_now()).unwrap();
+        assert!(!owner);
+        assert!(Arc::ptr_eq(&joined, &new));
+        flight_release(key, &new);
+    }
+
+    /// 关闭走独立标志，不依赖命令队列送达：队列满时 try_send(Close) 会失败。
+    #[tokio::test]
+    async fn close_flag_marks_tunnel_unusable_without_queue_delivery() {
+        let _serial = TEST_LOCK.lock().await;
+        let (tx, rx) = mpsc::channel::<Cmd>(1);
+        let t = Tunnel::new(tx, [0; 32]);
+        assert!(registry_put("k-closing".into(), &t, epoch_now()));
+        // 队列里先放一条，容量 1 → Close 的 try_send 必然失败
+        let (reply, _w) = oneshot::channel();
+        t.cmd
+            .try_send(Cmd::Open(
+                Target { domain: None, ip: "10.0.0.1".parse().unwrap(), port: 80 },
+                reply,
+            ))
+            .unwrap();
+        t.close();
+        assert!(t.is_closing(), "标志必须在队列不可用时仍然生效");
+        assert!(registry_get("k-closing").is_none(), "已停止的隧道不能被复用");
+        drop(rx);
+    }
+
     /// 直接起 driver（不走握手），验证「无连接时应当自毁」这条生命周期。
     /// 这是上一版没测到的盲区：4.1.1 里 last_active 每轮都被刷新，隧道永不退出。
+    /// 同一端点、同一客户端公钥、不同预共享密钥的两个节点必须落在不同的
+    /// 注册表键上：否则测速副本会命中在线隧道，旧逻辑先 close 再握手，
+    /// 握手失败也已经把用户的连接断掉。
+    #[test]
+    fn config_tag_separates_tunnels_that_share_endpoint_and_public_key() {
+        let base = WgParams {
+            peer_public: x25519_dalek::PublicKey::from([1u8; 32]),
+            local_secret: x25519_dalek::StaticSecret::from([2u8; 32]),
+            local_addresses: vec!["10.8.0.2".parse().unwrap()],
+            mtu: 1420,
+            psk: Some([7u8; 32]),
+            local_public: "same".into(),
+            allowed: Vec::new(),
+        };
+        let mut other_psk = base.clone();
+        other_psk.psk = Some([9u8; 32]);
+        let mut other_mtu = base.clone();
+        other_mtu.mtu = 1280;
+
+        let key = |p: &WgParams| {
+            format!(
+                "{}:{}:{}:{}",
+                "example.com",
+                51820,
+                p.local_public,
+                config_tag(&tunnel_config_key(p))
+            )
+        };
+        assert_eq!(key(&base), key(&base.clone()));
+        assert_ne!(key(&base), key(&other_psk));
+        assert_ne!(key(&base), key(&other_mtu));
+    }
+
     #[tokio::test]
     async fn idle_tunnel_exits_and_clears_registry() {
+        let _serial = TEST_LOCK.lock().await;
         // 用 driver_with 注入 1s 阈值，不必等 300s
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -917,12 +1211,13 @@ mod tests {
             allowed: Vec::new(),
         };
         let (tx, rx) = mpsc::channel::<Cmd>(4);
-        let t = Arc::new(Tunnel { cmd: tx });
-        registry_put("idle-probe".into(), &t);
+        let t = Tunnel::new(tx, [0; 32]);
+        assert!(registry_put("idle-probe".into(), &t, epoch_now()));
         let keep = Arc::clone(&t);
+        let wake = Arc::clone(&t.wake);
         drop(t);
         let h = tokio::spawn(async move {
-            driver_with(sock, sess, params, rx, "idle-probe".into(), keep, 1).await;
+            driver_with(sock, sess, params, rx, "idle-probe".into(), keep, wake, 1).await;
         });
 
         // 没有任何连接，driver 必须在有限时间内自己退出并清掉注册表。
@@ -945,6 +1240,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_first_connect_shares_one_failed_handshake() {
+        let _serial = TEST_LOCK.lock().await;
         use std::sync::atomic::{AtomicUsize, Ordering as AO};
         // 只收不回的 responder：socket 全程保持监听，内核不会回 ICMP port
         // unreachable，每次握手都必须等满 5s 超时才失败。串行重试的实现会
@@ -988,7 +1284,7 @@ mod tests {
             let n = node.clone();
             tasks.push(tokio::spawn(async move {
                 let t = Target { ip: "1.1.1.1".parse().unwrap(), port: 443, domain: None };
-                connect(&n, t).await.err().map(|e| e.to_string())
+                connect(&n, t, epoch_now()).await.err().map(|e| e.to_string())
             }));
         }
         let mut errs = Vec::new();
@@ -1170,10 +1466,11 @@ mod tests {
         pkt
     }
 
-    #[tokio::test]
-    async fn concurrent_first_connect_all_succeed_on_one_tunnel() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+    async fn local_test_peer() -> (
+        crate::config::Node,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = srv.local_addr().unwrap();
         let responder = Arc::new(crate::proto::wireguard::TestResponder::new(
@@ -1231,6 +1528,15 @@ mod tests {
         ));
         node.ws_host = Some("10.0.0.2/32".into());
 
+        (node, inits, server)
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_connect_all_succeed_on_one_tunnel() {
+        let _serial = TEST_LOCK.lock().await;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (node, inits, server) = local_test_peer().await;
         let mut tasks = Vec::new();
         for _ in 0..6 {
             let n = node.clone();
@@ -1240,7 +1546,7 @@ mod tests {
                     port: 80,
                     domain: None,
                 };
-                let mut stream = connect(&n, target).await?;
+                let mut stream = connect(&n, target, epoch_now()).await?;
                 stream.write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n").await?;
                 let mut body = Vec::new();
                 // 服务端回 200 + FIN：读到 EOF 就应该拿到完整响应。
@@ -1269,6 +1575,33 @@ mod tests {
             1,
             "6 个并发请求必须共用同一条隧道，只握手一次"
         );
+    }
+
+    #[tokio::test]
+    async fn changed_psk_requires_a_fresh_handshake() {
+        let _serial = TEST_LOCK.lock().await;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut node, inits, server) = local_test_peer().await;
+        let target = Target { ip: "192.0.2.1".parse().unwrap(), port: 80, domain: None };
+        let epoch = epoch_now();
+        let mut original = connect(&node, target.clone(), epoch).await.unwrap();
+        original.write_all(b"GET / HTTP/1.0\r\nHost: example.test\r\n\r\n").await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), original.read_to_end(&mut response))
+            .await.unwrap().unwrap();
+        assert!(response.starts_with(b"HTTP/1.0 200"));
+
+        node.preshared_key = Some(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [42u8; 32],
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(8), connect(&node, target, epoch))
+            .await
+            .expect("新密钥握手应在时限内失败");
+        server.abort();
+        assert!(result.is_err(), "更换密钥后不能使用旧隧道");
+        assert!(inits.load(Ordering::SeqCst) >= 2, "应实际尝试握手");
     }
 
     #[test]

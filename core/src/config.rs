@@ -428,6 +428,9 @@ pub struct Node {
     /// 形如 "20000-30000,50000"。空/None 表示只用 port。
     #[serde(default)]
     pub port_hop: Option<String>,
+    /// Hysteria2：服务端叶证书 DER 的 SHA-256 指纹。
+    #[serde(default, alias = "pinSHA256", alias = "pin-sha256")]
+    pub pin_sha256: Option<String>,
 }
 
 /// 宽松读取 MTU：非数字或超范围一律当作未设置，避免整份配置反序列化失败。
@@ -475,6 +478,7 @@ impl Default for Node {
             preshared_key: None,
             allowed_ips: None,
             port_hop: None,
+            pin_sha256: None,
         }
     }
 }

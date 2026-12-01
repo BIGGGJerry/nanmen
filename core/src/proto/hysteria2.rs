@@ -386,10 +386,7 @@ pub fn salamander_unwrap(psk: &[u8], packet: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-/// Salamander 混淆的客户端/服务端共用 UDP 中继。
-///
-/// 目的端只看到普通的 QUIC；本地 `127.0.0.1`/`[::1]` 端口供 quinn 连接。
-/// 每个双向包都加 8 字节 salt，再用 `BLAKE2b-256(psk + salt)` 的前 32 字节循环异或。
+/// QUIC 的本地目的地址固定。中继可混淆 UDP，也可在同一 QUIC 会话中轮换外部端口。
 pub struct ObfsRelay {
     pub local_addr: SocketAddr,
     task: Option<JoinHandle<io::Result<()>>>,
@@ -403,6 +400,19 @@ impl Drop for ObfsRelay {
     }
 }
 
+fn wildcard_addr(ip: IpAddr) -> SocketAddr {
+    match ip {
+        IpAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        IpAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    }
+}
+
+async fn connect_relay_socket(server: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(wildcard_addr(server.ip())).await?;
+    socket.connect(server).await?;
+    Ok(socket)
+}
+
 pub async fn start_obfs_relay(
     server: SocketAddr,
     psk: &[u8],
@@ -411,62 +421,108 @@ pub async fn start_obfs_relay(
     if psk.is_empty() {
         return Err(io_err("混淆密码为空"));
     }
-    let family4 = matches!(server, SocketAddr::V4(_));
-    let local = UdpSocket::bind(if family4 {
-        SocketAddr::from(([127, 0, 0, 1], 0))
-    } else {
-        "[::1]:0"
-            .parse::<SocketAddr>()
-            .expect("IPv6 loopback 地址合法")
-    })
-    .await?;
-    let local_addr = local.local_addr()?;
-    let remote = UdpSocket::bind(if family4 {
-        SocketAddr::from(([0, 0, 0, 0], 0))
-    } else {
-        SocketAddr::from(([0u16; 8], 0))
-    })
-    .await?;
-    remote.connect(server).await?;
+    start_udp_relay(server, Some((kind, psk.to_vec())), Vec::new(), HOP_INTERVAL).await
+}
 
-    let psk = psk.to_vec();
+async fn start_udp_relay(
+    mut server: SocketAddr,
+    obfs: Option<(ObfsKind, Vec<u8>)>,
+    ports: Vec<u16>,
+    interval: Duration,
+) -> io::Result<ObfsRelay> {
+    let loopback = if server.is_ipv4() {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    };
+    let local = UdpSocket::bind(SocketAddr::new(loopback, 0)).await?;
+    let local_addr = local.local_addr()?;
+    let mut remote = connect_relay_socket(server).await?;
     let task = tokio::spawn(async move {
         let mut peer: Option<SocketAddr> = None;
+        let mut previous: Option<UdpSocket> = None;
         let mut from_local = vec![0u8; 65535];
         let mut from_remote = vec![0u8; 65535];
+        let mut from_previous = vec![0u8; 65535];
         let mut gecko = GeckoReassembler::new();
+        let hopping = ports.len() > 1;
+        let hop = tokio::time::sleep(interval);
+        tokio::pin!(hop);
         loop {
             tokio::select! {
+                _ = &mut hop, if hopping => {
+                    hop.as_mut().reset(tokio::time::Instant::now() + interval);
+                    let Some(port) = random_port(&ports, Some(server.port())) else { continue };
+                    let mut next = server;
+                    next.set_port(port);
+                    match connect_relay_socket(next).await {
+                        Ok(socket) => {
+                            // 旧 socket 多留一轮，让切换期间在途的包仍可抵达 QUIC。
+                            previous = Some(std::mem::replace(&mut remote, socket));
+                            server = next;
+                        }
+                        Err(e) => crate::logging::warn("hysteria2", format!("切换 UDP 端口失败: {e}")),
+                    }
+                }
                 r = local.recv_from(&mut from_local) => {
                     let (n, addr) = r?;
                     if n == 0 { continue; }
-                    peer = Some(addr);
-                    let wire = match kind {
-                        ObfsKind::Salamander => vec![salamander_wrap(&psk, &from_local[..n])],
-                        ObfsKind::Gecko => gecko_wrap_packet(&psk, &from_local[..n]),
+                    if *peer.get_or_insert(addr) != addr { continue; }
+                    let packets = match obfs.as_ref() {
+                        Some((ObfsKind::Salamander, psk)) => vec![salamander_wrap(psk, &from_local[..n])],
+                        Some((ObfsKind::Gecko, psk)) => gecko_wrap_packet(psk, &from_local[..n]),
+                        None => Vec::new(),
                     };
-                    for packet in wire {
-                        remote.send(&packet).await?;
+                    if obfs.is_none() {
+                        send_relay_packet(&remote, &from_local[..n], hopping).await?;
+                    }
+                    for packet in packets {
+                        send_relay_packet(&remote, &packet, hopping).await?;
                     }
                 }
-                r = remote.recv(&mut from_remote) => {
-                    let n = r?;
-                    let Some(payload) = salamander_unwrap(&psk, &from_remote[..n]) else { continue; };
-                    let payload = match kind {
-                        ObfsKind::Salamander => Some(payload),
-                        ObfsKind::Gecko => gecko.feed(&payload),
+                received = async {
+                    tokio::select! {
+                        r = remote.recv(&mut from_remote) => r.map(|n| &from_remote[..n]),
+                        r = async {
+                            match previous.as_ref() {
+                                Some(socket) => socket.recv(&mut from_previous).await,
+                                None => std::future::pending::<io::Result<usize>>().await,
+                            }
+                        } => r.map(|n| &from_previous[..n]),
+                    }
+                } => {
+                    let Some(addr) = peer else { continue };
+                    let packet = match received {
+                        Ok(packet) => packet,
+                        Err(e) if hopping && e.kind() == io::ErrorKind::ConnectionRefused => continue,
+                        Err(e) => return Err(e),
                     };
-                    if let (Some(payload), Some(addr)) = (payload, peer) {
-                        local.send_to(&payload, addr).await?;
+                    if let Some((kind, psk)) = obfs.as_ref() {
+                        let Some(payload) = salamander_unwrap(psk, packet) else { continue };
+                        let payload = match kind {
+                            ObfsKind::Salamander => Some(payload),
+                            ObfsKind::Gecko => gecko.feed(&payload),
+                        };
+                        if let Some(payload) = payload {
+                            local.send_to(&payload, addr).await?;
+                        }
+                    } else {
+                        local.send_to(packet, addr).await?;
                     }
                 }
             }
         }
     });
-    Ok(ObfsRelay {
-        local_addr,
-        task: Some(task),
-    })
+    Ok(ObfsRelay { local_addr, task: Some(task) })
+}
+
+async fn send_relay_packet(socket: &UdpSocket, data: &[u8], hopping: bool) -> io::Result<()> {
+    match socket.send(data).await {
+        Ok(_) => Ok(()),
+        // 当前端口暂时不可达时，保留中继，让 QUIC 有机会在下一轮恢复。
+        Err(e) if hopping && e.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn obfs_settings(node: &Node) -> io::Result<Option<(ObfsKind, Vec<u8>)>> {
@@ -493,32 +549,71 @@ fn obfs_settings(node: &Node) -> io::Result<Option<(ObfsKind, Vec<u8>)>> {
 async fn endpoint_and_connect_addr(
     node: &Node,
     server: SocketAddr,
+    ports: &[u16],
 ) -> io::Result<(quinn::Endpoint, SocketAddr, Option<ObfsRelay>)> {
-    let endpoint = endpoint_for(server).await?;
-    let Some((kind, psk)) = obfs_settings(node)? else {
+    let endpoint = quinn::Endpoint::client(wildcard_addr(server.ip()))?;
+    let obfs = obfs_settings(node)?;
+    if obfs.is_none() && ports.len() < 2 {
         return Ok((endpoint, server, None));
-    };
-    let relay = start_obfs_relay(server, &psk, kind).await?;
-    let connect_addr = relay.local_addr;
-    Ok((endpoint, connect_addr, Some(relay)))
+    }
+    let relay = start_udp_relay(server, obfs, ports.to_vec(), HOP_INTERVAL).await?;
+    Ok((endpoint, relay.local_addr, Some(relay)))
 }
 
-async fn endpoint_for(server: SocketAddr) -> io::Result<quinn::Endpoint> {
-    let bind = match server.ip() {
-        IpAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
-        IpAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+fn timeout_error(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, message)
+}
+
+fn h3_connection_error(stage: &str, err: h3::error::ConnectionError) -> io::Error {
+    let kind = if err.is_h3_no_error() {
+        io::ErrorKind::ConnectionReset
+    } else {
+        io::ErrorKind::Other
     };
-    quinn::Endpoint::client(bind)
+    io::Error::new(kind, format!("Hysteria2 {stage}: {err}"))
+}
+
+fn h3_stream_error(stage: &str, err: h3::error::StreamError) -> io::Error {
+    let reset = err.is_h3_no_error()
+        || matches!(&err, h3::error::StreamError::RemoteTerminate { code, .. }
+            if *code == h3::error::Code::H3_NO_ERROR);
+    let kind = if reset { io::ErrorKind::ConnectionReset } else { io::ErrorKind::Other };
+    io::Error::new(kind, format!("Hysteria2 {stage}: {err}"))
+}
+
+pub(crate) fn parse_cert_pin(value: &str) -> Option<[u8; 32]> {
+    let value = value.trim();
+    let hex = if value.contains(':') {
+        if value.split(':').any(|part| part.len() != 2) {
+            return None;
+        }
+        value.replace(':', "")
+    } else {
+        value.to_owned()
+    };
+    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(digest)
 }
 
 async fn authenticate(
     node: &Node,
     endpoint: &mut quinn::Endpoint,
     connect_addr: SocketAddr,
+    server: SocketAddr,
 ) -> io::Result<(quinn::Connection, bool)> {
     let insecure = node.insecure.unwrap_or(false);
-    let alpn = b"h3";
-    let tls = crate::outbound::tls_config_for_quic(insecure, alpn);
+    let tls = if let Some(value) = node.pin_sha256.as_deref() {
+        let pin = parse_cert_pin(value).ok_or_else(|| io_err("Hysteria2 证书指纹格式无效"))?;
+        crate::outbound::tls_config_with_pin(insecure, b"h3", pin)
+    } else {
+        crate::outbound::tls_config_for_quic(insecure, b"h3")
+    };
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from((*tls).clone())
         .map_err(|e| io_err(format!("Hysteria2 QUIC TLS 配置失败: {}", e)))?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -545,19 +640,22 @@ async fn authenticate(
         .map_err(|e| io_err(format!("Hysteria2 QUIC 连接参数失败: {}", e)))?;
     let conn = tokio::time::timeout(Duration::from_secs(12), connecting)
         .await
-        .map_err(|_| io_err("Hysteria2 QUIC 握手超时"))?
-        .map_err(|e| io_err(format!("Hysteria2 QUIC 握手失败: {}", e)))?;
+        .map_err(|_| timeout_error("Hysteria2 QUIC 握手超时"))?
+        .map_err(|e| {
+            let kind = io::Error::from(e.clone()).kind();
+            io::Error::new(kind, format!("Hysteria2 QUIC 握手失败: {e}"))
+        })?;
     crate::logging::info(
         "hysteria2",
-        format!("QUIC 已连接 {}:{} ({})", node.server, node.port, sni),
+        format!("QUIC 已连接 {}:{} ({})", server.ip(), server.port(), sni),
     );
 
     let h3_conn = h3_quinn::Connection::new(conn.clone());
     let (mut driver, mut send_request) =
         tokio::time::timeout(Duration::from_secs(10), h3::client::new(h3_conn))
             .await
-            .map_err(|_| io_err("Hysteria2 HTTP/3 初始化超时"))?
-            .map_err(|e| io_err(format!("Hysteria2 HTTP/3 初始化失败: {}", e)))?;
+            .map_err(|_| timeout_error("Hysteria2 HTTP/3 初始化超时"))?
+            .map_err(|e| h3_connection_error("HTTP/3 初始化失败", e))?;
     tokio::spawn(async move {
         let _ = driver.wait_idle().await;
     });
@@ -579,16 +677,16 @@ async fn authenticate(
 
     let mut stream = tokio::time::timeout(Duration::from_secs(10), send_request.send_request(req))
         .await
-        .map_err(|_| io_err("Hysteria2 认证请求发送超时"))?
-        .map_err(|e| io_err(format!("Hysteria2 认证请求发送失败: {}", e)))?;
+        .map_err(|_| timeout_error("Hysteria2 认证请求发送超时"))?
+        .map_err(|e| h3_stream_error("认证请求发送失败", e))?;
     tokio::time::timeout(Duration::from_secs(10), stream.finish())
         .await
-        .map_err(|_| io_err("Hysteria2 认证请求结束超时"))?
-        .map_err(|e| io_err(format!("Hysteria2 认证请求结束失败: {}", e)))?;
+        .map_err(|_| timeout_error("Hysteria2 认证请求结束超时"))?
+        .map_err(|e| h3_stream_error("认证请求结束失败", e))?;
     let resp = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
         .await
-        .map_err(|_| io_err("Hysteria2 认证响应超时"))?
-        .map_err(|e| io_err(format!("Hysteria2 认证响应失败: {}", e)))?;
+        .map_err(|_| timeout_error("Hysteria2 认证响应超时"))?
+        .map_err(|e| h3_stream_error("认证响应失败", e))?;
     let status = resp.status().as_u16();
     if status != STATUS_AUTH_OK {
         return Err(io_err(format!(
@@ -849,27 +947,68 @@ pub fn hop_ports(expr: &str) -> Vec<u16> {
     out
 }
 
-/// 每次新连接随机选跳跃端口（与官方客户端一致）；未配置则用固定端口。
-fn dial_port(node: &Node) -> u16 {
-    let Some(expr) = node.port_hop.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return node.port;
-    };
-    let pool = hop_ports(expr);
-    if pool.is_empty() {
-        return node.port;
+const HOP_INTERVAL: Duration = Duration::from_secs(30);
+const FIRST_DIAL_BUDGET: Duration = Duration::from_secs(5);
+
+fn node_ports(node: &Node) -> Vec<u16> {
+    let mut ports = node.port_hop.as_deref().map(hop_ports).unwrap_or_default();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+fn random_port(ports: &[u16], exclude: Option<u16>) -> Option<u16> {
+    let available = ports.len() - usize::from(exclude.is_some_and(|port| ports.contains(&port)));
+    if available == 0 {
+        return None;
     }
-    let port = pool[rand::random::<usize>() % pool.len()];
-    crate::logging::info(
-        "hysteria2",
-        format!("端口跳跃：{} 从 {} 个端口中选中 {}", node.name, pool.len(), port),
-    );
-    port
+    let choice = rand::thread_rng().gen_range(0..available);
+    ports.iter().copied().filter(|port| Some(*port) != exclude).nth(choice)
+}
+
+async fn dial_with_retry<T, F, Fut>(node: &Node, ports: &[u16], mut dial: F) -> io::Result<T>
+where
+    F: FnMut(u16) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    let first = random_port(ports, None).unwrap_or(node.port);
+    let alternate = random_port(ports, Some(first));
+    let result = if alternate.is_some() {
+        tokio::time::timeout(FIRST_DIAL_BUDGET, dial(first))
+            .await
+            .unwrap_or_else(|_| Err(timeout_error("Hysteria2 首个端口建连超时")))
+    } else {
+        dial(first).await
+    };
+    match result {
+        Err(e) if matches!(e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+        ) => {
+            let retry_port = alternate.unwrap_or(first);
+            crate::logging::warn("hysteria2", format!(
+                "{} UDP 端口 {} 建连失败（{}），重试端口 {}",
+                node.name, first, e, retry_port
+            ));
+            dial(retry_port).await
+        }
+        result => result,
+    }
 }
 
 pub async fn connect_udp(node: &Node) -> io::Result<HysteriaUdp> {
-    let server = crate::outbound::resolve(&node.server, dial_port(node)).await?;
-    let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server).await?;
-    let (conn, udp_enabled) = authenticate(node, &mut endpoint, connect_addr).await?;
+    let pool = node_ports(node);
+    let ports = pool.as_slice();
+    dial_with_retry(node, ports, |port| connect_udp_once(node, ports, port)).await
+}
+
+async fn connect_udp_once(
+    node: &Node,
+    ports: &[u16],
+    port: u16,
+) -> io::Result<HysteriaUdp> {
+    let server = crate::outbound::resolve(&node.server, port).await?;
+    let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server, ports).await?;
+    let (conn, udp_enabled) = authenticate(node, &mut endpoint, connect_addr, server).await?;
     if !udp_enabled {
         return Err(io_err(
             "Hysteria2 服务端未启用 UDP relay（Hysteria-UDP != true）",
@@ -890,17 +1029,29 @@ pub async fn connect_udp(node: &Node) -> io::Result<HysteriaUdp> {
 }
 
 pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
-    let server = crate::outbound::resolve(&node.server, dial_port(node)).await?;
-    let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server).await?;
-    let (conn, _udp_enabled) = authenticate(node, &mut endpoint, connect_addr).await?;
+    let pool = node_ports(node);
+    let ports = pool.as_slice();
+    let target = &target;
+    dial_with_retry(node, ports, |port| connect_once(node, target, ports, port)).await
+}
+
+async fn connect_once(
+    node: &Node,
+    target: &Target,
+    ports: &[u16],
+    port: u16,
+) -> io::Result<BoxStream> {
+    let server = crate::outbound::resolve(&node.server, port).await?;
+    let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server, ports).await?;
+    let (conn, _udp_enabled) = authenticate(node, &mut endpoint, connect_addr, server).await?;
     let endpoint = Arc::new(endpoint);
 
     let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi())
         .await
-        .map_err(|_| io_err("Hysteria2 打开流超时"))?
+        .map_err(|_| timeout_error("Hysteria2 打开流超时"))?
         .map_err(|e| io_err(format!("Hysteria2 打开流失败: {}", e)))?;
 
-    let addr = authority(&target);
+    let addr = authority(target);
     let mut req = Vec::with_capacity(128);
     put_varint(&mut req, FRAME_TYPE_TCP_REQUEST);
     put_varint(&mut req, addr.len() as u64);
@@ -960,6 +1111,52 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn timeout_retries_a_different_port() {
+        let node = Node::default();
+        let mut attempted = Vec::new();
+        let used = dial_with_retry(&node, &[20000, 20001], |port| {
+            attempted.push(port);
+            std::future::ready(if attempted.len() == 1 {
+                Err(timeout_error("握手超时"))
+            } else {
+                Ok(port)
+            })
+        }).await.unwrap();
+        assert_eq!(attempted.len(), 2);
+        assert_ne!(attempted[0], used);
+    }
+
+    #[tokio::test]
+    async fn relay_switches_ports_without_changing_its_quic_address() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let ports = vec![first_addr.port(), second.local_addr().unwrap().port()];
+        let relay = start_udp_relay(first_addr, None, ports, Duration::from_millis(180)).await.unwrap();
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        app.connect(relay.local_addr).await.unwrap();
+        app.send(b"before").await.unwrap();
+        let mut received = [0u8; 32];
+        let (n, first_peer) = tokio::time::timeout(Duration::from_secs(2), first.recv_from(&mut received))
+            .await.unwrap().unwrap();
+        assert_eq!(&received[..n], b"before");
+
+        let second_peer = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                app.send(b"after").await.unwrap();
+                tokio::select! {
+                    packet = second.recv_from(&mut received) => break packet.unwrap().1,
+                    _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+                }
+            }
+        }).await.unwrap();
+        assert_ne!(first_peer, second_peer);
+        second.send_to(b"new", second_peer).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), app.recv(&mut received)).await.unwrap().unwrap();
+        assert_eq!(&received[..n], b"new");
+    }
+
     #[test]
     fn port_hop_expression_expands_and_falls_back() {
         assert_eq!(hop_ports("50000"), vec![50000]);

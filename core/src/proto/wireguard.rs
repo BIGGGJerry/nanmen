@@ -775,55 +775,31 @@ pub fn select_inner_target_ip(p: &WgParams, ips: &[std::net::IpAddr]) -> Option<
         .find(|ip| (ip.is_ipv4() && has_v4) || (ip.is_ipv6() && has_v6))
 }
 
-pub async fn connect(node: &Node, mut target: Target) -> io::Result<BoxStream> {
-    let p = params(node)?;
-    // WireGuard 是 IP 隧道，必须拿**可信的真实地址**判 allowed-ips 并建内层 TCP。
-    // 只有地址明显不可用时才去解析域名：已有真实 IP 就不再覆盖，
-    // 否则会把调用方基于真实 IP 做出的判断（规则命中、Fake-IP 映射）冲掉。
-    let domain = target.domain.clone().filter(|d| !d.is_empty());
-    if !is_usable_target(target.ip) {
-        let Some(domain) = domain.clone() else {
-            return Err(io_err(format!(
-                "WireGuard 目标地址 {} 不可用，且没有域名可解析",
-                target.ip
-            )));
-        };
-        // 域名框里写的是 IP 字面量（测速入口、部分导入格式会这么给）：
-        // 必须把它写回 target.ip。否则下面 allowed-ips 判定与内层拨号仍拿
-        // 占位 0.0.0.0，整条请求拨到不可用地址（https://1.1.1.1/ 就是典型）。
-        let literal = domain.parse::<std::net::IpAddr>().ok();
-        if let Some(ip) = literal {
-            if !is_usable_target(ip) {
-                return Err(io_err(format!(
-                    "WireGuard 目标地址 {ip} 不可用，且没有可解析的域名"
-                )));
-            }
-            target.ip = ip;
-        }
-        if literal.is_none() {
-            let addrs = crate::outbound::resolve_all(&domain, target.port).await?;
-            // 解析结果还要按**内层可用地址族**筛：只配了 IPv4 的节点拿 v6 地址
-            // 进去也没有源地址，连不上；反之亦然。
-            let has_v4 = p.local_addresses.iter().any(|a| a.is_ipv4());
-            let has_v6 = p.local_addresses.iter().any(|a| a.is_ipv6());
-            let ips: Vec<std::net::IpAddr> = addrs.iter().map(|a| a.ip()).collect();
-            let real = select_inner_target_ip(&p, &ips)
-                .ok_or_else(|| {
-                    io_err(format!(
-                        "{} 的解析结果与内层地址族不匹配（节点内层只配了 {}）",
-                        domain,
-                        if has_v4 && has_v6 {
-                            "v4/v6"
-                        } else if has_v4 {
-                            "IPv4"
-                        } else {
-                            "IPv6"
-                        }
-                    ))
-                })?;
-            target.ip = real;
-        }
+/// 普通拨号和探测共用同一地址选择。已有真实 IP 时不再解析域名。
+pub async fn resolve_target_ip(p: &WgParams, target: &Target) -> io::Result<std::net::IpAddr> {
+    if is_usable_target(target.ip) {
+        return Ok(target.ip);
     }
+    let domain = target.domain.as_deref().filter(|d| !d.is_empty()).ok_or_else(|| {
+        io_err(format!("WireGuard 目标地址 {} 不可用，且没有域名可解析", target.ip))
+    })?;
+    if let Ok(ip) = domain.parse::<std::net::IpAddr>() {
+        return if is_usable_target(ip) {
+            Ok(ip)
+        } else {
+            Err(io_err(format!("WireGuard 目标地址 {ip} 不可用")))
+        };
+    }
+    let addrs = crate::outbound::resolve_all(domain, target.port).await?;
+    let ips: Vec<_> = addrs.iter().map(|a| a.ip()).collect();
+    select_inner_target_ip(p, &ips)
+        .ok_or_else(|| io_err(format!("{domain} 的解析结果无可用地址，或与 WireGuard 内层地址族不匹配")))
+}
+
+pub async fn connect(node: &Node, mut target: Target) -> io::Result<BoxStream> {
+    let epoch = super::wg_tunnel::epoch_now();
+    let p = params(node)?;
+    target.ip = resolve_target_ip(&p, &target).await?;
     // allowed-ips 之外的目标按 WireGuard 语义不加密直出。
     // 不判断就会把「只走 10.0.0.0/8」的配置当成全流量隧道，目标根本不可达。
     if !p.allowed.is_empty() && !p.allowed.iter().any(|c| c.contains(target.ip)) {
@@ -835,7 +811,7 @@ pub async fn connect(node: &Node, mut target: Target) -> io::Result<BoxStream> {
         // 出现「按 A 判直连、却连到 B」的错配。SNI/Host 由上层用域名提供。
         return crate::outbound::tcp_connect(&target.ip.to_string(), target.port).await;
     }
-    crate::proto::wg_tunnel::connect(node, target).await
+    super::wg_tunnel::connect(node, target, epoch).await
 }
 
 #[cfg(test)]

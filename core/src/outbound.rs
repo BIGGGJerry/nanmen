@@ -741,49 +741,26 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
     } else {
         parsed.path().to_string()
     };
-    // WireGuard 节点（含 wg 别名）的 allowed-ips 之外按业务规则直连。若测速目标也在外面，
-    // 拿到的「可用」证明不了隧道能通，必须单独报告（Bypass），不能写健康状态。
-    // 预检必须锁定 connect 真正会拨的那个 IP：多 IP 域名「任意一个落在 allowed 内」不算数，
-    // 拨号只会用按内层地址族选出的第一个；选定的 IP 原样传给拨号，避免二次解析换地址。
-    let mut wg_dial_ip: Option<IpAddr> = None;
-    if node.kind.eq_ignore_ascii_case("wireguard") || node.kind.eq_ignore_ascii_case("wg") {
-        if let Ok(p) = crate::proto::wireguard::params(node) {
-            if !p.allowed.is_empty() {
-                let will_dial = if let Some(ip) = literal_ip {
-                    Some(ip)
-                } else {
-                    resolve_all(&host, port)
-                        .await
-                        .map(|v| {
-                            let ips: Vec<IpAddr> = v.into_iter().map(|a| a.ip()).collect();
-                            crate::proto::wireguard::select_inner_target_ip(&p, &ips)
-                        })
-                        .unwrap_or(None)
-                };
-                match will_dial {
-                    Some(ip) if p.allowed.iter().any(|c| c.contains(ip)) => {
-                        wg_dial_ip = Some(ip);
-                    }
-                    Some(ip) => {
-                        return Err(ProbeError::new(
-                            ProbeFail::Bypass,
-                            format!("测速目标 {} 将直连（{ip} 不在 allowed-ips 内），不代表隧道健康", host),
-                        ));
-                    }
-                    // 解析不出与内层匹配的地址时交给 connect 自己报错，不在这里判死。
-                    None => {}
-                }
-            }
-        }
-    }
-    let target = Target {
-        // 主机是域名时 ip 只作占位；是 IP 字面量时直接写入，
-        // 跳过域名解析的协议（如 WireGuard）才能正确判 allowed-ips 并拨号。
-        ip: wg_dial_ip.or(literal_ip).unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
-        port,
-        domain: Some(host.clone()),
-    };
     let fut = async move {
+        let mut target = Target {
+            ip: literal_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+            port,
+            domain: Some(host.clone()),
+        };
+        if node.kind.eq_ignore_ascii_case("wireguard") || node.kind.eq_ignore_ascii_case("wg") {
+            let params = crate::proto::wireguard::params(node).map_err(classify_proxy_err)?;
+            // DNS 也计入探测时限。任何解析错误都结束探测，禁止回到普通拨号的直连路径。
+            let ip = crate::proto::wireguard::resolve_target_ip(&params, &target)
+                .await
+                .map_err(classify_proxy_err)?;
+            if !params.allowed.is_empty() && !params.allowed.iter().any(|cidr| cidr.contains(ip)) {
+                return Err(ProbeError::new(
+                    ProbeFail::Bypass,
+                    format!("测速目标 {host} 将直连（{ip} 不在 allowed-ips 内），不代表隧道健康"),
+                ));
+            }
+            target.ip = ip;
+        }
         let stream = proxy(node, target).await.map_err(classify_proxy_err)?;
         let mut stream: BoxStream = if https {
             wrap_tls(stream, &host, false)
@@ -929,6 +906,79 @@ pub fn tls_config_for_quic(insecure: bool, alpn: &[u8]) -> Arc<rustls::ClientCon
     } else {
         (**TLS_SECURE).clone()
     };
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Arc::new(config)
+}
+
+#[derive(Debug)]
+struct PinnedVerifier {
+    pin: [u8; 32],
+    verify_chain: bool,
+}
+
+static WEB_PKI: once_cell::sync::Lazy<Arc<rustls::client::WebPkiServerVerifier>> =
+    once_cell::sync::Lazy::new(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .build()
+        .expect("WebPKI root certificates are available")
+    });
+
+impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::Digest;
+        let digest: [u8; 32] = sha2::Sha256::digest(end_entity.as_ref()).into();
+        if digest != self.pin {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        if self.verify_chain {
+            return WEB_PKI.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        WEB_PKI.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        WEB_PKI.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        WEB_PKI.supported_verify_schemes()
+    }
+}
+
+pub(crate) fn tls_config_with_pin(insecure: bool, alpn: &[u8], pin: [u8; 32]) -> Arc<rustls::ClientConfig> {
+    let mut config = (**TLS_SECURE).clone();
+    config.dangerous().set_certificate_verifier(Arc::new(PinnedVerifier {
+        pin,
+        verify_chain: !insecure,
+    }));
     config.alpn_protocols = vec![alpn.to_vec()];
     Arc::new(config)
 }

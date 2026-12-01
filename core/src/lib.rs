@@ -313,7 +313,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         let ctx2 = ctx.clone();
         let health_ctx = ctx.clone();
         netstack::STACK_READY.store(false, Ordering::Release);
-        rt.spawn(async move {
+        let stack_task = rt.spawn(async move {
             if let Err(e) = netstack::run(fd as i32, ctx2).await {
                 logging::error("tun", format!("协议栈异常退出: {}", e));
             }
@@ -332,13 +332,27 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             cron::run_cron_loop(cron_shutdown, cron_mitm).await;
         });
         // 等协议栈真正就绪再返回 true，避免界面先显示「已连接」但流量还没人接。
+        // fd 无效时 `netstack::run` 会立刻返回 Err：这种情况必须判启动失败，
+        // 不能靠「超时就先当成功」把控制权交回壳层（否则界面显示已连接、流量无人处理）。
         let mut waited = 0u32;
         while !netstack::STACK_READY.load(Ordering::Acquire) && waited < 300 {
+            if stack_task.is_finished() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
             waited += 10;
         }
-        if waited >= 300 {
-            logging::warn("core", "协议栈 300ms 内未就绪，继续启动");
+        if !netstack::STACK_READY.load(Ordering::Acquire) {
+            logging::error(
+                "core",
+                if stack_task.is_finished() {
+                    "协议栈在就绪前退出（TUN 无效或注册失败），启动失败"
+                } else {
+                    "协议栈 300ms 内未就绪，启动失败"
+                },
+            );
+            // 不登记 ENGINE：调用方拿到 false 会走启动失败流程，runtime 随栈退出停止。
+            return false;
         }
         // Fake-IP 映射定期落盘（mihomo/sing-box cache_file 同款）
         let ctx_flush = ctx.clone();
@@ -1342,13 +1356,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.17.11".into())
+    to_jstring(&mut env, "1.17.15".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
-/// libnanmen_core.so 里读到 `nanmen_core-1.17.11`，不必只信清单文件。
+/// libnanmen_core.so 里读到 `nanmen_core-1.17.15`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.17.11";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.17.15";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

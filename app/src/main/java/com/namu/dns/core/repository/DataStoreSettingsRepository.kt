@@ -123,6 +123,10 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
 
     override fun current(): AppConfig = _config.value
 
+    override fun activeSnapshot(): Pair<String, AppConfig> = synchronized(stateLock) {
+        activeConfigCache to _config.value
+    }
+
     override fun set(config: AppConfig) {
         synchronized(stateLock) {
             val normalized = nodeStore.synchronize(config)
@@ -141,12 +145,6 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     }
 
     override fun save() = synchronized(stateLock) { persist(_config.value) }
-
-    override fun restoreSilent(cfg: AppConfig) = synchronized(stateLock) {
-        val normalized = nodeStore.synchronize(cfg)
-        _config.value = normalized
-        persist(normalized)
-    }
 
     private fun persist(cfg: AppConfig) {
         val json = nodeStore.persistentConfig(cfg).toJson().toString()
@@ -203,18 +201,22 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         privateDnsModeCache = mode
         privateDnsHostCache = host
         privateDnsPendingCache = pending
-        scope.launch {
-            dataStore.edit {
-                it[Keys.PRIVATE_DNS_MODE] = mode
-                it[Keys.PRIVATE_DNS_HOST] = host
-                it[Keys.PRIVATE_DNS_PENDING] = pending
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            writeLock.withLock {
+                dataStore.edit {
+                    it[Keys.PRIVATE_DNS_MODE] = mode
+                    it[Keys.PRIVATE_DNS_HOST] = host
+                    it[Keys.PRIVATE_DNS_PENDING] = pending
+                }
             }
         }
     }
 
     override fun setPrivateDnsPending(pending: Boolean) {
         privateDnsPendingCache = pending
-        scope.launch { dataStore.edit { it[Keys.PRIVATE_DNS_PENDING] = pending } }
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            writeLock.withLock { dataStore.edit { it[Keys.PRIVATE_DNS_PENDING] = pending } }
+        }
     }
 
     /** 旧 SharedPreferences 一次性迁移；有 marker，重复启动不会覆盖新值。 */

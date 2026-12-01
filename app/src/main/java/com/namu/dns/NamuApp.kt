@@ -19,6 +19,6 @@ class NamuApp : Application() {
         RuleUpdateWorker.schedule(this)
         ModuleUpdateWorker.schedule(this)
         WorkManager.getInstance(this).cancelUniqueWork("namu_node_test")
-        scope.launch { PrivateDnsController.restore(this@NamuApp) }
+        scope.launch { NamuVpnService.restoreStalePrivateDns(this@NamuApp) }
     }
 }

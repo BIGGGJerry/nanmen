@@ -278,10 +278,13 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
         return ("invalid", "TUIC 节点字段无效".into());
     }
     if scheme == "hysteria2" || scheme == "hy2" {
-        let Ok(u) = Url::parse(raw.trim()) else {
+        let Some((u, _)) = hysteria2_url(raw.trim()) else {
             return ("invalid", "URI 格式无效".into());
         };
         let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+        if q.get("pinSHA256").is_some_and(|pin| crate::proto::hysteria2::parse_cert_pin(pin).is_none()) {
+            return ("invalid", "Hysteria2 证书指纹必须是 32 字节 SHA-256 十六进制".into());
+        }
         let obfs = q.get("obfs").map(|v| v.trim()).unwrap_or("");
         let psk = q
             .get("obfs-password")
@@ -1335,6 +1338,15 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 ws_path: None,
                 ws_host: None,
                 flow,
+                // Clash/mihomo 用 `ports`（也接受 mihomo 的 `mport` 别名），
+                port_hop: hysteria2_port_hop(
+                    yaml_str(v, "ports").or_else(|| yaml_str(v, "mport")).as_deref(),
+                ),
+                pin_sha256: validated_hysteria2_pin(
+                    ["pinSHA256", "pin-sha256", "fingerprint"].into_iter()
+                        .find_map(|key| v.get(key))
+                        .map(|pin| pin.as_str().unwrap_or("")),
+                )?,
                 udp: Some(yaml_bool(v, "udp").unwrap_or(true)),
                 ..Default::default()
             })
@@ -1558,9 +1570,54 @@ fn hysteria2_obfs(
     }
 }
 
-/// Hysteria2 分享链接：`hysteria2://password@host:port?sni=...&obfs=salamander&obfs-password=...`。
+/// 规范化端口列表，跳过无效段。空列表回落到节点主端口。
+fn hysteria2_port_hop(expr: Option<&str>) -> Option<String> {
+    let valid: Vec<_> = expr?
+        .split(',')
+        .map(str::trim)
+        .filter_map(|segment| {
+            if let Some((lo, hi)) = segment.split_once('-') {
+                let (lo, hi) = (lo.trim().parse::<u16>().ok()?, hi.trim().parse::<u16>().ok()?);
+                return (lo != 0 && lo <= hi).then(|| format!("{lo}-{hi}"));
+            }
+            let port = segment.parse::<u16>().ok()?;
+            (port != 0).then(|| port.to_string())
+        })
+        .collect();
+    (!valid.is_empty()).then(|| valid.join(","))
+}
+
+/// 官方多端口 URI 把范围放在 authority。通用 URL 解析器只能读单端口，
+/// 因此先保留范围，再用其中第一个端口解析其余字段。
+fn hysteria2_url(line: &str) -> Option<(Url, Option<String>)> {
+    match Url::parse(line) {
+        Ok(url) => return Some((url, None)),
+        Err(url::ParseError::InvalidPort) => {}
+        Err(_) => return None,
+    }
+    let (scheme, rest) = line.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    let (host, expr) = authority.rsplit_once(':')?;
+    if !expr.contains([',', '-']) {
+        return None;
+    }
+    let ports = hysteria2_port_hop(Some(expr))?;
+    let first = ports.split([',', '-']).next()?;
+    let url = Url::parse(&format!("{scheme}://{host}:{first}{suffix}")).ok()?;
+    Some((url, Some(ports)))
+}
+
+fn validated_hysteria2_pin(value: Option<&str>) -> Option<Option<String>> {
+    match value {
+        Some(pin) => crate::proto::hysteria2::parse_cert_pin(pin).map(|_| Some(pin.to_owned())),
+        None => Some(None),
+    }
+}
+
+/// Hysteria2 分享链接支持官方 authority 范围及常见的 mport / ports 参数。
 fn parse_hysteria2(line: &str) -> Option<Node> {
-    let u = Url::parse(line).ok()?;
+    let (u, authority_ports) = hysteria2_url(line)?;
     let host = host_of(&u)?;
     let port = u.port().unwrap_or(443);
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
@@ -1570,12 +1627,14 @@ fn parse_hysteria2(line: &str) -> Option<Node> {
             .or_else(|| q.get("obfs_password"))
             .map(String::as_str),
     )?;
-    let raw_user = u.username();
-    let password = percent_encoding::percent_decode_str(raw_user)
-        .decode_utf8_lossy()
-        .to_string();
+    let mut password = percent_encoding::percent_decode_str(u.username())
+        .decode_utf8().ok()?.into_owned();
     if password.is_empty() {
         return None;
+    }
+    if let Some(part) = u.password() {
+        password.push(':');
+        password.push_str(&percent_encoding::percent_decode_str(part).decode_utf8().ok()?);
     }
     let insecure = q
         .get("insecure")
@@ -1606,6 +1665,10 @@ fn parse_hysteria2(line: &str) -> Option<Node> {
         ws_path: None,
         ws_host: None,
         flow,
+        port_hop: authority_ports.or_else(|| {
+            hysteria2_port_hop(q.get("mport").or_else(|| q.get("ports")).map(String::as_str))
+        }),
+        pin_sha256: validated_hysteria2_pin(q.get("pinSHA256").map(String::as_str))?,
         // Hysteria2 UDP relay 已接入 QUIC DATAGRAM；允许 `udp=false` 查询参数关闭。
         udp: Some(udp),
         ..Default::default()
@@ -2382,6 +2445,59 @@ pub fn value_of(json_text: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// Clash 订阅的 `ports` 与分享链接的 `mport` 必须落到 Node.port_hop：
+    /// 内核的导入器不认这两个字段时，端口跳跃只在壳层生效，内核仍拨固定端口。
+    #[test]
+    fn hysteria2_port_hop_from_clash_and_link() {
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            r#"
+type: hysteria2
+name: hy
+server: h
+port: 443
+password: p
+sni: a.com
+ports: 20000-20010,30000
+obfs: salamander
+obfs-password: s
+"#,
+        )
+        .unwrap();
+        let n = super::clash_node(&y).expect("hy2 节点应可导入");
+        assert_eq!(n.port_hop.as_deref(), Some("20000-20010,30000"));
+
+        // mihomo 的别名 mport
+        let y2 = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: hysteria2\nname: hy2\nserver: h\nport: 443\npassword: p\nmport: 41000-41002\n",
+        )
+        .unwrap();
+        let n2 = super::clash_node(&y2).expect("hy2 节点应可导入");
+        assert_eq!(n2.port_hop.as_deref(), Some("41000-41002"));
+
+        let official = super::parse_hysteria2(
+            "hysteria2://p@[2001:db8::1]:20000-20005,30000/?sni=a.com#hy",
+        )
+        .expect("官方 IPv6 多端口链接应可解析");
+        assert_eq!(official.server, "2001:db8::1");
+        assert_eq!(official.port, 20000);
+        assert_eq!(official.port_hop.as_deref(), Some("20000-20005,30000"));
+        assert_eq!(official.name, "hy");
+
+        // 兼容带 mport 查询参数的分享链接。
+        let link = super::parse_hysteria2("hysteria2://p@h:443/?sni=a.com&mport=20000-30000,50000")
+            .expect("hy2 链接应可解析");
+        assert_eq!(link.port_hop.as_deref(), Some("20000-30000,50000"));
+        // 也接受 ports 别名
+        let link2 = super::parse_hysteria2("hysteria2://p@h:443/?ports=30000-30010")
+            .expect("hy2 链接应可解析");
+        assert_eq!(link2.port_hop.as_deref(), Some("30000-30010"));
+        // 坏表达式不阻断导入，只回落固定端口
+        let bad = super::parse_hysteria2("hysteria2://p@h:443/?mport=abc")
+            .expect("hy2 链接应可解析");
+        assert!(bad.port_hop.is_none(), "非法端口表达式不能写进节点");
+        assert_eq!(bad.port, 443);
+    }
+
     #[test]
     fn wireguard_allowed_ips_accepts_yaml_list() {
         // Clash 标准写法是 YAML 列表；只读 as_str 会整条丢掉，
@@ -2590,6 +2706,31 @@ allowed-ips: 0.0.0.0/0
         assert_eq!(n["tls"], true);
         assert_eq!(n["udp"], true);
         assert_eq!(n["name"], "hy2-node");
+    }
+
+    #[test]
+    fn hysteria2_preserves_full_auth_and_rejects_invalid_pins() {
+        let pin = "AB".repeat(32);
+        let uri = format!("hysteria2://demo:my%40p%3Ass@hy.example.com:20000-20002/?insecure=1&pinSHA256={pin}");
+        let parsed = super::parse_subscription(&uri);
+        let node = &parsed.nodes[0];
+        assert_eq!(node.password.as_deref(), Some("demo:my@p:ss"));
+        assert_eq!(node.port_hop.as_deref(), Some("20000-20002"));
+        assert_eq!(node.pin_sha256.as_deref(), Some(pin.as_str()));
+        assert_eq!(node.insecure, Some(true));
+
+        let legacy = super::parse_hysteria2("hy2://demo%3Apass@hy.example.com").unwrap();
+        assert_eq!(legacy.password.as_deref(), Some("demo:pass"));
+
+        let invalid = super::parse_subscription(
+            "hy2://pw@hy.example.com:20000-20002/?insecure=1&pinSHA256=bad",
+        );
+        assert!(invalid.nodes.is_empty());
+        assert!(invalid.diagnostics.iter().any(|d| d.reason.contains("证书指纹")));
+        let invalid_yaml = super::parse_subscription(
+            "proxies:\n  - {name: hy, type: hy2, server: hy.example.com, port: 443, password: pw, fingerprint: false}",
+        );
+        assert!(invalid_yaml.nodes.is_empty());
     }
 
     #[test]
