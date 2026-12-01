@@ -5,9 +5,19 @@ set -euo pipefail
 # NDK 路径不再硬编码：优先环境变量，其次 local.properties / ANDROID_HOME，最后扫描常见目录。
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
+case "$(uname -s)" in
+  Darwin) HOST_TAG="darwin-x86_64" ;;
+  Linux) HOST_TAG="linux-x86_64" ;;
+  *) echo "不支持的构建宿主平台: $(uname -s)" >&2; exit 1 ;;
+esac
+
+has_toolchain() {
+  [ -d "$1/toolchains/llvm/prebuilt/$HOST_TAG/bin" ]
+}
+
 find_ndk() {
   for cand in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
-    [ -n "$cand" ] && [ -d "$cand" ] && { echo "$cand"; return 0; }
+    [ -n "$cand" ] && has_toolchain "$cand" && { echo "$cand"; return 0; }
   done
   local sdk=""
   if [ -f "$ROOT/local.properties" ]; then
@@ -15,19 +25,22 @@ find_ndk() {
   fi
   sdk="${sdk:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}}"
   if [ -d "$sdk/ndk" ]; then
-    local latest
-    latest="$(ls -1 "$sdk/ndk" 2>/dev/null | sort -V | tail -1)"
-    [ -n "$latest" ] && { echo "$sdk/ndk/$latest"; return 0; }
+    local version
+    for version in $(ls -1 "$sdk/ndk" | sort -Vr); do
+      if has_toolchain "$sdk/ndk/$version"; then
+        echo "$sdk/ndk/$version"
+        return 0
+      fi
+    done
   fi
   return 1
 }
 
 NDK="$(find_ndk || true)"
-if [ -z "$NDK" ] || [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+if [ -z "$NDK" ]; then
   echo "找不到 Android NDK：请设置 ANDROID_NDK_HOME，或在 local.properties 写入 sdk.dir" >&2
   exit 1
 fi
-HOST_TAG="$(basename "$(ls -d "$NDK"/toolchains/llvm/prebuilt/* | head -1)")"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 STRIP="$TOOLCHAIN/llvm-strip"
 export PATH="$HOME/.cargo/bin:$TOOLCHAIN:$PATH"

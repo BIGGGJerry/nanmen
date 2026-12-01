@@ -1957,9 +1957,13 @@ fn parse_anytls(line: &str) -> Option<Node> {
     let host = host_of(&u)?;
     let port = u.port().unwrap_or(443);
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
-    let password = percent_encoding::percent_decode_str(u.username())
+    let mut password = percent_encoding::percent_decode_str(u.username())
         .decode_utf8_lossy()
         .to_string();
+    if let Some(part) = u.password() {
+        password.push(':');
+        password.push_str(&percent_encoding::percent_decode_str(part).decode_utf8_lossy());
+    }
     if password.is_empty() {
         return None;
     }
@@ -2731,6 +2735,13 @@ allowed-ips: 0.0.0.0/0
             "proxies:\n  - {name: hy, type: hy2, server: hy.example.com, port: 443, password: pw, fingerprint: false}",
         );
         assert!(invalid_yaml.nodes.is_empty());
+    }
+
+    #[test]
+    fn anytls_uri_password_keeps_colon() {
+        let node = super::parse_anytls("anytls://demo:pass%3Aword@any.example.com:443#test")
+            .unwrap();
+        assert_eq!(node.password.as_deref(), Some("demo:pass:word"));
     }
 
     #[test]

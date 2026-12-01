@@ -202,6 +202,7 @@ data class NodeInfo(
                 }
                 if (!sni.isNullOrBlank()) q.add("sni=${enc(sni)}")
                 if (insecure) q.add("insecure=1")
+                portHop?.takeIf { it.isNotBlank() }?.let { q.add("mport=${enc(it)}") }
                 if (q.isNotEmpty()) append("?").append(q.joinToString("&"))
                 append("#$n")
             }

@@ -560,6 +560,45 @@ async fn endpoint_and_connect_addr(
     Ok((endpoint, relay.local_addr, Some(relay)))
 }
 
+/// Stagger QUIC authentication across resolved addresses so a stale DNS answer
+/// does not consume the entire connection deadline before trying the next one.
+async fn authenticate_candidates(
+    node: &Node,
+    servers: Vec<SocketAddr>,
+    ports: &[u16],
+) -> io::Result<(quinn::Endpoint, Option<ObfsRelay>, quinn::Connection, bool)> {
+    let mut candidates = crate::outbound::order_candidates(&servers, false);
+    candidates.dedup();
+    if candidates.is_empty() {
+        return Err(io_err("Hysteria2 域名没有可用解析地址"));
+    }
+
+    let mut attempts = tokio::task::JoinSet::new();
+    for (index, server) in candidates.into_iter().enumerate() {
+        let node = node.clone();
+        let ports = ports.to_vec();
+        attempts.spawn(async move {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * index as u64)).await;
+            }
+            let (mut endpoint, connect_addr, relay) =
+                endpoint_and_connect_addr(&node, server, &ports).await?;
+            let (conn, udp_enabled) = authenticate(&node, &mut endpoint, connect_addr, server).await?;
+            Ok::<_, io::Error>((endpoint, relay, conn, udp_enabled))
+        });
+    }
+
+    let mut last_error = io_err("Hysteria2 所有解析地址连接失败");
+    while let Some(result) = attempts.join_next().await {
+        match result {
+            Ok(Ok(connection)) => return Ok(connection),
+            Ok(Err(error)) => last_error = error,
+            Err(error) => last_error = io_err(format!("Hysteria2 连接任务失败: {error}")),
+        }
+    }
+    Err(last_error)
+}
+
 fn timeout_error(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, message)
 }
@@ -1006,9 +1045,8 @@ async fn connect_udp_once(
     ports: &[u16],
     port: u16,
 ) -> io::Result<HysteriaUdp> {
-    let server = crate::outbound::resolve(&node.server, port).await?;
-    let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server, ports).await?;
-    let (conn, udp_enabled) = authenticate(node, &mut endpoint, connect_addr, server).await?;
+    let servers = crate::outbound::resolve_all(&node.server, port).await?;
+    let (endpoint, relay, conn, udp_enabled) = authenticate_candidates(node, servers, ports).await?;
     if !udp_enabled {
         return Err(io_err(
             "Hysteria2 服务端未启用 UDP relay（Hysteria-UDP != true）",
@@ -1041,9 +1079,8 @@ async fn connect_once(
     ports: &[u16],
     port: u16,
 ) -> io::Result<BoxStream> {
-    let server = crate::outbound::resolve(&node.server, port).await?;
-    let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server, ports).await?;
-    let (conn, _udp_enabled) = authenticate(node, &mut endpoint, connect_addr, server).await?;
+    let servers = crate::outbound::resolve_all(&node.server, port).await?;
+    let (endpoint, relay, conn, _udp_enabled) = authenticate_candidates(node, servers, ports).await?;
     let endpoint = Arc::new(endpoint);
 
     let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi())
@@ -1111,6 +1148,69 @@ async fn connect_once(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn authentication_tries_reachable_address_without_waiting_for_blackhole() {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.cert)],
+                PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let reachable = endpoint.local_addr().unwrap();
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blocked = blackhole.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let mut h3: h3::server::Connection<h3_quinn::Connection, bytes::Bytes> =
+                h3::server::Connection::new(h3_quinn::Connection::new(conn))
+                    .await
+                    .unwrap();
+            let resolver = h3.accept().await.unwrap().unwrap();
+            let (request, mut stream) = resolver.resolve_request().await.unwrap();
+            assert_eq!(request.headers()["hysteria-auth"], "fallback-pass");
+            stream
+                .send_response(
+                    http::Response::builder()
+                        .status(STATUS_AUTH_OK)
+                        .header("Hysteria-UDP", "true")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+            let _ = h3.accept().await;
+        });
+        let node = Node {
+            kind: "hysteria2".into(),
+            server: "localhost".into(),
+            password: Some("fallback-pass".into()),
+            insecure: Some(true),
+            ..Default::default()
+        };
+        let (_, _, connection, udp_enabled) = tokio::time::timeout(
+            Duration::from_secs(3),
+            authenticate_candidates(&node, vec![blocked, reachable], &[]),
+        )
+        .await
+        .expect("a blackholed first address must not consume the probe deadline")
+        .unwrap();
+        assert!(udp_enabled);
+        connection.close(0u32.into(), b"test complete");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn timeout_retries_a_different_port() {
         let node = Node::default();

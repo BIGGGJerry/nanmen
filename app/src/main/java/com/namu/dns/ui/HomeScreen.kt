@@ -83,6 +83,7 @@ fun HomeScreen(
     onToggle: () -> Unit,
     onRestart: () -> Unit,
     onOpenScan: () -> Unit = {},
+    onEditNode: (NodeInfo) -> Unit = {},
 ) {
     val container = LocalAppContainer.current
     val vm: HomeViewModel = viewModel(factory = HomeViewModel.factory(container))
@@ -119,7 +120,6 @@ fun HomeScreen(
     var refreshing by remember { mutableStateOf(false) }
     var selectionMode by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var detailNode by remember { mutableStateOf<NodeInfo?>(null) }
     val selected = remember { mutableStateMapOf<String, Boolean>() }
 
     fun reloadIfUsingProxy() {
@@ -412,7 +412,7 @@ fun HomeScreen(
                                     selected[node.name] = true
                                 },
                                 onTest = { nodesVm.test(node) },
-                                onInfo = { detailNode = node },
+                                onInfo = { onEditNode(node) },
                             )
                         }
                     }
@@ -455,7 +455,7 @@ fun HomeScreen(
                                     selected[node.name] = true
                                 },
                                 onTest = { nodesVm.test(node) },
-                                onInfo = { detailNode = node },
+                                onInfo = { onEditNode(node) },
                             )
                         }
                     }
@@ -623,24 +623,6 @@ fun HomeScreen(
             onConfirm = { deleteSelected() },
             onDismiss = { showDeleteConfirm = false },
         ) {}
-    }
-    detailNode?.let { node ->
-        NodeInfoDialog(
-            node = node,
-            selected = cfg.selected == node.name,
-            onDelete = {
-                detailNode = null
-                settings.update { current ->
-                    val remaining = current.nodes.filterNot { it.name == node.name }
-                    current.copy(
-                        nodes = remaining,
-                        selected = if (current.selected == node.name) remaining.firstOrNull()?.name else current.selected,
-                    )
-                }
-                reloadIfUsingProxy()
-            },
-            onDismiss = { detailNode = null },
-        )
     }
 }
 
@@ -851,7 +833,7 @@ private fun HomeNodeRow(
                     }
                 }
                 IconButton(onClick = onInfo) {
-                    Icon(Icons.Rounded.Info, "节点详情", tint = NamuColors.TextSub, modifier = Modifier.size(17.dp))
+                    Icon(Icons.Rounded.Info, "编辑节点", tint = NamuColors.TextSub, modifier = Modifier.size(17.dp))
                 }
             }
         }

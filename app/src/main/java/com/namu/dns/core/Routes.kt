@@ -61,6 +61,10 @@ data class ConfigDetailRoute(val name: String)
 @Serializable
 data class QuickEditRoute(val name: String)
 
+/** Full-screen editor for a node in the global node library. */
+@Serializable
+data class NodeEditRoute(val nodeId: String)
+
 @Keep
 @Serializable
 enum class ConfigSection(val title: String) {

@@ -15,7 +15,10 @@ class Hysteria2ShareLinkTest {
             password = "test pass",
             portHop = "20000-20005, 30000",
         )
-        assertEquals("hysteria2://test%20pass@[2001:db8::1]:20000-20005,30000#HY2", node.shareLink())
+        assertEquals(
+            "hysteria2://test%20pass@[2001:db8::1]:20000-20005,30000?mport=20000-20005%2C%2030000#HY2",
+            node.shareLink(),
+        )
     }
 
     @Test
@@ -85,5 +88,18 @@ class Hysteria2ShareLinkTest {
         assertTrue(link.startsWith("hysteria2://secret@hy.example.com:443"))
         assertTrue(!link.contains("obfs"))
         assertEquals("Hysteria2", node.typeLabel)
+    }
+
+    @Test
+    fun `hysteria2 share link preserves port hopping`() {
+        val node = NodeInfo(
+            name = "Hop",
+            type = "hysteria2",
+            server = "hy.example.com",
+            port = 443,
+            password = "secret",
+            portHop = "20000-30000,50000",
+        )
+        assertTrue(node.shareLink().contains("mport=20000-30000%2C50000"))
     }
 }

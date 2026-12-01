@@ -607,7 +607,15 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeProbeNodes<'local>(
                         let mut via = "direct";
                         // 只计「最后一段」耗时：回退节点不再把第一轮死等算进显示延迟。
                         let mut attempt_start = std::time::Instant::now();
-                        let mut r = outbound::probe_node(&node, &url, total * 2 / 3).await;
+                        // Reserve time for HTTPS only when an HTTP fallback can
+                        // actually run. An explicit HTTPS URL needs its full
+                        // budget, especially for a cold QUIC/TLS handshake.
+                        let first_budget = if url.starts_with("http://") {
+                            total * 2 / 3
+                        } else {
+                            total
+                        };
+                        let mut r = outbound::probe_node(&node, &url, first_budget).await;
                         if let Err(e) = &r {
                             // 仅连接层错误才回退；4xx/解析失败直接出结果，不白跑第二轮。
                             if e.connect_layer() && url.starts_with("http://") {

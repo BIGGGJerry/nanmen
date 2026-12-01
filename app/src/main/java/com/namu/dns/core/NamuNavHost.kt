@@ -65,6 +65,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.toRoute
+import com.namu.dns.AppConfig
+import com.namu.dns.NodeInfo
 import com.namu.dns.UiPrefs
 import com.namu.dns.core.ConfigSection
 import com.namu.dns.ui.OnboardingScreen
@@ -83,6 +85,7 @@ import com.namu.dns.ui.LogsScreen
 import com.namu.dns.ui.MitmScreen
 import com.namu.dns.ui.ModuleDetailScreen
 import com.namu.dns.ui.ModulesScreen
+import com.namu.dns.ui.NodeEditScreen
 import com.namu.dns.ui.NamuColors
 import com.namu.dns.ui.NamuTokens
 import com.namu.dns.ui.RoutingScreen
@@ -267,6 +270,9 @@ fun NamuNavHost(
                 onToggle = onToggle,
                 onRestart = onRestart,
                 onOpenScan = { navController.navigate(ScanRoute) },
+                onEditNode = { node ->
+                    navController.navigate(NodeEditRoute(node.nodeId.ifBlank { node.name }))
+                },
             )
         }
         composable<RoutingRoute> {
@@ -324,6 +330,47 @@ fun NamuNavHost(
                 onOpenRaw = { navController.navigate(QuickEditRoute(name)) },
                 onDeleted = { navController.popBackStack() },
             )
+        }
+        detail<NodeEditRoute>(navController) { entry ->
+            val route = entry.toRoute<NodeEditRoute>()
+            val config by container.settings.config.collectAsStateWithLifecycle()
+            val node = config.nodes.firstOrNull { it.nodeId == route.nodeId }
+                ?: config.nodes.firstOrNull { it.name == route.nodeId }
+            if (node == null) {
+                com.namu.dns.ui.DetailMissing("节点不存在或已被删除")
+            } else {
+                NodeEditScreen(
+                    node = node,
+                    existingNames = (config.nodes.filter { it.nodeId != node.nodeId || it.name != node.name }.map { it.name } +
+                        config.proxyGroups.map { it.name }).toSet(),
+                    selected = config.selected == node.name,
+                    onSelect = {
+                        container.nodes.select(node.name)
+                        container.messages.show("已选择 ${node.name}")
+                    },
+                    onBack = { navController.popBackStack() },
+                    onSave = { edited ->
+                        var accepted = false
+                        container.settings.update { current ->
+                            current.withEditedNode(node, edited).also { accepted = it !== current }
+                        }
+                        if (accepted) {
+                            container.messages.show("已保存 ${edited.name}")
+                            if (container.runtime.current().connected) onRestart()
+                            navController.popBackStack()
+                        } else {
+                            container.messages.show("保存失败：节点已删除或名称已被占用")
+                        }
+                    },
+                    onDelete = {
+                        val oldName = node.name
+                        container.settings.update { current -> current.withoutNode(node) }
+                        container.messages.show("已删除 $oldName")
+                        if (container.runtime.current().connected) onRestart()
+                        navController.popBackStack()
+                    },
+                )
+            }
         }
         composable<QuickEditRoute> { entry ->
             DetailChrome {
@@ -434,6 +481,7 @@ private fun titleFor(destination: NavDestination?, entry: androidx.navigation.Na
         if (entry?.toRoute<LogsRoute>()?.kind == LogKind.Dns) "DNS 查询" else "运行日志"
     destination.matches(ConfigDetailRoute::class) -> entry?.toRoute<ConfigDetailRoute>()?.name ?: "配置"
     destination.matches(QuickEditRoute::class) -> "快速编辑"
+    destination.matches(NodeEditRoute::class) -> "编辑节点"
     destination.matches(ConfigSectionRoute::class) -> entry?.toRoute<ConfigSectionRoute>()
         ?.let {
             // 规则/规则集全局共享，标题不带方案名。
@@ -467,4 +515,61 @@ private fun NavIcon(
             modifier = Modifier.size(23.dp),
         )
     }
+}
+
+/** Keep persistent identity and every name-based reference together when editing a node. */
+internal fun AppConfig.withEditedNode(original: NodeInfo, edited: NodeInfo): AppConfig {
+    fun matches(candidate: NodeInfo): Boolean = if (original.nodeId.isNotBlank()) {
+        candidate.nodeId == original.nodeId
+    } else candidate.name == original.name
+    if (nodes.none(::matches)) return this
+    // A concurrent import may introduce a conflicting name while the editor is open.
+    if (edited.name != original.name &&
+        (nodes.any { !matches(it) && it.name == edited.name } || proxyGroups.any { it.name == edited.name })) return this
+    val renamed = edited.name != original.name
+    fun rename(value: String): String = if (renamed && value == original.name) edited.name else value
+    fun renameAction(value: String): String =
+        if (renamed) replaceNodeActionTarget(value, original.name, edited.name) else value
+    return copy(
+        nodes = nodes.map { old ->
+            if (!matches(old)) old else edited.copy(source = old.source, nodeId = old.nodeId, sid = old.sid)
+        },
+        selected = selected?.let(::rename),
+        groupSelections = groupSelections.mapValues { (_, value) -> rename(value) },
+        proxyGroups = proxyGroups.map { it.copy(members = it.members.map(::rename)) },
+        rules = rules.map { it.copy(action = renameAction(it.action)) },
+        finalPolicy = renameAction(finalPolicy),
+    )
+}
+
+/** Remove a node and references to its display name from every persisted selection. */
+internal fun AppConfig.withoutNode(original: NodeInfo): AppConfig {
+    fun matches(candidate: NodeInfo): Boolean = if (original.nodeId.isNotBlank()) {
+        candidate.nodeId == original.nodeId
+    } else candidate.name == original.name
+    if (nodes.none(::matches)) return this
+    val oldName = original.name
+    val remaining = nodes.filterNot(::matches)
+    val fallback = remaining.firstOrNull()?.name
+    return copy(
+        nodes = remaining,
+        selected = if (selected == oldName) fallback else selected,
+        groupSelections = groupSelections.filterValues { it != oldName },
+        proxyGroups = proxyGroups.map { group -> group.copy(members = group.members.filter { it != oldName }) },
+        rules = rules.map { it.copy(action = replaceNodeActionTarget(it.action, oldName, null)) },
+        finalPolicy = replaceNodeActionTarget(finalPolicy, oldName, null),
+    )
+}
+
+/** Preserve action options; deleting a target returns to the configured default proxy policy. */
+private fun replaceNodeActionTarget(value: String, oldName: String, newName: String?): String {
+    val parts = value.split(',', limit = 2)
+    val target = parts[0].trim()
+    val builtins = setOf("direct", "dir", "proxy", "proxies", "block", "reject", "deny")
+    val replacement = when {
+        target == "node:$oldName" -> newName?.let { "node:$it" } ?: "proxy"
+        target == oldName && target.lowercase() !in builtins -> newName ?: "proxy"
+        else -> return value
+    }
+    return if (parts.size == 1) replacement else "$replacement,${parts[1]}"
 }

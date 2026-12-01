@@ -693,11 +693,17 @@ impl std::fmt::Display for ProbeError {
     }
 }
 
-/// 把代理/拨号层的 io::Error 归类：超时→timeout，节点/策略配置→proxy，其余→connect。
+/// Keep TLS/certificate failures distinct from refused TCP connections.
 fn classify_proxy_err(e: io::Error) -> ProbeError {
     let m = e.to_string();
-    let kind = if m.contains("超时") {
+    let lower = m.to_ascii_lowercase();
+    let kind = if e.kind() == io::ErrorKind::TimedOut
+        || m.contains("超时")
+        || lower.contains("timed out")
+    {
         ProbeFail::Timeout
+    } else if lower.contains("tls") || lower.contains("certificate") || m.contains("证书") {
+        ProbeFail::Tls
     } else if m.contains("节点") || m.contains("策略") || m.contains("订阅") {
         ProbeFail::Proxy
     } else {
@@ -1330,6 +1336,33 @@ mod keepalive_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_classifies_tls_and_timeouts_without_reporting_refused_connection() {
+        assert_eq!(
+            classify_proxy_err(io_err("TLS 握手失败: invalid peer certificate")).kind,
+            ProbeFail::Tls,
+        );
+        assert_eq!(
+            classify_proxy_err(io_err("节点 h2 TLS 握手失败")).kind,
+            ProbeFail::Tls,
+        );
+        assert_eq!(
+            classify_proxy_err(io::Error::new(io::ErrorKind::TimedOut, "operation timed out")).kind,
+            ProbeFail::Timeout,
+        );
+        assert_eq!(
+            classify_proxy_err(io_err("代理连接超时")).kind,
+            ProbeFail::Timeout,
+        );
+        assert_eq!(
+            classify_proxy_err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "Connection refused",
+            )).kind,
+            ProbeFail::Connect,
+        );
+    }
 
     #[test]
     fn probe_host_strips_ipv6_brackets_for_dialing() {
