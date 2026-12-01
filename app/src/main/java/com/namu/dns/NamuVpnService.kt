@@ -133,6 +133,14 @@ class NamuVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     @Volatile private var running = false
     @Volatile private var stopping = false
+    /// 启动进行中：running 要到后台线程末尾才置位，中间这段窗口里
+    /// 第二条启动指令会再建一份 TUN、再启一次内核。用它把整段启动串起来。
+    @Volatile private var starting = false
+    /// 启动/停止的代际号。每次 startVpn 与 stopVpn 都自增；
+    /// 启动线程在提交 TUN 与发布「已连接」前必须核对，否则一次 stop
+    /// 落在 nativeStart 返回与提交之间时，会出现「停止已清空 TUN、启动又把
+    /// running 翻回 true 并开始监听」，TUN 描述符也再没人关。
+    @Volatile private var vpnGen = 0
     @Volatile private var rebuilding = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     /** 网络稳定后再触发脚本，3–5 秒去抖；与 cron 共用内核串行闸。 */
@@ -155,6 +163,30 @@ class NamuVpnService : VpnService() {
     @Volatile private var rebuildRetried = false
     // 所有 nativeStart / nativeStop 串行执行，避免关闭线程把刚启动的新内核再停掉。
     private val nativeLock = Any()
+    /**
+     * 启动发布与停止清理共用的串行闸。代际检查与随后的副作用必须在同一个
+     * 临界区里完成：只检查不串行的话，启动线程通过检查后、停止线程可以先
+     * 注销监听/清 UID，启动线程随后又把它们注册回来（TOCTOU）。
+     *
+     * 加锁顺序固定为 nativeLock → lifecycleLock（仅启动提交处嵌套），
+     * 停止侧只单独持 lifecycleLock，不会反向嵌套造成死锁。
+     */
+    private val lifecycleLock = Any()
+
+    /**
+     * 状态发布统一入口：持 [lifecycleLock] 校验代际与运行态后才执行副作用。
+     * 热重载、切网重建、回滚都走这里，避免「停止已置位、旧任务又把界面
+     * 写回『已连接』」。
+     */
+    private fun publishIfLive(gen: Int, block: () -> Unit): Boolean =
+        synchronized(lifecycleLock) {
+            if (gen != vpnGen || stopping || !running) {
+                false
+            } else {
+                block()
+                true
+            }
+        }
 
     private val settings get() = App.container.settings
     private val runtime get() = App.container.runtime
@@ -214,6 +246,7 @@ class NamuVpnService : VpnService() {
     }
 
     private fun startNotifUpdates() {
+        if (!running || stopping) return
         mainHandler.removeCallbacks(notifTick)
         mainHandler.postDelayed(notifTick, 2000)
     }
@@ -324,14 +357,21 @@ class NamuVpnService : VpnService() {
     }
 
     private fun startVpn() {
-        if (running || stopping) return
-        if (!NativeCore.available) {
-            messages.show("内核加载失败（native 库缺失）")
-            runtime.markStartFailed()
-            stopSelf()
-            return
+        // 与 stopVpn 的置位共用一把锁：否则「检查通过 → 停止置 stopping →
+        // 这里再置 starting」会把停止覆盖成启动。
+        val myGen = synchronized(lifecycleLock) {
+            if (running || stopping || starting) return
+            if (!NativeCore.available) {
+                messages.show("内核加载失败（native 库缺失）")
+                runtime.markStartFailed()
+                stopSelf()
+                return
+            }
+            starting = true
+            val gen = ++vpnGen
+            runtime.markStarting()
+            gen
         }
-        runtime.markStarting()
         val startedAt = android.os.SystemClock.elapsedRealtime()
         startForegroundNow()
         // 配置读写、TUN 建立、nativeStart（内部最长 3s 停止等待 + 300ms 就绪等待）
@@ -384,28 +424,66 @@ class NamuVpnService : VpnService() {
                     pfd.close()
                     App.container.logs.poll()
                     messages.show("内核启动失败，请查看运行日志")
+                    starting = false
                     runtime.markStartFailed()
                     mainHandler.post { ServiceCompat.stopForeground(this@NamuVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE); stopSelf() }
                     return@Thread
                 }
-                tun = pfd
-                activeTunnel = applied.spec
-                lastGoodJson = json
-                ApplyCoordinator.onServiceResult(this, true, "连接成功", json)
-                running = true
-                alive = true
-                rebuildRetried = false
-                runtime.markConnected(android.os.SystemClock.elapsedRealtime() - startedAt)
-                App.container.refreshRuntime()
-                startNetworkMonitor()
-                startNotifUpdates()
-                // UID 表按需启动：纯 DNS / 无按 App 判断的配置不跑 su 轮询。
-                UidTablePublisher.setVpnRunning(true)
-                UidTablePublisher.setServiceDemand(needsUidMap(cfg))
+                // 提交：与 stopVpn 共用 nativeLock，并在锁内核对代际。
+                // 内核已由本次 nativeStart 拉起，stopVpn 的 nativeStop 一定排在其后，
+                // 所以这里只需保证「不发布状态、不接管 TUN」，把 pfd 关掉即可，
+                // 绝不能再调一次 nativeStop（会误杀紧随其后的新一次启动）。
+                val committed = synchronized(nativeLock) {
+                    synchronized(lifecycleLock) {
+                        if (myGen != vpnGen || stopping) {
+                            false
+                        } else {
+                            tun = pfd
+                            activeTunnel = applied.spec
+                            lastGoodJson = json
+                            running = true
+                            starting = false
+                            true
+                        }
+                    }
+                }
+                if (!committed) {
+                    android.util.Log.i("NamuStart", "启动期间已收到停止，放弃本次提交")
+                    try { pfd.close() } catch (_: Throwable) {}
+                    return@Thread
+                }
+                // 发布：代际检查与全部副作用在同一个临界区，stopVpn 的清理也在
+                // 同一把锁里 —— 两边不可能交错。若停止先拿到锁，这里的检查失败、
+                // 一条副作用都不发；若发布先拿到锁，停止随后会把它们全部清掉。
+                val published = synchronized(lifecycleLock) {
+                    if (myGen != vpnGen || !running || stopping) {
+                        false
+                    } else {
+                        ApplyCoordinator.onServiceResult(this, true, "连接成功", json)
+                        alive = true
+                        rebuildRetried = false
+                        runtime.markConnected(android.os.SystemClock.elapsedRealtime() - startedAt)
+                        App.container.refreshRuntime()
+                        startNetworkMonitor()
+                        startNotifUpdates()
+                        // UID 表按需启动：纯 DNS / 无按 App 判断的配置不跑 su 轮询。
+                        UidTablePublisher.setVpnRunning(true)
+                        UidTablePublisher.setServiceDemand(needsUidMap(cfg))
+                        true
+                    }
+                }
+                if (!published) {
+                    android.util.Log.i("NamuStart", "启动完成前已收到停止，放弃发布")
+                }
             } catch (t: Throwable) {
-                messages.show("启动失败: ${t.message}")
-                runtime.markStartFailed()
-                mainHandler.post { ServiceCompat.stopForeground(this@NamuVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE); stopSelf() }
+                synchronized(lifecycleLock) {
+                    if (myGen == vpnGen && !stopping) {
+                        starting = false
+                        messages.show("启动失败: ${t.message}")
+                        runtime.markStartFailed()
+                        mainHandler.post { ServiceCompat.stopForeground(this@NamuVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE); stopSelf() }
+                    }
+                }
             }
         }.start()
     }
@@ -425,7 +503,12 @@ class NamuVpnService : VpnService() {
             rebuildTunnel()
             return
         }
-        reloading = true
+        // 捕获本次配置代际：停止/重连后旧热重载任务不得再发布「应用成功」。
+        val gen = synchronized(lifecycleLock) {
+            if (stopping || !running) return
+            reloading = true
+            vpnGen
+        }
         Thread {
             try {
                 val json = ConfigStore.buildNative(this, cfg, profileName)
@@ -442,22 +525,29 @@ class NamuVpnService : VpnService() {
                         0
                     }
                 }
-                if (result == NativeCore.RELOAD_INVALID_CONFIG) {
+                val stale = stopping || !running || synchronized(lifecycleLock) { vpnGen != gen }
+                if (stale) {
+                    // 「因停止而取消」不是失败：失败分支会回滚内核并恢复旧壳快照，
+                    // 把用户刚保存的配置写回去，停止后还可能发布状态。
+                    android.util.Log.i("NamuVpn", "热重载期间已停止或进入新会话，跳过回滚与结果发布")
+                } else if (result == NativeCore.RELOAD_INVALID_CONFIG) {
                     rejectInvalidConfig(profileName)
                 } else if (result == NativeCore.RELOAD_CA_UNAVAILABLE) {
                     val reason = "MITM 证书加载失败，仍在使用上一版配置"
                     ApplyCoordinator.onServiceResult(this, false, reason, null)
                     messages.show(reason)
                 } else if (result == NativeCore.RELOAD_OK) {
-                    lastGoodJson = json
-                    UidTablePublisher.setServiceDemand(needsUidMap(cfg))
-                    ApplyCoordinator.onServiceResult(this, true, "应用成功", json)
-                    App.container.stats.resetSession()
-                    runtime.markConnected(0L)
-                    App.container.refreshRuntime()
+                    publishIfLive(gen) {
+                        lastGoodJson = json
+                        UidTablePublisher.setServiceDemand(needsUidMap(cfg))
+                        ApplyCoordinator.onServiceResult(this, true, "应用成功", json)
+                        App.container.stats.resetSession()
+                        runtime.markConnected(0L)
+                        App.container.refreshRuntime()
+                    }
                 } else {
                     // 新配置没有生效：尽量把上一版成功配置重新下发，避免内核停在半套规则。
-                    val rolledBack = rollbackToLastGood(pfd, cfg.mode)
+                    val rolledBack = rollbackToLastGood(pfd, cfg.mode, gen)
                     ApplyCoordinator.onServiceResult(this, false, if (rolledBack) "新设置未生效，已回滚到上一版配置" else "设置应用失败，且上一版配置回滚失败，请手动重连", null)
                     if (rolledBack) {
                         messages.show("新设置未生效，已回滚到上一版配置")
@@ -466,12 +556,17 @@ class NamuVpnService : VpnService() {
                     }
                 }
             } catch (t: Throwable) {
-                val rolledBack = rollbackToLastGood(pfd, cfg.mode)
-                ApplyCoordinator.onServiceResult(this, false, if (rolledBack) "配置生成失败，已回滚到上一版配置" else "配置生成失败，请手动重连", null)
-                messages.show(
-                    if (rolledBack) "配置生成失败，已回滚到上一版配置"
-                    else "配置生成失败：${t.message ?: "未知错误"}，请手动重连",
-                )
+                val stale = stopping || !running || synchronized(lifecycleLock) { vpnGen != gen }
+                if (stale) {
+                    android.util.Log.i("NamuVpn", "热重载异常时服务已停止/换代，跳过回滚：${t.message}")
+                } else {
+                    val rolledBack = rollbackToLastGood(pfd, cfg.mode, gen)
+                    ApplyCoordinator.onServiceResult(this, false, if (rolledBack) "配置生成失败，已回滚到上一版配置" else "配置生成失败，请手动重连", null)
+                    messages.show(
+                        if (rolledBack) "配置生成失败，已回滚到上一版配置"
+                        else "配置生成失败：${t.message ?: "未知错误"}，请手动重连",
+                    )
+                }
             } finally {
                 reloading = false
                 if (pendingReload) {
@@ -483,7 +578,7 @@ class NamuVpnService : VpnService() {
     }
 
     /** 在 nativeLock 内把上一版成功 JSON 重新下发；模式已变化时交给 rebuildTunnel。 */
-    private fun rollbackToLastGood(pfd: ParcelFileDescriptor, failedMode: String): Boolean {
+    private fun rollbackToLastGood(pfd: ParcelFileDescriptor, failedMode: String, gen: Int): Boolean {
         val prev = lastGoodJson ?: return false
         if (activeTunnel?.mode != failedMode) return false
         return synchronized(nativeLock) {
@@ -499,9 +594,11 @@ class NamuVpnService : VpnService() {
             }
         }.also { ok ->
             if (ok) {
-                App.container.stats.resetSession()
-                runtime.markConnected(0L)
-                App.container.refreshRuntime()
+                publishIfLive(gen) {
+                    App.container.stats.resetSession()
+                    runtime.markConnected(0L)
+                    App.container.refreshRuntime()
+                }
             }
         }
     }
@@ -572,6 +669,9 @@ class NamuVpnService : VpnService() {
     }
 
     private fun startNetworkMonitor() {
+        // 提交成功到真正注册之间仍可能被 stop 收走；不看运行态就会留下
+        // 一个没人注销的 NetworkCallback，后续每次切网都触发一次 evaluate。
+        if (!running || stopping) return
         if (networkCallback != null) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val request = NetworkRequest.Builder()
@@ -682,7 +782,11 @@ class NamuVpnService : VpnService() {
     /** Wi-Fi/蜂窝切换后重建 TUN，避免旧会话被内核挂死。 */
     private fun rebuildTunnel() {
         if (!running || stopping || rebuilding) return
-        rebuilding = true
+        val gen = synchronized(lifecycleLock) {
+            if (stopping || !running || rebuilding) return
+            rebuilding = true
+            vpnGen
+        }
         Thread {
             var success = false
             var configRejected = false
@@ -729,7 +833,7 @@ class NamuVpnService : VpnService() {
                         } catch (_: Throwable) {
                             false
                         }
-                        if (ok && running && !stopping) {
+                        if (ok && running && !stopping && gen == vpnGen) {
                             tun = pfd
                             activeTunnel = applied.spec
                             lastGoodJson = rebuiltJson
@@ -745,13 +849,19 @@ class NamuVpnService : VpnService() {
             } finally {
                 rebuilding = false
             }
-            if (configRejected && running && !stopping) {
+            if (configRejected && running && !stopping && gen == vpnGen) {
                 rejectInvalidConfig(profileName)
             } else if (success) {
-                rebuildRetried = false
-                runtime.markConnected(0L)
-                App.container.refreshRuntime()
-            } else if (running && !stopping) {
+                if (!publishIfLive(gen) {
+                        rebuildRetried = false
+                        runtime.markConnected(0L)
+                        App.container.refreshRuntime()
+                    }
+                ) {
+                    // 重建成功但期间已经停止：只保留内核状态，不再发布「已连接」。
+                    android.util.Log.i("NamuVpn", "重建完成前已停止，跳过状态发布")
+                }
+            } else if (running && !stopping && gen == vpnGen) {
                 if (!rebuildRetried) {
                     // 自动重试一次：切网瞬间 establish 偶发失败，第二次通常即成。
                     rebuildRetried = true
@@ -780,20 +890,43 @@ class NamuVpnService : VpnService() {
     }
 
     private fun stopVpn() {
-        if (stopping) return
-        stopping = true
-        running = false
-        reloading = false
-        stopNetworkMonitor()
-        stopNotifUpdates()
-        UidTablePublisher.setVpnRunning(false)
-        UidTablePublisher.setServiceDemand(false)
-        mainHandler.removeCallbacks(rebuildRunnable)
-        runtime.markStopping()
+        // 置位与清场必须在同一个临界区：先置 stopping 再清场的话，启动线程
+        // 可能在这两步之间通过检查并把监听/UID 重新注册回来（TOCTOU）。
+        val already = synchronized(lifecycleLock) {
+            if (stopping) {
+                true
+            } else {
+                // 先作废在飞的启动：之后到提交点的启动线程会看到代际不符而放弃，
+                // 不会再把 TUN 塞进来（那份 TUN 会泄漏，且 running 被翻回 true）。
+                vpnGen++
+                stopping = true
+                running = false
+                starting = false
+                reloading = false
+                stopNetworkMonitor()
+                stopNotifUpdates()
+                UidTablePublisher.setVpnRunning(false)
+                UidTablePublisher.setServiceDemand(false)
+                mainHandler.removeCallbacks(rebuildRunnable)
+                runtime.markStopping()
+                false
+            }
+        }
+        if (already) return
         // 先显示“正在关闭”，等 nativeStop 真正返回后再撤 TUN/服务，
         // 避免界面已显示关闭、内核仍持有 TUN dup fd 的假关闭状态。
         try { startForegroundNow() } catch (_: Throwable) {}
-        val oldTun = tun
+        // 在锁内快照并摘走 TUN：启动线程的提交也在同一把锁里，
+        // 这样「刚提交、停止线程读不到」的窗口不存在；拿不到就说明启动方会自己关。
+        val oldTun = synchronized(nativeLock) {
+            val cur = tun
+            tun = null
+            cur
+        }
+        // 停止收尾是一段延迟回调：这期间用户可能已经重新连上。
+        // 记下本次停止的代际，回调里发现代际已变就直接放弃，
+        // 否则会把新一轮的 running/alive 清成「已停止」。
+        val stopGen = vpnGen
         Thread {
             synchronized(nativeLock) {
                 try {
@@ -804,13 +937,21 @@ class NamuVpnService : VpnService() {
             PrivateDnsController.restore(this)
             mainHandler.post {
                 try { oldTun?.close() } catch (_: Exception) {}
-                tun = null
-                activeTunnel = null
-                runtime.markStopped()
-                App.container.refreshRuntime()
-                alive = false
-                ServiceCompat.stopForeground(this@NamuVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                // 与启动发布共用一把锁：否则「检查代际通过 → 新一轮启动发布 →
+                // 这里 markStopped」会把刚连上的状态又抹掉。
+                synchronized(lifecycleLock) {
+                    if (vpnGen != stopGen) {
+                        // 新一轮启动已经开始，状态归它管；这里只负责关掉自己那份 TUN。
+                        return@synchronized
+                    }
+                    // 不再动 tun：它要么已被本方法在锁内摘走，要么已被新一轮启动重新提交。
+                    activeTunnel = null
+                    runtime.markStopped()
+                    App.container.refreshRuntime()
+                    alive = false
+                    ServiceCompat.stopForeground(this@NamuVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }.start()
     }
@@ -821,7 +962,9 @@ class NamuVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        if (!stopping && running) stopVpn()
+        // 只要还没进入停止流程就要走一遍：服务在启动阶段被销毁时 running 仍是
+        // false，旧逻辑会跳过 stopVpn，在飞的启动线程随后继续提交 TUN。
+        if (!stopping) stopVpn()
         // 服务被系统/用户强制销毁时也尝试恢复全局 Private DNS；
         // su 可能等待授权或超时，不能在 onDestroy 主线程直接执行。
         // 正常 stopVpn 已在其后台线程负责恢复，这里只兜底未走停止流程的情况。

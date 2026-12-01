@@ -146,4 +146,98 @@ class RuleContentGuardTest {
         // KEYWORD(adserv) + SUFFIX(tracker) + DOMAIN(white) + REGEX(ad{1,3}s) + SUFFIX(tail) = 5
         assertEquals(5, DnsRuleContent.count(text))
     }
+
+    @Test
+    fun `dns usable count matches kernel add_line`() {
+        // 误拒：内核 add_line 认这三个黑洞地址的 hosts 行，校验器当成类型字符串丢掉了。
+        assertEquals(1, RuleContentGuard.dnsUsableCount("0.0.0.0 ads.example"))
+        assertEquals(1, RuleContentGuard.dnsUsableCount("127.0.0.1 tracker.example.com"))
+        assertEquals(1, RuleContentGuard.dnsUsableCount("::1 metrics.example.org"))
+        // 误收：`DOMAIN,invalid` 不含点，内核 valid_host 判否、skip_invalid，
+        // 校验器只看「逗号后非空」就会报成功、实际装入 0 条。
+        assertEquals(0, RuleContentGuard.dnsUsableCount("DOMAIN,invalid"))
+        assertEquals(0, RuleContentGuard.dnsUsableCount("DOMAIN-SUFFIX,localhost"))
+        // 正常域名行照样计入
+        assertEquals(1, RuleContentGuard.dnsUsableCount("DOMAIN,ok.example.com"))
+        assertEquals(1, RuleContentGuard.dnsUsableCount("||ads.example.com^"))
+        assertEquals(1, RuleContentGuard.dnsUsableCount("plain.example.net"))
+        // 正则编不过 → 内核 skip，不能算
+        assertEquals(0, RuleContentGuard.dnsUsableCount("DOMAIN-REGEX,[unclosed"))
+        assertEquals(1, RuleContentGuard.dnsUsableCount("DOMAIN-REGEX,^ad{1,3}s\\.foo\\.com$"))
+        // JVM 认、Rust regex 不认：前瞻/后顾/反向引用。只看 JVM 会放行一份
+        // 内核直接 skip 的列表，又回到「换源成功、装入 0 条」。
+        assertEquals(0, RuleContentGuard.dnsUsableCount("DOMAIN-REGEX,(?=ads).+"))
+        assertEquals(0, RuleContentGuard.dnsUsableCount("DOMAIN-REGEX,ads(?!x)"))
+        assertEquals(0, RuleContentGuard.dnsUsableCount("DOMAIN-REGEX,(?<=a)ds"))
+        assertEquals(0, RuleContentGuard.dnsUsableCount("DOMAIN-REGEX,(a)\\1"))
+        // 命名分组两边都支持，不能误杀
+        assertEquals(1, RuleContentGuard.dnsUsableCount("DOMAIN-REGEX,^(?<sub>ads)\\.example\\.com$"))
+        // 纯 IP-CIDR / 端口这类共享 DNS 内核装不进去，必须保持 0
+        assertEquals(0, RuleContentGuard.dnsUsableCount("IP-CIDR,192.0.2.0/24"))
+        assertEquals(0, RuleContentGuard.dnsUsableCount("PORT,8080"))
+        // 混合：hosts 与域名行各自计入
+        val mixed = """
+            # comment
+            0.0.0.0 ads.example
+            DOMAIN-SUFFIX,.tracker.net
+            DOMAIN,invalid
+            IP-CIDR,10.0.0.0/8
+        """.trimIndent()
+        assertEquals(2, RuleContentGuard.dnsUsableCount(mixed))
+    }
+
+    @Test
+    fun `rust unsupported regex is rejected on sync and singbox entries too`() {
+        // 评审 R5：4.1.5 只堵了导入/换源两个入口。日常同步走 DnsRuleContent，
+        // sing-box JSON 的 domain_regex 只看 JVM —— 同一份 `(?=ads)` 仍能从
+        // 这两个口子替换旧缓存，最后内核装入 0 条。
+        val bad = "DOMAIN-REGEX,(?=ads)ads"
+        assertEquals(0, RuleContentGuard.dnsUsableCount(bad))
+        assertEquals(0, DnsRuleContent.count(bad))
+
+        val json = """{"rules":[{"domain_regex":["(?=ads)ads"]}]}"""
+        assertEquals(0, RuleContentGuard.count(json))
+        assertEquals(0, RuleContentGuard.dnsUsableCount(json))
+
+        // 正常正则（JVM 与 Rust 都认）不能被误杀。
+        val good = """DOMAIN-REGEX,^ad[0-9]+s\.example\.com$"""
+        assertEquals(1, DnsRuleContent.count(good))
+        assertEquals(1, RuleContentGuard.dnsUsableCount(good))
+        val okJson = """{"rules":[{"domain_regex":["^ad[0-9]+s\\.example\\.com$"]}]}"""
+        assertEquals(1, RuleContentGuard.dnsUsableCount(okJson))
+
+        // 混合源：不可用正则不计，同文件里的域名行照常计入（不能整份判 0）。
+        val mixed = """
+            DOMAIN-REGEX,(?=ads)ads
+            DOMAIN-SUFFIX,.tracker.net
+        """.trimIndent()
+        assertEquals(1, DnsRuleContent.count(mixed))
+    }
+
+    @Test
+    fun `conditional adblock rules are not counted as dns usable`() {
+        // 内核只认 `@@`（放行）与 `$important`；`$third-party` 这类 DNS 判断不了，
+        // 整条 skip。Kotlin 侧若照收就是「换源成功、实际装入 0 条」。
+        assertEquals(0, RuleContentGuard.dnsUsableCount("||ads.example^\$third-party"))
+        assertEquals(0, DnsRuleContent.count("||ads.example^\$third-party"))
+        assertEquals(0, RuleContentGuard.dnsUsableCount("||ads.example^\$document,script"))
+        // $important 内核接受，不能连带误杀。
+        assertEquals(1, DnsRuleContent.count("||ads.example^\$important"))
+        // 普通域名行不受影响。
+        assertEquals(1, RuleContentGuard.dnsUsableCount("||ads.example^"))
+    }
+
+    @Test
+    fun `java only regex and singbox json use the same guard on sync`() {
+        // `\Q…\E` JVM 认、Rust regex 拒绝：两个入口都必须判 0。
+        val quoted = """DOMAIN-REGEX,^ads\Q.example.com\E$"""
+        assertEquals(0, RuleContentGuard.dnsUsableCount(quoted))
+        assertEquals(0, DnsRuleContent.count(quoted))
+
+        // 日常同步入口以前按纯文本计数，合法 sing-box JSON 会被误拒。
+        val json = """{"rules":[{"domain":["ads.example"]}]}"""
+        assertEquals(1, RuleContentGuard.count(json))
+        assertEquals(1, DnsRuleContent.count(json))
+        assertEquals(1, RuleContentGuard.dnsUsableCount(json))
+    }
 }

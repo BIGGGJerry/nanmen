@@ -446,6 +446,23 @@ pub fn parse_subscription(text: &str) -> ParseResult {
 fn yaml_str(v: &serde_yaml::Value, key: &str) -> Option<String> {
     v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
 }
+/// 取字符串或字符串列表（Clash 的 `allowed-ips` / `h2-opts.host` 都写成 YAML 列表）。
+/// 只用 yaml_str 会整条丢掉列表型配置，表现是限定网段的隧道被当成全流量。
+fn yaml_str_list(v: &serde_yaml::Value, key: &str) -> Option<String> {
+    let x = v.get(key)?;
+    if let Some(s) = x.as_str() {
+        let t = s.trim();
+        return if t.is_empty() { None } else { Some(t.to_string()) };
+    }
+    let seq = x.as_sequence()?;
+    let parts: Vec<String> = seq
+        .iter()
+        .filter_map(|i| i.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() { None } else { Some(parts.join(",")) }
+}
 fn yaml_u16(v: &serde_yaml::Value, key: &str) -> u16 {
     // 超过 u16 的端口视为无效（0 会被调用方拒绝），避免 as u16 静默回绕到别的端口
     match v.get(key).and_then(|x| x.as_u64()) {
@@ -1115,9 +1132,18 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             {
                 return None;
             }
-            let address = yaml_str(v, "ip")
-                .or_else(|| yaml_str(v, "address"))
-                .or_else(|| yaml_str(v, "ipv6"))?;
+            // 双栈：ip 与 ipv6 同时存在时都要带上，只取其一会让另一族的目标
+            // 用错源地址（smoltcp 直接连不上）。内核按逗号取第一个作主地址。
+            let v4 = yaml_str(v, "ip").or_else(|| yaml_str(v, "address"));
+            let v6 = yaml_str(v, "ipv6");
+            let address = match (v4, v6) {
+                (Some(a), Some(b)) if !a.trim().is_empty() && !b.trim().is_empty() => {
+                    format!("{},{}", a.trim(), b.trim())
+                }
+                (Some(a), _) if !a.trim().is_empty() => a,
+                (_, Some(b)) if !b.trim().is_empty() => b,
+                _ => return None,
+            };
             let psk = yaml_str(v, "pre-shared-key")
                 .or_else(|| yaml_str(v, "preshared-key"))
                 .or_else(|| yaml_str(v, "presharedkey"))
@@ -1139,7 +1165,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 reality_public_key: Some(public_key),
                 mtu: yaml_u64(v, "mtu").map(|m| (m as u16).clamp(576, 1500)),
                 preshared_key: psk,
-                allowed_ips: yaml_str(v, "allowed-ips").or_else(|| yaml_str(v, "allowed_ips")),
+                allowed_ips: yaml_str_list(v, "allowed-ips").or_else(|| yaml_str_list(v, "allowed_ips")),
                 // IP 隧道里我们只跑用户态 TCP，UDP 不转发：显式关掉，避免上层误判可用。
                 udp: Some(false),
                 ..Default::default()
@@ -2356,6 +2382,40 @@ pub fn value_of(json_text: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wireguard_allowed_ips_accepts_yaml_list() {
+        // Clash 标准写法是 YAML 列表；只读 as_str 会整条丢掉，
+        // 结果限定网段的隧道被当成全流量。
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            r#"
+type: wireguard
+name: wg
+server: h
+port: 51820
+private-key: aAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+public-key: i7P7iHlkSpXA4j7g0aiGsFKI/lTwvsp/zEJo739zN7s=
+ip: 10.0.0.2
+allowed-ips:
+  - 10.8.0.0/16
+  - 192.168.0.0/16
+"#,
+        )
+        .unwrap();
+        let n = super::clash_node(&y).expect("WG 节点应可导入");
+        assert_eq!(
+            n.allowed_ips.as_deref(),
+            Some("10.8.0.0/16,192.168.0.0/16"),
+            "列表型 allowed-ips 必须拼成逗号串保留"
+        );
+        // 字符串写法仍要兼容
+        let y2 = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: wireguard\nname: wg\nserver: h\nport: 51820\nprivate-key: aAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\npublic-key: i7P7iHlkSpXA4j7g0aiGsFKI/lTwvsp/zEJo739zN7s=\nip: 10.0.0.2\nallowed-ips: 0.0.0.0/0\n",
+        )
+        .unwrap();
+        let n2 = super::clash_node(&y2).unwrap();
+        assert_eq!(n2.allowed_ips.as_deref(), Some("0.0.0.0/0"));
+    }
+
     #[test]
     fn h2c_nodes_are_rejected_at_import_time() {
         // h2c（明文 h2）没实现：导入期就必须拒，不能导入后才在 TLS 握手失败。

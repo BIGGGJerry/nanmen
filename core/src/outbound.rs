@@ -646,6 +646,8 @@ pub enum ProbeFail {
     Http4xx,
     Proxy,
     Parse,
+    /// 目标不在 WireGuard 的 allowed-ips 内：流量按规则直连，测速结果不能代表隧道。
+    Bypass,
 }
 
 impl ProbeFail {
@@ -657,6 +659,7 @@ impl ProbeFail {
             ProbeFail::Http4xx => "http4xx",
             ProbeFail::Proxy => "proxy",
             ProbeFail::Parse => "parse",
+            ProbeFail::Bypass => "bypass",
         }
     }
 }
@@ -703,15 +706,30 @@ fn classify_proxy_err(e: io::Error) -> ProbeError {
     ProbeError::new(kind, m)
 }
 
+/// 归一化测速 URL 的主机：`(拨号/SNI 用的裸主机, HTTP Host 头, IP 字面量)`。
+///
+/// `Url::host_str()` 对 IPv6 返回带方括号的 `[::1]`：直接 `parse::<IpAddr>()`
+/// 会失败并留下 `0.0.0.0` 占位，TLS 也会收到带方括号的 ServerName。
+/// 这里从类型化的 `Host` 取值——裸地址用于拨号与证书校验，只有 HTTP Host
+/// 头按 RFC 保留方括号。
+fn probe_host(parsed: &url::Url) -> Option<(String, String, Option<IpAddr>)> {
+    match parsed.host()? {
+        url::Host::Domain(d) => Some((d.to_string(), d.to_string(), None)),
+        url::Host::Ipv4(ip) => Some((ip.to_string(), ip.to_string(), Some(IpAddr::V4(ip)))),
+        url::Host::Ipv6(ip) => Some((ip.to_string(), format!("[{}]", ip), Some(IpAddr::V6(ip)))),
+    }
+}
+
 /// 通过真实节点探测一个测速 URL。只测 TCP/HTTP 路径；调用方必须把结果写入 TCP 健康状态，
 /// 不能据此宣称同一节点的 UDP 可用。
 pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16, ProbeError> {
     let parsed =
         url::Url::parse(url).map_err(|e| ProbeError::new(ProbeFail::Parse, format!("测速 URL 无效: {}", e)))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 缺少主机"))?
-        .to_string();
+    // `host_str()` 对 IPv6 返回带方括号的 `[::1]`：直接 parse 会失败并留下
+    // 0.0.0.0 占位，TLS 校验也会收到带方括号的 SNI。这里用类型化的 Host
+    // 归一化——target.ip 与 TLS 拿裸地址，只有 HTTP Host 头保留方括号。
+    let (host, host_header, literal_ip) = probe_host(&parsed)
+        .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 缺少主机"))?;
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 缺少端口"))?;
@@ -723,9 +741,45 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
     } else {
         parsed.path().to_string()
     };
+    // WireGuard 节点（含 wg 别名）的 allowed-ips 之外按业务规则直连。若测速目标也在外面，
+    // 拿到的「可用」证明不了隧道能通，必须单独报告（Bypass），不能写健康状态。
+    // 预检必须锁定 connect 真正会拨的那个 IP：多 IP 域名「任意一个落在 allowed 内」不算数，
+    // 拨号只会用按内层地址族选出的第一个；选定的 IP 原样传给拨号，避免二次解析换地址。
+    let mut wg_dial_ip: Option<IpAddr> = None;
+    if node.kind.eq_ignore_ascii_case("wireguard") || node.kind.eq_ignore_ascii_case("wg") {
+        if let Ok(p) = crate::proto::wireguard::params(node) {
+            if !p.allowed.is_empty() {
+                let will_dial = if let Some(ip) = literal_ip {
+                    Some(ip)
+                } else {
+                    resolve_all(&host, port)
+                        .await
+                        .map(|v| {
+                            let ips: Vec<IpAddr> = v.into_iter().map(|a| a.ip()).collect();
+                            crate::proto::wireguard::select_inner_target_ip(&p, &ips)
+                        })
+                        .unwrap_or(None)
+                };
+                match will_dial {
+                    Some(ip) if p.allowed.iter().any(|c| c.contains(ip)) => {
+                        wg_dial_ip = Some(ip);
+                    }
+                    Some(ip) => {
+                        return Err(ProbeError::new(
+                            ProbeFail::Bypass,
+                            format!("测速目标 {} 将直连（{ip} 不在 allowed-ips 内），不代表隧道健康", host),
+                        ));
+                    }
+                    // 解析不出与内层匹配的地址时交给 connect 自己报错，不在这里判死。
+                    None => {}
+                }
+            }
+        }
+    }
     let target = Target {
-        // 域名交给协议层发送；ip 只作为 target 结构占位。
-        ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        // 主机是域名时 ip 只作占位；是 IP 字面量时直接写入，
+        // 跳过域名解析的协议（如 WireGuard）才能正确判 allowed-ips 并拨号。
+        ip: wg_dial_ip.or(literal_ip).unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
         port,
         domain: Some(host.clone()),
     };
@@ -740,7 +794,7 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
         };
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: NamuDNS-HealthCheck/1\r\nConnection: close\r\n\r\n",
-            path, host
+            path, host_header
         );
         stream
             .write_all(req.as_bytes())
@@ -1226,6 +1280,29 @@ mod keepalive_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_host_strips_ipv6_brackets_for_dialing() {
+        // host_str() 返回 `[addr]`：直接 parse 会失败并留下 0.0.0.0 占位，
+        // TLS 也会收到带方括号的 ServerName。只有 HTTP Host 头保留方括号。
+        let u = url::Url::parse("https://[2606:4700:4700::1111]:443/").unwrap();
+        let (host, header, ip) = probe_host(&u).expect("IPv6 字面量必须能解析");
+        assert_eq!(host, "2606:4700:4700::1111");
+        assert_eq!(header, "[2606:4700:4700::1111]");
+        assert_eq!(ip, Some("2606:4700:4700::1111".parse().unwrap()));
+
+        let u = url::Url::parse("https://1.1.1.1/").unwrap();
+        let (host, header, ip) = probe_host(&u).unwrap();
+        assert_eq!(host, "1.1.1.1");
+        assert_eq!(header, "1.1.1.1");
+        assert_eq!(ip, Some("1.1.1.1".parse().unwrap()));
+
+        let u = url::Url::parse("https://ads.example.com/").unwrap();
+        let (host, header, ip) = probe_host(&u).unwrap();
+        assert_eq!(host, "ads.example.com");
+        assert_eq!(header, "ads.example.com");
+        assert!(ip.is_none());
+    }
 
     #[test]
     fn order_candidates_respects_prefer_ipv6() {

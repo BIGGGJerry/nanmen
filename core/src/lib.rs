@@ -71,6 +71,9 @@ fn stop_engine() {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone_from(&engine.stats);
+        // 常驻 WireGuard runtime 不随内核停止：必须显式通知旧隧道退出，
+        // 否则 VPN 已断开，旧隧道仍在 rekey/保活发包。
+        crate::proto::wg_tunnel::shutdown_all();
         engine.rt.shutdown_timeout(Duration::from_secs(3));
         logging::info("core", "已停止：运行时与 TUN 资源已释放");
     }
@@ -646,6 +649,40 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeProbeNodes<'local>(
     .unwrap_or_else(|_| Ok("{\"results\":[]}".to_string()))
     .unwrap_or_else(|_| "{\"results\":[]}".to_string());
     to_jstring(&mut env, json)
+}
+
+/// 按内核 DNS 过滤器同一套解析口径，返回这份文本真正能装进拦截表的条数。
+///
+/// 壳层（导入 / 换源 / 日常同步）各有一套 Kotlin 手工计数，正则与 `$` 条件
+/// 语义和 Rust 内核不可能完全一致：`||a^$third-party` 内核会 skip、
+/// `\Q…\E` 会被 Rust regex 拒绝，Kotlin 却都算「可用」，于是
+/// 「换源成功、实际装入 0 条」。统一让内核自己回答，Kotlin 侧只在
+/// native 不可用时回退手工计数。
+/// 兼容 sing-box source JSON（走与内核 load_file 同一分支）。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeCountDnsRules<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    text: JString<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let raw = match read_string(&mut env, &text) {
+            Some(s) => s,
+            None => return 0,
+        };
+        let body = raw.trim_start_matches('\u{feff}').trim();
+        if body.is_empty() {
+            return 0;
+        }
+        let mut eng = crate::engine::FilterEngine::new();
+        if body.starts_with('{') {
+            eng.load_singbox_source(body);
+        } else {
+            eng.load_text(body);
+        }
+        eng.lines as i32
+    }))
+    .unwrap_or(0)
 }
 
 /// 壳层下发「五元组 → 归属 UID」整表。返回接受的条数，-1 表示参数错误。
@@ -1305,13 +1342,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.17.6".into())
+    to_jstring(&mut env, "1.17.11".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
-/// libnanmen_core.so 里读到 `nanmen_core-1.17.6`，不必只信清单文件。
+/// libnanmen_core.so 里读到 `nanmen_core-1.17.11`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.17.6";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.17.11";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

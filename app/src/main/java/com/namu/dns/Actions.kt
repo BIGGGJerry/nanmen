@@ -29,6 +29,12 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 object Actions {
+    /** DNS 拦截条数：内核口径优先，native 不可用时回退 Kotlin 手工计数。 */
+    private fun countDnsUsable(text: String): Int {
+        val k = KernelRuleCount.usable(text)
+        return if (k >= 0) k else RuleContentGuard.dnsUsableCount(text)
+    }
+
     private val settings get() = App.container.settings
     private val runtime get() = App.container.runtime
     private val messages get() = App.container.messages
@@ -1030,7 +1036,11 @@ object Actions {
                     // 展开器：`0.0.0.0 ads.example` 这类纯 hosts 规则集能过下载校验，
                     // 却被分流解析器跳过、报零条，导致本来可用的 DNS 规则同步失败。
                     validateRules(text)
-                    val dnsLines = DnsRuleContent.count(text)
+                    // 日常同步也以内核解析结果为准：sing-box JSON 与 `$` 条件
+                    // 规则在 Kotlin 手工计数里会误判（合法 JSON 被判 0 条）。
+                    val dnsLines = KernelRuleCount.usable(text).let {
+                        if (it >= 0) it else DnsRuleContent.count(text)
+                    }
                     check(dnsLines > 0) { "规则集解析不出任何 DNS 规则（可能是错误页或不受支持的格式）" }
                     dnsLines
                 }
@@ -2048,6 +2058,15 @@ object Actions {
         // 写进缓存后内核一条规则都读不出来，等于把这条源清空了。
         val guardKind = if (detectRuleSourceFormat(text, "adblock") == "domain") "DOMAIN-SET" else "RULE-SET"
         check(RuleContentGuard.count(text, guardKind) > 0) { "规则集解析不出任何规则（可能是错误页或不受支持的格式）" }
+        // 拦截源还要过 DNS 可用性校验：纯 IP-CIDR 列表能过 count，但内核整条跳过，
+        // 结果是「导入成功、实际 0 条」，原本拦住的广告域名被静默放行。
+        val actionLower = action.trim().lowercase()
+        val isBlock = actionLower == "block" || actionLower == "deny" || actionLower.startsWith("reject")
+        if (isBlock) {
+            check(countDnsUsable(text) > 0) {
+                "该列表只含 IP-CIDR/GEOIP/端口等分流规则，DNS 拦截层无法使用；请改用分流规则集导入"
+            }
+        }
         val file = ConfigStore.globalRuleSetFile(App.context, target)
         ConfigStore.writeAtomicPublic(file, text)
         check(file.readText() == text) { "规则缓存写入失败" }
@@ -2111,6 +2130,13 @@ object Actions {
         validateRules(text)
         val guardKind = if (detectRuleSourceFormat(text, old.format) == "domain") "DOMAIN-SET" else "RULE-SET"
         check(RuleContentGuard.count(text, guardKind) > 0) { "规则集解析不出任何规则（可能是错误页或不受支持的格式）" }
+        // 换到 DNS 过滤源时同样要求有可用域名规则，否则原源退出生效列表、广告重新放行。
+        val willBeDns = if (ref != null) ref.action == "block" else !old.routingOnly
+        if (willBeDns) {
+            check(countDnsUsable(text) > 0) {
+                "新来源只含 IP-CIDR/GEOIP/端口等分流规则，DNS 拦截层用不了；换源已取消，原来源保持不变"
+            }
+        }
         val file = ConfigStore.globalRuleSetFile(App.context, target)
         ConfigStore.writeAtomicPublic(file, text)
         check(file.readText() == text) { "规则缓存写入失败" }

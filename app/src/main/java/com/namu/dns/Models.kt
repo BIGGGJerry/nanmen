@@ -51,6 +51,8 @@ data class NodeInfo(
     val presharedKey: String? = null,
     /** WireGuard 的 AllowedIPs，仅回显与诊断用。 */
     val allowedIps: String? = null,
+    /** Hysteria2 端口跳跃表达式（Clash `ports` / 分享链接 `mport`），如 20000-30000,50000。 */
+    val portHop: String? = null,
 ) {
     private fun enc(s: String): String =
         java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
@@ -269,6 +271,7 @@ data class NodeInfo(
         mtu?.takeIf { it in 576..1500 }?.let { put("mtu", it) }
         presharedKey?.let { put("preshared_key", it) }
         allowedIps?.let { put("allowed_ips", it) }
+        portHop?.takeIf { it.isNotBlank() }?.let { put("port_hop", it) }
         if (group.isNotBlank()) put("group", group)
         udp?.let { put("udp", it) }
         put("nodeId", nodeId)
@@ -319,6 +322,7 @@ data class NodeInfo(
             mtu = if (o.has("mtu") && !o.isNull("mtu")) o.optInt("mtu").takeIf { it in 576..1500 } else null,
             presharedKey = if (o.has("preshared_key") && !o.isNull("preshared_key")) o.optString("preshared_key") else null,
             allowedIps = if (o.has("allowed_ips") && !o.isNull("allowed_ips")) o.optString("allowed_ips") else null,
+            portHop = if (o.has("port_hop") && !o.isNull("port_hop")) o.optString("port_hop") else null,
             group = o.optString("group", ""),
             udp = if (o.has("udp") && !o.isNull("udp")) o.optBoolean("udp") else null,
             nodeId = o.optString("nodeId", "").trim(),

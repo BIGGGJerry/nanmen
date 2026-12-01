@@ -2,7 +2,8 @@
 //!
 //! 认证：TLS 握手后立即发送 `SHA256(password) + padding0 length(u16 BE) + padding0`。
 //! 会话：frame 为 `[command u8][streamId u32 BE][data length u16 BE][data]`；
-//! 客户端首包发送 `cmdSettings(4)`，随后 `cmdSYN(1)` 携带 SOCKS5 目标地址，
+//! 客户端首包发送 `cmdSettings(4)`，随后 `cmdSYN(1)`（不带数据），
+//! SOCKS5 目标地址作为该 Stream 的第一条 `cmdPSH(2)` 数据发送（官方 anytls-go 语义），
 //! 数据用 `cmdPSH(2)`，关闭用 `cmdFIN(3)`。服务端回包同格式。
 //!
 //! 本实现每个目标 TCP 连接新建一个 AnyTLS 会话，不做跨连接复用；协议本身
@@ -30,6 +31,8 @@ const CMD_SETTINGS: u8 = 4;
 const CMD_ALERT: u8 = 5;
 const CMD_UPDATE_PADDING: u8 = 6;
 const CMD_SYNACK: u8 = 7;
+const CMD_HEART_REQUEST: u8 = 8;
+const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 const AUTH_PADDING: usize = 30;
 const DEFAULT_PADDING_SCHEME: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
@@ -112,7 +115,11 @@ fn padding_md5() -> String {
     format!("{:x}", Md5::digest(DEFAULT_PADDING_SCHEME.as_bytes()))
 }
 
-async fn reader_loop(mut tls: TlsRead, mut app: AppWrite) -> io::Result<()> {
+async fn reader_loop(
+    mut tls: TlsRead,
+    mut app: AppWrite,
+    heart: tokio::sync::mpsc::UnboundedSender<u32>,
+) -> io::Result<()> {
     loop {
         let (command, stream_id, data) = read_frame(&mut tls).await?;
         match command {
@@ -133,6 +140,10 @@ async fn reader_loop(mut tls: TlsRead, mut app: AppWrite) -> io::Result<()> {
                 let _ = app.shutdown().await;
                 break;
             }
+            CMD_HEART_REQUEST => {
+                // 协议要求收到 HeartRequest 必须回 HeartResponse，否则服务端会断会话。
+                let _ = heart.send(stream_id);
+            }
             CMD_SYNACK if stream_id == 1 && !data.is_empty() => {
                 crate::logging::warn(
                     "anytls",
@@ -148,20 +159,30 @@ async fn reader_loop(mut tls: TlsRead, mut app: AppWrite) -> io::Result<()> {
     Ok(())
 }
 
-async fn writer_loop(mut tls: TlsWrite, mut app: AppRead) -> io::Result<()> {
+async fn writer_loop(
+    mut tls: TlsWrite,
+    mut app: AppRead,
+    mut heart: tokio::sync::mpsc::UnboundedReceiver<u32>,
+) -> io::Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = app
-            .read(&mut buf)
-            .await
-            .map_err(|e| io_err(format!("AnyTLS 读应用数据失败: {}", e)))?;
-        if n == 0 {
-            write_frame(&mut tls, CMD_FIN, 1, &[]).await?;
-            let _ = tls.shutdown().await;
-            break;
-        }
-        for chunk in buf[..n].chunks(u16::MAX as usize) {
-            write_frame(&mut tls, CMD_PSH, 1, chunk).await?;
+        tokio::select! {
+            sid = heart.recv() => {
+                let Some(sid) = sid else { break };
+                write_frame(&mut tls, CMD_HEART_RESPONSE, sid, &[]).await?;
+                continue;
+            }
+            r = app.read(&mut buf) => {
+                let n = r.map_err(|e| io_err(format!("AnyTLS 读应用数据失败: {}", e)))?;
+                if n == 0 {
+                    write_frame(&mut tls, CMD_FIN, 1, &[]).await?;
+                    let _ = tls.shutdown().await;
+                    break;
+                }
+                for chunk in buf[..n].chunks(u16::MAX as usize) {
+                    write_frame(&mut tls, CMD_PSH, 1, chunk).await?;
+                }
+            }
         }
     }
     Ok(())
@@ -190,11 +211,15 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
         .await
         .map_err(|e| io_err(format!("AnyTLS 发送认证失败: {}", e)))?;
 
-    let settings = format!("v=1\nclient=南门DNS-3.8.0\npadding-md5={}", padding_md5());
+    // 官方 anytls-go：cmdSYN 不携带 data，目标地址是 Stream 的第一份数据（PSH）。
+    // 把地址塞进 SYN 会被服务端忽略，随后的应用数据会被当成 SOCKS5 地址解析，
+    // 服务端报 `ReadAddrPort: unknown address family` 后断流（本机互操作实测复现）。
+    let settings = format!("v=2\nclient=南门DNS/4.1.8\npadding-md5={}", padding_md5());
     let addr = encode_socks_addr(&target)?;
-    let mut first = Vec::with_capacity(7 + settings.len() + 7 + addr.len());
+    let mut first = Vec::with_capacity(7 + settings.len() + 7 + 7 + addr.len());
     put_frame(&mut first, CMD_SETTINGS, 0, settings.as_bytes())?;
-    put_frame(&mut first, CMD_SYN, 1, &addr)?;
+    put_frame(&mut first, CMD_SYN, 1, &[])?;
+    put_frame(&mut first, CMD_PSH, 1, &addr)?;
     tls.write_all(&first)
         .await
         .map_err(|e| io_err(format!("AnyTLS 发送 Settings/SYN 失败: {}", e)))?;
@@ -202,13 +227,14 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     let (app, worker) = duplex(64 * 1024);
     let (app_read, app_write) = tokio::io::split(worker);
     let (tls_read, tls_write) = tokio::io::split(tls);
+    let (heart_tx, heart_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        if let Err(e) = reader_loop(tls_read, app_write).await {
+        if let Err(e) = reader_loop(tls_read, app_write, heart_tx).await {
             crate::logging::warn("anytls", format!("会话读循环结束: {}", e));
         }
     });
     tokio::spawn(async move {
-        if let Err(e) = writer_loop(tls_write, app_read).await {
+        if let Err(e) = writer_loop(tls_write, app_read, heart_rx).await {
             crate::logging::warn("anytls", format!("会话写循环结束: {}", e));
         }
     });

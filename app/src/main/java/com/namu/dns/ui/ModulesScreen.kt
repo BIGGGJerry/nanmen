@@ -499,7 +499,8 @@ private fun ModuleTopBarActions(
         FloatingMenu(
             expanded = open,
             onDismissRequest = { menuExpanded = false },
-            modifier = Modifier.width(220.dp),
+            // 只放「导入本地 / URL 导入 / 同步全部模块」三项，220dp 会把最后一项撑到裁切。
+            modifier = Modifier.width(188.dp),
         ) {
             ModuleImportSource.entries.forEach { source ->
                 DropdownMenuItem(
@@ -515,7 +516,7 @@ private fun ModuleTopBarActions(
             DropdownMenuItem(
                 text = {
                     Text(
-                        "同步全部已启用模块",
+                        "同步全部模块",
                         fontSize = 15.sp,
                         color = if (syncEnabled) NamuColors.TextMain else NamuColors.TextTertiary,
                     )

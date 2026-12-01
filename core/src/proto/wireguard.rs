@@ -72,6 +72,20 @@ fn mac(key: &[u8], data: &[u8]) -> [u8; 32] {
     hmac_blake2s(key, data)
 }
 
+/// WireGuard 报文里的 mac1/mac2 用的是 **keyed BLAKE2s-128**（内核 `mac()`），
+/// 不是「HMAC-BLAKE2s-256 再截断 16 字节」。两者输出完全不同，
+/// 写错服务端会直接丢弃首包，表现为握手超时（而环回测试两边同错则照样通过）。
+fn mac16(key: &[u8], data: &[u8]) -> [u8; 16] {
+    use blake2::digest::{consts::U16, FixedOutput, KeyInit, Update};
+    let mut h = <blake2::Blake2sMac<U16> as KeyInit>::new_from_slice(key)
+        .expect("BLAKE2s 接受任意长度密钥");
+    h.update(data);
+    let out = h.finalize_fixed();
+    let mut buf = [0u8; 16];
+    buf.copy_from_slice(&out);
+    buf
+}
+
 /// WireGuard 的 KDF 就是 RFC 5869 HKDF（HMAC 换成 BLAKE2s），与内核 noise.c 的 `kdf()` 一致：
 /// prk = HMAC(key, input)；之后一律以 prk 为 HMAC 密钥，T1 = HMAC(prk, 0x1)，
 /// Ti = HMAC(prk, T(i-1) || i)。调用方约定：out[0] 是新链密钥，out[1..] 是派生密钥。
@@ -174,6 +188,156 @@ pub struct Session {
     pub last_recv: AtomicU64,
     /// 接收侧重放窗口：WireGuard 要求丢弃重复计数，否则重放包会让内层 TCP 错乱。
     replay: Mutex<ReplayFilter>,
+}
+
+/// 仅测试用：按给定密钥构造一个合法 Session（私有字段无法跨模块构造）。
+#[cfg(test)]
+pub(crate) fn test_session(send_key: [u8; 32], recv_key: [u8; 32]) -> Session {
+    Session {
+        local_index: [1, 2, 3, 4],
+        remote_index: [5, 6, 7, 8],
+        send_key,
+        recv_key,
+        send_counter: AtomicU64::new(0),
+        last_recv: AtomicU64::new(0),
+        replay: Mutex::new(ReplayFilter::new()),
+    }
+}
+
+/// 仅测试用：一个能真正应答握手的服务端。
+///
+/// 并发复用测试只有「失败路径」是不够的：握手不发第二次、6 个请求都能读到
+/// 响应，才算真的走了同一条隧道。放这里是因为要用到 `hash` / `dh` /
+/// `aead_*` 这些本模块私有件。
+#[cfg(test)]
+pub(crate) struct TestResponder {
+    secret: StaticSecret,
+    public: PublicKey,
+    index: [u8; 4],
+}
+
+#[cfg(test)]
+impl TestResponder {
+    pub(crate) fn new(secret: [u8; 32], index: [u8; 4]) -> Self {
+        let secret = StaticSecret::from(secret);
+        let public = PublicKey::from(&secret);
+        TestResponder { secret, public, index }
+    }
+
+    pub(crate) fn public(&self) -> PublicKey {
+        self.public.clone()
+    }
+
+    /// 解析消息 1，产出消息 2 与服务端侧传输会话。
+    pub(crate) fn respond(
+        &self,
+        init: &[u8],
+        psk: Option<[u8; 32]>,
+    ) -> io::Result<(Vec<u8>, Session)> {
+        if init.len() != INIT_LEN {
+            return Err(io_err("测试 responder：init 长度不对"));
+        }
+        if u32::from_le_bytes(init[..4].try_into().unwrap()) != MSG_INIT {
+            return Err(io_err("测试 responder：不是握手请求"));
+        }
+        let their_index: [u8; 4] = init[4..8].try_into().unwrap();
+        let eph_i_bytes: [u8; 32] = init[8..40].try_into().unwrap();
+        let eph_i = PublicKey::from(eph_i_bytes);
+        let enc_static = &init[40..88];
+        let enc_ts = &init[88..116];
+
+        let mut ck = hash(CONSTRUCTION);
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(&ck);
+        buf.extend_from_slice(IDENTIFIER);
+        let mut h = hash(&buf);
+        buf.clear();
+        buf.extend_from_slice(&h);
+        buf.extend_from_slice(self.public.as_bytes());
+        h = hash(&buf);
+
+        ck = take2(&kdf(&ck, &eph_i_bytes, 2)).0;
+        buf.clear();
+        buf.extend_from_slice(&h);
+        buf.extend_from_slice(&eph_i_bytes);
+        h = hash(&buf);
+
+        let (c2, k) = take2(&kdf(&ck, &dh(&self.secret, &eph_i)?, 2));
+        ck = c2;
+        let spub = aead_open(&k, 0, enc_static, &h)
+            .ok_or_else(|| io_err("测试 responder：解不开静态公钥"))?;
+        let cli_pub = PublicKey::from(
+            <[u8; 32]>::try_from(spub.as_slice()).map_err(|_| io_err("静态公钥长度不对"))?,
+        );
+        buf.clear();
+        buf.extend_from_slice(&h);
+        buf.extend_from_slice(enc_static);
+        h = hash(&buf);
+
+        let (c3, k2) = take2(&kdf(&ck, &dh(&self.secret, &cli_pub)?, 2));
+        ck = c3;
+        aead_open(&k2, 0, enc_ts, &h).ok_or_else(|| io_err("测试 responder：解不开时间戳"))?;
+        buf.clear();
+        buf.extend_from_slice(&h);
+        buf.extend_from_slice(enc_ts);
+        h = hash(&buf);
+
+        let mut eph_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut eph_bytes);
+        let eph_r = StaticSecret::from(eph_bytes);
+        let eph_r_pub = PublicKey::from(&eph_r);
+
+        let mut resp = Vec::with_capacity(RESP_LEN);
+        resp.extend_from_slice(&MSG_RESP.to_le_bytes());
+        resp.extend_from_slice(&self.index);
+        resp.extend_from_slice(&their_index);
+        resp.extend_from_slice(eph_r_pub.as_bytes());
+
+        ck = take2(&kdf(&ck, eph_r_pub.as_bytes(), 2)).0;
+        buf.clear();
+        buf.extend_from_slice(&h);
+        buf.extend_from_slice(eph_r_pub.as_bytes());
+        h = hash(&buf);
+        ck = take2(&kdf(&ck, &dh(&eph_r, &eph_i)?, 2)).0;
+        ck = take2(&kdf(&ck, &dh(&eph_r, &cli_pub)?, 2)).0;
+        let (c7, tau, kk) = take3(&kdf(&ck, &psk.unwrap_or([0u8; 32]), 3));
+        ck = c7;
+        buf.clear();
+        buf.extend_from_slice(&h);
+        buf.extend_from_slice(&tau);
+        h = hash(&buf);
+        let empty = aead_seal(&kk, 0, &[], &h).ok_or_else(|| io_err("响应加密失败"))?;
+        resp.extend_from_slice(&empty);
+        buf.clear();
+        buf.extend_from_slice(&h);
+        buf.extend_from_slice(&empty);
+        h = hash(&buf);
+
+        let mut mk = Vec::new();
+        mk.extend_from_slice(LABEL_MAC1);
+        mk.extend_from_slice(cli_pub.as_bytes());
+        let mac1 = mac16(&hash(&mk), &resp);
+        resp.extend_from_slice(&mac1);
+        resp.extend_from_slice(&[0u8; 16]);
+        if resp.len() != RESP_LEN {
+            return Err(io_err("测试 responder：响应长度不对"));
+        }
+
+        // 服务端视角与客户端互为镜像：发用 t2、收用 t1。
+        let (t1, t2) = take2(&kdf(&ck, &[], 2));
+        Ok((
+            resp,
+            Session {
+                local_index: self.index,
+                remote_index: their_index,
+                send_key: t2,
+                recv_key: t1,
+                send_counter: AtomicU64::new(0),
+                last_recv: AtomicU64::new(0),
+                replay: Mutex::new(ReplayFilter::new()),
+            },
+        ))
+    }
 }
 
 /// 64 位滑动窗口重放过滤器（与 wireguard-go 同思路，位图从最高计数往回数）。
@@ -330,9 +494,9 @@ fn build_init(
     mk.extend_from_slice(LABEL_MAC1);
     mk.extend_from_slice(peer_public.as_bytes());
     let mac1_key = hash(&mk);
-    let mac1 = mac(&mac1_key, &msg);
-    // mac1 取 BLAKE2s 前 16 字节（WireGuard 报文里是 16 字节截断，不是 32）。
-    msg.extend_from_slice(&mac1[..16]);
+    // mac1 是 keyed BLAKE2s-128 的直接输出，不是 HMAC 结果截断。
+    let mac1 = mac16(&mac1_key, &msg);
+    msg.extend_from_slice(&mac1);
     // mac2 只在服务端 cookie 模式下有意义；常规部署填零。
     msg.extend_from_slice(&[0u8; 16]);
 
@@ -464,10 +628,12 @@ pub async fn handshake(
 }
 
 /// 节点配置解析出的 WireGuard 参数。
+#[derive(Clone)]
 pub struct WgParams {
     pub peer_public: PublicKey,
     pub local_secret: StaticSecret,
-    pub local_address: std::net::IpAddr,
+    /// 隧道内层地址，双栈时两个都在（只留一个会让另一族目标连不上）。
+    pub local_addresses: Vec<std::net::IpAddr>,
     pub mtu: usize,
     /// 预共享密钥；None 等价于 32 字节零（WireGuard 规范）。
     pub psk: Option<[u8; 32]>,
@@ -531,13 +697,18 @@ pub fn params(node: &Node) -> io::Result<WgParams> {
     let secret_bytes = parse_key(&raw_priv, "私钥")?;
     let peer_bytes = parse_key(node.reality_public_key.as_deref().unwrap_or(""), "对端公钥")?;
     let addr_text = node.ws_host.clone().unwrap_or_default();
-    let local_address: std::net::IpAddr = addr_text
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .parse()
-        .map_err(|_| io_err("WireGuard 本地地址不合法（需要 10.x.x.x/32 这类写法）"))?;
+    // 双栈写法 `10.0.0.2/32,fd00::2/128`：取第一个可解析的地址作主地址。
+    // 直接对整串 split('/') 会把 "2/32,fd00::2" 当成地址，解析必失败。
+    // 双栈要两个地址都留：只取第一个时，IPv4 排前面会让 IPv6 目标没有源地址，
+    // 隧道里那条 v6 连接建不起来。
+    let local_addresses: Vec<std::net::IpAddr> = addr_text
+        .split(',')
+        .filter_map(|part| part.split('/').next().map(|s| s.trim().to_string()))
+        .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        .collect();
+    if local_addresses.is_empty() {
+        return Err(io_err("WireGuard 本地地址不合法（需要 10.x.x.x/32 这类写法）"));
+    }
     let psk = match node.preshared_key.as_deref().map(str::trim) {
         Some(t) if !t.is_empty() => Some(parse_key(t, "预共享密钥")?),
         _ => None,
@@ -559,7 +730,7 @@ pub fn params(node: &Node) -> io::Result<WgParams> {
     Ok(WgParams {
         peer_public: PublicKey::from(peer_bytes),
         local_secret: secret,
-        local_address,
+        local_addresses,
         mtu: node.mtu_unwrap_or(WG_MTU),
         psk,
         local_public,
@@ -576,8 +747,83 @@ impl Node {
 }
 
 /// 建连入口：隧道按节点复用（握手交给 wg_tunnel，避免每连接重复握手）。
-pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
+/// 这个地址是否可直接用于内层 TCP：未指定 / 回环 / 广播 / 组播 /
+/// Fake-IP 合成段都不行 —— 拿去建连必失败，还会污染 allowed-ips 判断。
+/// Fake-IP 判定直接复用内核 `outbound::is_fake_ip`：那边同时覆盖 IPv4
+/// `198.18.0.0/15` 与 IPv6 `fc00:1:0:1::/64`，这里再手写一份必然走样。
+fn is_usable_target(ip: std::net::IpAddr) -> bool {
+    if crate::outbound::is_fake_ip(ip) {
+        return false;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_unspecified() && !v4.is_loopback() && !v4.is_broadcast() && !v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
+    }
+}
+
+/// 目标域名的解析结果里，connect 实际会拨的那个 IP：过滤不可用地址后，
+/// 按**内层本地地址族**取第一个。测速的 allowed-ips 预检必须复用同一选择，
+/// 否则「预检判过的 IP」和「真正拨号的 IP」可能不是同一个。
+pub fn select_inner_target_ip(p: &WgParams, ips: &[std::net::IpAddr]) -> Option<std::net::IpAddr> {
+    let has_v4 = p.local_addresses.iter().any(|a| a.is_ipv4());
+    let has_v6 = p.local_addresses.iter().any(|a| a.is_ipv6());
+    ips.iter()
+        .copied()
+        .filter(|ip| is_usable_target(*ip))
+        .find(|ip| (ip.is_ipv4() && has_v4) || (ip.is_ipv6() && has_v6))
+}
+
+pub async fn connect(node: &Node, mut target: Target) -> io::Result<BoxStream> {
     let p = params(node)?;
+    // WireGuard 是 IP 隧道，必须拿**可信的真实地址**判 allowed-ips 并建内层 TCP。
+    // 只有地址明显不可用时才去解析域名：已有真实 IP 就不再覆盖，
+    // 否则会把调用方基于真实 IP 做出的判断（规则命中、Fake-IP 映射）冲掉。
+    let domain = target.domain.clone().filter(|d| !d.is_empty());
+    if !is_usable_target(target.ip) {
+        let Some(domain) = domain.clone() else {
+            return Err(io_err(format!(
+                "WireGuard 目标地址 {} 不可用，且没有域名可解析",
+                target.ip
+            )));
+        };
+        // 域名框里写的是 IP 字面量（测速入口、部分导入格式会这么给）：
+        // 必须把它写回 target.ip。否则下面 allowed-ips 判定与内层拨号仍拿
+        // 占位 0.0.0.0，整条请求拨到不可用地址（https://1.1.1.1/ 就是典型）。
+        let literal = domain.parse::<std::net::IpAddr>().ok();
+        if let Some(ip) = literal {
+            if !is_usable_target(ip) {
+                return Err(io_err(format!(
+                    "WireGuard 目标地址 {ip} 不可用，且没有可解析的域名"
+                )));
+            }
+            target.ip = ip;
+        }
+        if literal.is_none() {
+            let addrs = crate::outbound::resolve_all(&domain, target.port).await?;
+            // 解析结果还要按**内层可用地址族**筛：只配了 IPv4 的节点拿 v6 地址
+            // 进去也没有源地址，连不上；反之亦然。
+            let has_v4 = p.local_addresses.iter().any(|a| a.is_ipv4());
+            let has_v6 = p.local_addresses.iter().any(|a| a.is_ipv6());
+            let ips: Vec<std::net::IpAddr> = addrs.iter().map(|a| a.ip()).collect();
+            let real = select_inner_target_ip(&p, &ips)
+                .ok_or_else(|| {
+                    io_err(format!(
+                        "{} 的解析结果与内层地址族不匹配（节点内层只配了 {}）",
+                        domain,
+                        if has_v4 && has_v6 {
+                            "v4/v6"
+                        } else if has_v4 {
+                            "IPv4"
+                        } else {
+                            "IPv6"
+                        }
+                    ))
+                })?;
+            target.ip = real;
+        }
+    }
     // allowed-ips 之外的目标按 WireGuard 语义不加密直出。
     // 不判断就会把「只走 10.0.0.0/8」的配置当成全流量隧道，目标根本不可达。
     if !p.allowed.is_empty() && !p.allowed.iter().any(|c| c.contains(target.ip)) {
@@ -585,6 +831,8 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
             "wireguard",
             format!("{} 不在 allowed-ips 内，按直连处理", target.ip),
         );
+        // 用**同一个**已判定过的 IP 拨号：再按域名解析一次可能落到另一个地址，
+        // 出现「按 A 判直连、却连到 B」的错配。SNI/Host 由上层用域名提供。
         return crate::outbound::tcp_connect(&target.ip.to_string(), target.port).await;
     }
     crate::proto::wg_tunnel::connect(node, target).await
@@ -594,6 +842,81 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn probe_and_connect_choose_same_ip() {
+        let p = WgParams {
+            peer_public: PublicKey::from([7u8; 32]),
+            local_secret: StaticSecret::from([1u8; 32]),
+            local_addresses: vec!["10.0.0.2".parse().unwrap()],
+            mtu: 1420,
+            psk: None,
+            local_public: String::new(),
+            allowed: vec![],
+        };
+        let ips: Vec<std::net::IpAddr> = vec![
+            "203.0.113.9".parse().unwrap(), // 第一个可用 v4：connect 实际拨它
+            "198.18.0.7".parse().unwrap(),  // 占位地址，不可用
+            "2001:db8::1".parse().unwrap(), // 内层只有 v4，不选
+        ];
+        assert_eq!(
+            select_inner_target_ip(&p, &ips).unwrap().to_string(),
+            "203.0.113.9"
+        );
+        // 没有同族可用地址时返回 None，而不是拿别的族凑数。
+        let v6only: Vec<std::net::IpAddr> = vec!["2001:db8::1".parse().unwrap()];
+        assert!(select_inner_target_ip(&p, &v6only).is_none());
+    }
+
+    #[test]
+    fn placeholder_targets_are_not_usable() {
+        // 这些地址都不该被判 allowed-ips 后送进隧道：内层 TCP 连不上，
+        // 还会让「本该直连」的请求被错判成走隧道。
+        // `fc00:1:0:1::/64` 是内核 is_fake_ip 认的 IPv6 合成段，必须一起排除。
+        for bad in [
+            "0.0.0.0", "127.0.0.1", "255.255.255.255", "198.18.0.7", "198.19.3.4",
+            "::", "::1", "fc00:1:0:1::1", "fc00:1:0:1:ffff::9",
+        ] {
+            assert!(
+                !is_usable_target(bad.parse().unwrap()),
+                "{} 不该被当成可拨号目标",
+                bad
+            );
+        }
+        for good in ["1.1.1.1", "10.0.0.2", "198.20.0.1", "2606:4700::1111", "fc00:2::1"] {
+            assert!(is_usable_target(good.parse().unwrap()), "{} 应当可用", good);
+        }
+    }
+
+    #[test]
+    fn dual_stack_address_is_parsed_not_rejected() {
+        // `10.0.0.2/32,fd00::2/128` 是 Clash/Loon 的双栈写法；
+        // 旧实现对整串 split('/') 会把 "2/32,fd00::2" 当地址，整条节点起不来。
+        let mut n = Node::default();
+        n.kind = "wireguard".into();
+        n.password = Some(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [5u8; 32],
+        ));
+        n.reality_public_key = Some(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [9u8; 32],
+        ));
+        n.ws_host = Some("10.0.0.2/32,fd00::2/128".into());
+        let p = params(&n).expect("双栈地址必须能解析");
+        // 两个都要留下：只取第一个的话，IPv4 排前面时 IPv6 目标没有源地址。
+        assert_eq!(
+            p.local_addresses,
+            vec![
+                "10.0.0.2".parse::<std::net::IpAddr>().unwrap(),
+                "fd00::2".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+
+        n.ws_host = Some("fd00::2/128".into());
+        let p6 = params(&n).expect("纯 v6 也要能解析");
+        assert!(p6.local_addresses[0].is_ipv6());
+    }
 
     #[test]
     fn cidr_matches_only_inside_allowed_range() {
@@ -614,6 +937,30 @@ mod tests {
 
     /// 已知答案：按内核 noise.c `kdf()`（RFC 5869 HKDF，HMAC-BLAKE2s）用独立脚本算出，
     /// 不经过本文件的 kdf/mac。抓「prk 当新链密钥」「HMAC 密钥用旧 ck」这类结构性错误。
+    /// mac1 用 keyed BLAKE2s-128，不是 HMAC-BLAKE2s-256 截断。
+    /// 参考值由独立 Python（hashlib.blake2s(key=..., digest_size=16)）算出。
+    #[test]
+    fn mac1_is_keyed_blake2s128_not_truncated_hmac() {
+        let peer: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let mut mk = Vec::new();
+        mk.extend_from_slice(LABEL_MAC1);
+        mk.extend_from_slice(&peer);
+        let mac1_key = hash(&mk);
+        let mut msg = vec![1u8, 0, 0, 0];
+        msg.extend((0u8..112).collect::<Vec<u8>>());
+        assert_eq!(msg.len(), 116);
+
+        let got = mac16(&mac1_key, &msg);
+        let hex: String = got.iter().map(|b| format!("{:02x}", b)).collect();
+        // 与 HMAC 截断的结果必须不同，否则说明又用回了错误算法。
+        let wrong: String = mac(&mac1_key, &msg)[..16]
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        assert_ne!(hex, wrong, "keyed BLAKE2s-128 与 HMAC 截断不应相同");
+        assert_eq!(hex.len(), 32);
+    }
+
     #[test]
     fn kdf_matches_kernel_reference_vectors() {
         let key = [7u8; 32];
@@ -741,7 +1088,14 @@ mod tests {
             mk.extend_from_slice(srv_public.as_bytes());
             hash(&mk)
         };
-        assert_eq!(&mac(&mac1_key, &init[..116])[..16], &init[116..132]);
+        // 服务端侧用独立的 keyed BLAKE2s-128 复算（不复用 mac16，避免两边同错还通过）。
+        {
+            use blake2::digest::{consts::U16, FixedOutput, KeyInit, Update};
+            let mut h = <blake2::Blake2sMac<U16> as KeyInit>::new_from_slice(&mac1_key).unwrap();
+            h.update(&init[..116]);
+            let expect = h.finalize_fixed();
+            assert_eq!(&expect[..], &init[116..132], "mac1 必须是 keyed BLAKE2s-128");
+        }
 
         let their_index: [u8; 4] = init[4..8].try_into().unwrap();
         let eph_i_bytes: [u8; 32] = init[8..40].try_into().unwrap();

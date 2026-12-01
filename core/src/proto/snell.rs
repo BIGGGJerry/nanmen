@@ -209,47 +209,10 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     let mut wnonce = [0u8; 12];
     write_chunk(&mut tcp, &wcipher, &mut wnonce, &header).await?;
 
-    // ---- 读方向：读服务端 salt，再读状态块 ----
-    let mut r_salt = [0u8; SALT_LEN];
-    tcp.read_exact(&mut r_salt).await.map_err(|e| {
-        io_err(format!(
-            "Snell 未收到服务端 salt: {}（端口错误或服务端非 Snell）",
-            e
-        ))
-    })?;
-    let rkey = derive_key(psk.as_bytes(), &r_salt)?;
-    let rcipher = SnellAead::new(
-        if chacha { &rkey[..] } else { &rkey[..16] },
-        chacha,
-    )?;
-    let mut rnonce = [0u8; 12];
-
-    let status = read_chunk(&mut tcp, &rcipher, &mut rnonce)
-        .await?
-        .ok_or_else(|| io_err("Snell 服务端未返回状态（连接被提前关闭）"))?;
-    match status.first().copied() {
-        Some(CMD_TUNNEL) => {}
-        Some(CMD_ERROR) => {
-            // 错误块：code(1) + msgLen(1) + msg
-            let code = status.get(1).copied().unwrap_or(0);
-            let len = status.get(2).copied().unwrap_or(0) as usize;
-            let msg = status
-                .get(3..3 + len)
-                .map(|s| String::from_utf8_lossy(s).to_string())
-                .unwrap_or_default();
-            return Err(io_err(format!(
-                "Snell 服务端拒绝: code={} {}",
-                code, msg
-            )));
-        }
-        other => {
-            return Err(io_err(format!(
-                "Snell 状态字节异常: {:?}",
-                other
-            )));
-        }
-    }
-
+    // Snell 没有「连接状态块」：服务端只在第一次回包时在数据前加
+    // 0x00(CommandTunnel)，拒绝时发 0x02 错误块。官方客户端发完请求头就直接
+    // 读写；先等状态块会与官方服务端互相等死（mihomo 实测：服务端已拨通目标，
+    // 客户端仍在等永远不会来的状态）。读方向 salt 也随首个出站块到达，懒初始化。
     // ---- 双向搬运 ----
     let (mut rd, mut wr) = tokio::io::split(tcp);
     // 一条 duplex 同时承载上下行：调用方拿 `app`，内部拿 `inner` 拆成读写两半。
@@ -275,10 +238,61 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
         let _ = wr.shutdown().await;
     });
 
+    let psk_read = psk.clone();
     tokio::spawn(async move {
+        let mut r_salt = [0u8; SALT_LEN];
+        if let Err(e) = rd.read_exact(&mut r_salt).await {
+            crate::logging::warn("snell", format!("未收到服务端 salt: {e}"));
+            let _ = inner_w.shutdown().await;
+            return;
+        }
+        let Ok(rkey) = derive_key(psk_read.as_bytes(), &r_salt) else {
+            let _ = inner_w.shutdown().await;
+            return;
+        };
+        let Ok(rcipher) = SnellAead::new(if chacha { &rkey[..] } else { &rkey[..16] }, chacha)
+        else {
+            let _ = inner_w.shutdown().await;
+            return;
+        };
+        let mut rnonce = [0u8; 12];
+        let mut reply_pending = true;
         loop {
             match read_chunk(&mut rd, &rcipher, &mut rnonce).await {
-                Ok(Some(data)) => {
+                Ok(Some(mut data)) => {
+                    if reply_pending {
+                        reply_pending = false;
+                        match data.first().copied() {
+                            Some(CMD_TUNNEL) => {
+                                data.remove(0);
+                            }
+                            Some(CMD_ERROR) => {
+                                let code = data.get(1).copied().unwrap_or(0);
+                                let len = data.get(2).copied().unwrap_or(0) as usize;
+                                let msg = data
+                                    .get(3..3 + len)
+                                    .map(|m| String::from_utf8_lossy(m).to_string())
+                                    .unwrap_or_default();
+                                crate::logging::warn(
+                                    "snell",
+                                    format!("服务端拒绝: code={code} {msg}"),
+                                );
+                                let _ = inner_w.shutdown().await;
+                                return;
+                            }
+                            other => {
+                                crate::logging::warn(
+                                    "snell",
+                                    format!("首个回包状态字节异常: {other:?}"),
+                                );
+                                let _ = inner_w.shutdown().await;
+                                return;
+                            }
+                        }
+                        if data.is_empty() {
+                            continue;
+                        }
+                    }
                     if inner_w.write_all(&data).await.is_err() {
                         return;
                     }
@@ -286,6 +300,7 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
                 Ok(None) => break,
                 Err(e) => {
                     crate::logging::warn("snell", format!("下行解密失败: {}", e));
+                    let _ = inner_w.shutdown().await;
                     return;
                 }
             }
@@ -417,6 +432,16 @@ mod tests {
         node.password = Some("wrong".into());
         node.method = Some("3".into());
         let target = Target { ip: "127.0.0.1".parse().unwrap(), port: 443, domain: None };
-        assert!(connect(&node, target).await.is_err(), "握手失败必须报错而不是挂住");
+        // 与官方协议一致：Snell 没有连接状态块，connect 发完请求头即返回。
+        // 密码错误会在首个下行块暴露；读侧必须立刻 EOF/报错，不能挂住。
+        let mut stream = connect(&node, target).await.expect("请求头发送后即返回");
+        let mut buf = Vec::new();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut buf),
+        )
+        .await;
+        assert!(r.is_ok(), "对端拒绝后读侧必须收尾，不能挂住");
+        assert!(buf.is_empty());
     }
 }

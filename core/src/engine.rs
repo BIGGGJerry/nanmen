@@ -305,11 +305,24 @@ impl FilterEngine {
             for key in ["domain", "domain_suffix"] {
                 if let Some(arr) = obj.get(key).and_then(|a| a.as_array()) {
                     for d in arr.iter().filter_map(|d| d.as_str()) {
-                        let meta = self.meta_for(&format!("singbox:{}:{}", key, d));
-                        if key == "domain" {
-                            self.block_exact(d, meta);
+                        // 与纯文本路径同口径：规范化 + valid_host 通过才算一条。
+                        // `domain:["."]` 这类空值以前计入 added 却不产生有效规则，
+                        // 会让同步把 0 条当成有效源替换掉旧缓存。
+                        let host = if key == "domain" {
+                            normalize_domain(d)
                         } else {
-                            self.block_suffix(d, meta);
+                            d.trim().trim_start_matches('.').to_ascii_lowercase()
+                        };
+                        if !valid_host(&host) {
+                            self.skipped += 1;
+                            self.skipped_other += 1;
+                            continue;
+                        }
+                        let meta = self.meta_for(&format!("singbox:{}:{}", key, host));
+                        if key == "domain" {
+                            self.block_exact(&host, meta);
+                        } else {
+                            self.block_suffix(&host, meta);
                         }
                         added += 1;
                     }
@@ -328,6 +341,12 @@ impl FilterEngine {
             }
             if let Some(arr) = obj.get("domain_regex").and_then(|a| a.as_array()) {
                 for r in arr.iter().filter_map(|d| d.as_str()) {
+                    if r.trim().is_empty() {
+                        // 空正则匹配所有未放行域名，按无效规则跳过。
+                        self.skipped += 1;
+                        self.skipped_other += 1;
+                        continue;
+                    }
                     match Regex::new(r) {
                         Ok(re) => {
                             self.regexes.push(re);
@@ -439,7 +458,12 @@ impl FilterEngine {
                                 self.skipped_other += 1;
                             } else {
                                 let compiled = if p.kind == "DOMAIN-REGEX" {
-                                    Regex::new(&p.value)
+                                    if p.value.trim().is_empty() {
+                                        // 空正则匹配一切，等同误拦。
+                                        Err(regex::Error::Syntax("empty regex".to_string()))
+                                    } else {
+                                        Regex::new(&p.value)
+                                    }
                                 } else {
                                     wildcard_regex(&p.value)
                                 };
@@ -575,6 +599,9 @@ impl FilterEngine {
             } else {
                 self.important_exact(host, meta.clone());
             }
+            // 与 add_domain 同口径：成功插入即计入条数。
+            // 只含 `@@` 白名单或 `$important` 的源若计 0 条，会被 JNI/同步误拒。
+            self.lines += 1;
         } else {
             self.skipped += 1;
             self.skipped_other += 1;
@@ -635,6 +662,10 @@ impl FilterEngine {
                     true
                 }
             }
+            "DOMAIN-REGEX" if v.trim().is_empty() => {
+                logging::warn("filter", "分流 REJECT 空正则已跳过（会匹配一切）".to_string());
+                false
+            }
             "DOMAIN-REGEX" => match Regex::new(v) {
                 Ok(re) => {
                     self.regexes.push(re);
@@ -676,6 +707,9 @@ impl FilterEngine {
             } else {
                 self.allow_exact(host, meta.clone());
             }
+            // 与 add_domain 同口径：成功插入即计入条数。
+            // 只含 `@@` 白名单或 `$important` 的源若计 0 条，会被 JNI/同步误拒。
+            self.lines += 1;
         } else {
             self.skip_invalid(host);
         }
@@ -2370,6 +2404,44 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn singbox_empty_values_are_not_counted_or_loaded() {
+        let mut f = FilterEngine::new();
+        // domain:["."]/空串、空 domain_regex 都不能算有效规则：
+        // 计 1 条会让同步拿空源覆盖旧缓存；空正则会误拦所有域名。
+        f.load_singbox_source(r#"{"version":3,"rules":[{"domain":[".",""],"domain_suffix":["."],"domain_regex":[""]}]}"#);
+        assert_eq!(f.lines, 0);
+        assert!(!f.is_blocked("www.example.com"));
+        assert!(!f.is_blocked("example.com"));
+
+        let mut g = FilterEngine::new();
+        g.load_singbox_source(r#"{"version":3,"rules":[{"domain":[".","ads.example.com"],"domain_regex":["","^ads[.]"]}]}"#);
+        assert_eq!(g.lines, 2, "只有合法 domain 与合法正则各计一条");
+        assert!(g.is_blocked("ads.example.com"));
+    }
+
+    #[test]
+    fn allow_and_important_only_sources_are_counted() {
+        let mut allow = FilterEngine::new();
+        allow.load_text("@@||white.example.com^\n");
+        assert_eq!(allow.lines, 1, "只含 @@ 白名单的源不能被计 0 条误拒");
+        assert!(allow.is_allowed("white.example.com"));
+
+        let mut important = FilterEngine::new();
+        important.load_text("||ads.example.com^$important\n");
+        assert_eq!(important.lines, 1, "只含 $important 的源不能被计 0 条误拒");
+        assert!(important.is_blocked("ads.example.com"));
+    }
+
+    #[test]
+    fn empty_loon_domain_regex_is_rejected() {
+        let mut f = FilterEngine::new();
+        f.load_text("DOMAIN-REGEX,,REJECT\n");
+        assert_eq!(f.lines, 0);
+        assert!(!f.is_blocked("www.example.com"));
+        assert!(!f.add_route_block("DOMAIN-REGEX", "", None));
+    }
+
     use super::*;
 
     #[test]
@@ -3628,5 +3700,31 @@ mod tests {
             .collect();
         cfg.rules = static_rules;
         check(&RuleEngine::from_config(&cfg));
+    }
+
+    #[test]
+    fn dns_count_matches_kernel_for_condition_and_regex_edges() {
+        // 第六轮审计的两个「校验通过、装入 0 条」样本，内核口径必须都是 0。
+        let mut e = FilterEngine::new();
+        e.load_text("||ads.example^$third-party");
+        assert_eq!(e.lines, 0, "$third-party 在 DNS 层判断不了，内核必须整条跳过");
+        assert_eq!(e.skipped_conditional, 1);
+
+        // $important 是内核明确支持的：不能被算作跳过，规则要进 important 集合。
+        // （lines 只统计普通拦截集合，important 单独存放，所以这里不看 lines。）
+        let mut e = FilterEngine::new();
+        e.load_text("||ads.example^$important");
+        assert_eq!(e.skipped, 0, "$important 不应被跳过");
+        assert!(!e.important.is_empty(), "$important 规则必须进 important 集合");
+
+        // JVM 认 `\Q…\E`，Rust regex 拒绝。
+        let mut e = FilterEngine::new();
+        e.load_text(r"DOMAIN-REGEX,^ads\Q.example.com\E$");
+        assert_eq!(e.lines, 0);
+
+        // 合法 sing-box DNS 源（日常同步曾被 Kotlin 文本计数误判 0 条）。
+        let mut e = FilterEngine::new();
+        e.load_singbox_source(r#"{"rules":[{"domain":["ads.example"]}]}"#);
+        assert_eq!(e.lines, 1);
     }
 }

@@ -42,6 +42,7 @@ fun AddNodeDialog(onDismiss: () -> Unit, onDone: (NodeInfo) -> Unit) {
     var fingerprint by remember { mutableStateOf("") }
     var obfs by remember { mutableStateOf("") }
     var obfsPassword by remember { mutableStateOf("") }
+    var portHop by remember { mutableStateOf("") }
     var wsPath by remember { mutableStateOf("") }
     var wsHost by remember { mutableStateOf("") }
     var tls by remember { mutableStateOf(true) }
@@ -113,40 +114,26 @@ fun AddNodeDialog(onDismiss: () -> Unit, onDone: (NodeInfo) -> Unit) {
                     mtu = if (type == "wireguard") mtu.trim().toIntOrNull() else null,
                     presharedKey = if (type == "wireguard") psk.trim().ifBlank { null } else null,
                     group = group.trim().ifBlank { "手动" },
+                    portHop = if (type == "hysteria2") portHop.trim().ifBlank { null } else null,
                 ),
             )
         },
     ) {
         Text("协议", fontSize = 12.sp, color = NamuColors.TextSub)
-        // 9 个协议一行放不下：按 5 个一行折行，末行用等宽占位补齐保持网格对齐。
-        Column(
-            Modifier.fillMaxWidth().padding(vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            protocols.chunked(5).forEach { rowItems ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    rowItems.forEach { (key, label) ->
-                        Column(
-                            Modifier.weight(1f)
-                                .background(
-                                    if (type == key) NamuColors.Brand.copy(alpha = 0.10f) else NamuColors.Fill,
-                                    RoundedCornerShape(NamuTokens.RadiusControl),
-                                )
-                                .clickable { type = key; error = null }
-                                .padding(vertical = 11.dp),
-                            horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
-                        ) {
-                            Text(
-                                label,
-                                fontSize = 12.sp,
-                                fontWeight = if (type == key) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (type == key) NamuColors.Brand else NamuColors.TextSub,
-                            )
-                        }
+        Spacer(Modifier.height(6.dp))
+        // 与规则集「添加规则」同一套 chip 网格：3 列等宽、6dp 间距。
+        // 原来 5 列在窄屏上会把 SOCKS / VMess 折成两三行，词都读不出来。
+        protocols.chunked(3).forEach { rowItems ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                rowItems.forEach { (key, label) ->
+                    ChoiceChip(label, type == key, Modifier.weight(1f)) {
+                        type = key
+                        error = null
                     }
-                    repeat(5 - rowItems.size) { Spacer(Modifier.weight(1f)) }
                 }
+                repeat(3 - rowItems.size) { Spacer(Modifier.weight(1f)) }
             }
+            Spacer(Modifier.height(6.dp))
         }
         Spacer(Modifier.height(6.dp))
         NamuTextField(name, { name = it }, "节点名称", singleLine = true)
@@ -191,6 +178,7 @@ fun AddNodeDialog(onDismiss: () -> Unit, onDone: (NodeInfo) -> Unit) {
             "hysteria2" -> {
                 NamuTextField(password, { password = it; error = null }, "认证密码", singleLine = true)
                 NamuTextField(sni, { sni = it }, "SNI（可空，默认用服务器地址）", singleLine = true)
+                NamuTextField(portHop, { portHop = it }, "端口跳跃（可空，如 20000-30000,50000）", singleLine = true)
                 ToggleLine("允许不安全证书", insecure) { insecure = it }
                 ToggleLine("Salamander 混淆", obfs == "salamander") {
                     obfs = if (it) "salamander" else ""

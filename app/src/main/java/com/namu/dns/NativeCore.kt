@@ -13,6 +13,12 @@ object NativeCore {
     const val RELOAD_CA_UNAVAILABLE = -1
     const val RELOAD_INVALID_CONFIG = -2
     @JvmStatic external fun nativeProbeNodes(payloadJson: String): String
+    /**
+     * 按内核 DNS 过滤器同一套解析口径，返回这份文本真正能装进拦截表的条数。
+     * 导入 / 换源 / 日常同步都以它为准，避免 Kotlin 手工计数与 Rust 语义
+     * 不一致导致的「显示成功、实际装入 0 条」。兼容 sing-box source JSON。
+     */
+    @JvmStatic external fun nativeCountDnsRules(text: String): Int
     @JvmStatic external fun nativeValidateConfig(configJson: String): Boolean
     @JvmStatic external fun nativeReloadRules(configJson: String): Int
     /** 仅替换一个策略组的运行出口；不重载规则、不重建 TUN。 */

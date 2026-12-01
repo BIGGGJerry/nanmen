@@ -1083,6 +1083,8 @@ private fun parseLoonNode(
                 password = password, sni = opts["sni"] ?: opts["servername"],
                 insecure = opts["allowinsecure"] == "1" || opts["skip-cert-verify"] == "true",
                 tls = true, flow = hysteria2Obfs,
+                // 端口跳跃：Clash 用 ports=，hy2 分享链接用 mport=，原样交给内核随机选端口。
+                portHop = (opts["ports"] ?: opts["mport"])?.takeIf { it.isNotBlank() },
             )
         }
         "anytls" -> {
@@ -1130,7 +1132,15 @@ private fun parseLoonNode(
             val privateKey = parts.getOrNull(3)?.takeIf { it.isNotBlank() && !it.contains('=') }
                 ?: opts["private-key"] ?: opts["privatekey"]
             val publicKey = opts["public-key"] ?: opts["publickey"] ?: opts["peer-public-key"]
-            val address = opts["ip"] ?: opts["address"] ?: opts["local-address"]
+            // 双栈：ip 与 ipv6 同时存在时合并，只取其一会让另一族目标连不上
+            val v4 = opts["ip"] ?: opts["address"] ?: opts["local-address"]
+            val v6 = opts["ipv6"]
+            val address = when {
+                !v4.isNullOrBlank() && !v6.isNullOrBlank() -> "${v4.trim()},${v6.trim()}"
+                !v4.isNullOrBlank() -> v4
+                !v6.isNullOrBlank() -> v6
+                else -> null
+            }
             if (privateKey.isNullOrBlank() || publicKey.isNullOrBlank() || address.isNullOrBlank()) {
                 issues += ConfigIssue(
                     ConfigIssueLevel.WARNING,

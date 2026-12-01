@@ -820,8 +820,54 @@ impl HysteriaUdp {
     }
 }
 
+/// 展开端口跳跃表达式："20000-30000,50000,40000-40010"。
+/// 非法段忽略；池为空时调用方回退到固定 port。
+pub fn hop_ports(expr: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for part in expr.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                if lo >= 1 && hi <= 65535 && lo <= hi {
+                    for v in lo..=hi {
+                        out.push(v as u16);
+                        if out.len() >= 65536 {
+                            return out;
+                        }
+                    }
+                }
+            }
+        } else if let Ok(v) = part.parse::<u32>() {
+            if (1..=65535).contains(&v) {
+                out.push(v as u16);
+            }
+        }
+    }
+    out
+}
+
+/// 每次新连接随机选跳跃端口（与官方客户端一致）；未配置则用固定端口。
+fn dial_port(node: &Node) -> u16 {
+    let Some(expr) = node.port_hop.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return node.port;
+    };
+    let pool = hop_ports(expr);
+    if pool.is_empty() {
+        return node.port;
+    }
+    let port = pool[rand::random::<usize>() % pool.len()];
+    crate::logging::info(
+        "hysteria2",
+        format!("端口跳跃：{} 从 {} 个端口中选中 {}", node.name, pool.len(), port),
+    );
+    port
+}
+
 pub async fn connect_udp(node: &Node) -> io::Result<HysteriaUdp> {
-    let server = crate::outbound::resolve(&node.server, node.port).await?;
+    let server = crate::outbound::resolve(&node.server, dial_port(node)).await?;
     let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server).await?;
     let (conn, udp_enabled) = authenticate(node, &mut endpoint, connect_addr).await?;
     if !udp_enabled {
@@ -844,7 +890,7 @@ pub async fn connect_udp(node: &Node) -> io::Result<HysteriaUdp> {
 }
 
 pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
-    let server = crate::outbound::resolve(&node.server, node.port).await?;
+    let server = crate::outbound::resolve(&node.server, dial_port(node)).await?;
     let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server).await?;
     let (conn, _udp_enabled) = authenticate(node, &mut endpoint, connect_addr).await?;
     let endpoint = Arc::new(endpoint);
@@ -914,6 +960,16 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn port_hop_expression_expands_and_falls_back() {
+        assert_eq!(hop_ports("50000"), vec![50000]);
+        assert_eq!(hop_ports("20000-20003,50000"), vec![20000, 20001, 20002, 20003, 50000]);
+        assert!(hop_ports("").is_empty());
+        assert!(hop_ports("abc,0,70000,90-10").is_empty());
+        // 范围只取合法段，非法段不影响其余端口
+        assert_eq!(hop_ports("abc,24443-24444").len(), 2);
+    }
+
     use super::*;
 
     #[test]

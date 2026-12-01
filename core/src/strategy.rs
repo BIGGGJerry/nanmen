@@ -1354,13 +1354,25 @@ pub async fn run_health_loop(
                         continue;
                     };
                     let started = Instant::now();
-                    let ok = outbound::probe_node(
+                    let result = outbound::probe_node(
                         &node,
                         &target_for_group.test_url,
                         target_for_group.timeout,
                     )
-                    .await
-                    .is_ok();
+                    .await;
+                    // Bypass 是「这次根本没测到隧道」（allowed-ips 之外按业务直连），
+                    // 不是节点故障：既不算健康，也不能累计失败把正常分流节点剔除。
+                    if matches!(&result, Err(e) if e.kind == outbound::ProbeFail::Bypass) {
+                        crate::logging::info(
+                            "strategy",
+                            format!(
+                                "策略组 {} 健康检查跳过：{} 的测速目标不经隧道（Bypass）",
+                                target_for_group.group, name
+                            ),
+                        );
+                        continue;
+                    }
+                    let ok = result.is_ok();
                     let latency = if ok {
                         Some(started.elapsed().as_millis() as u64)
                     } else {

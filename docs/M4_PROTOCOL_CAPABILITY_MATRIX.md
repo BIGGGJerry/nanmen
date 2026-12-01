@@ -1,4 +1,4 @@
-# M4 协议能力矩阵（南门DNS 4.1.2 / 内核 1.17.6）
+# M4 协议能力矩阵（南门DNS 4.1.7 / 内核 1.17.11）
 
 > 目标版本：Loon 3.5.3、Shadowrocket 2.2.66（版本来源见 `compat/targets.json`）。
 > 原则：只声明经过解析或本地受控服务端验证的组合；未实现组合必须明确拒绝，不能“导入成功但连不上”。
@@ -17,7 +17,7 @@
 | Hysteria2 | QUIC | TLS | 支持 | 支持（3.6.3 起） | `core/tests/hysteria2_udp_e2e.rs` |
 | TUIC | QUIC | TLS | 支持 | 支持（3.6.4 起） | `core/tests/tuic_e2e.rs` |
 | Snell v1 / v2 / v3 | TCP | 否（自有 AEAD） | 不支持 | 支持（4.1.1 起） | `proto::snell`：argon2id(m=8KiB,t=3,p=1) 独立参考向量、分块/nonce 单测、握手环回；v4–v6 与 obfs 明确拒绝 |
-| WireGuard | UDP（IP 隧道） | — | 不转发（仅 TCP 流） | 支持（4.1.1 起；4.1.2 修正握手 KDF，**未在真实服务端验证**） | `proto::wireguard::tests::kdf_matches_kernel_reference_vectors`（内核 noise.c HKDF 已知答案）、`responder_side_handshake_matches_spec`（独立 responder）、重放窗口；`compat_fixtures::ssr_is_diagnosed_and_wireguard_is_imported` |
+| WireGuard | UDP（IP 隧道） | — | 不转发（仅 TCP 流） | 支持（4.1.1 起；4.1.2 修正握手 KDF，4.1.3 修正 mac1 算法，4.1.4 修目标地址与双栈内层地址，4.1.5 修 v6 Fake-IP 与地址族筛选，4.1.6 修失败合并与外层端点族，4.1.7 修隧道常驻运行时与测速旁路，**未在真实服务端验证**） | `proto::wireguard::tests::kdf_matches_kernel_reference_vectors`（内核 noise.c HKDF 已知答案）、`responder_side_handshake_matches_spec`（独立 responder）、重放窗口；`compat_fixtures::ssr_is_diagnosed_and_wireguard_is_imported` |
 
 说明：
 - gRPC / h2 传输（VMess/VLESS/Trojan）：gRPC 自 4.0.7 起支持，4.1.1 修正了 4.0.5–4.0.8 中双 duplex 导致下行不通的真实缺陷；h2 为 4.1.1 新增，仅 TLS 上的 h2，h2c 在导入期拒绝；Reality + h2 拒绝。
@@ -56,5 +56,5 @@
 
 - 本轮完成：本地受控服务端的协议握手、双向传输、失败与重连；SS/SOCKS5 UDP 单独验证；未实现组合诊断。
 - 未完成/受阻：无 Android 真机、无真实订阅节点、无公网测速端点；TLS 证书链和真实网络抖动仍需设备侧复核。
-- 版本基线：应用 `4.1.2 (versionCode 198)`，内核 `1.17.6`，`minSdk 31`。
+- 版本基线：应用 `4.1.7 (versionCode 203)`，内核 `1.17.11`，`minSdk 31`。
 - WireGuard 仅完成协议层已知答案与环回验证，握手/隧道未在真实 WireGuard 服务端上跑过（`runtime_verified: false`）。

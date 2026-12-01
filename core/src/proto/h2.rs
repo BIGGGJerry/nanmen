@@ -98,21 +98,38 @@ async fn wrap(
 
     // xray 客户端用的是 PUT；少数反代会拒绝没有 content-type 的 PUT，
     // 但加 content-type 会让 h2 服务端按普通请求体处理、不做流式隧道，故不加。
-    let uri = format!("https://{}{}", authority, path);
-    let req = Request::builder()
-        .method(http::Method::PUT)
-        .uri(uri.as_str())
-        .header(http::header::HOST, HeaderValue::from_str(&host_header).map_err(|_| io_err("h2 host 头非法"))?)
-        .header("user-agent", HeaderValue::from_static("Mozilla/5.0"))
-        .body(())
-        .map_err(|e| io_err(format!("h2 请求构造失败: {}", e)))?;
-
-    let (resp_fut, mut body_tx) = send
-        .send_request(req, false)
-        .map_err(|e| io_err(format!("h2 请求发送失败: {}", e)))?;
-    let response = resp_fut
-        .await
-        .map_err(|e| io_err(format!("h2 响应头失败: {}", e)))?;
+    // 官方客户端（sing-box / xray）不会自动给 :authority 加端口，
+    // sing-box 服务端按 request.Host 精确匹配 Host 列表，带端口直接 400 bad host。
+    // 先按 CDN 友好的 host:port 试，400 时退回官方写法重试一次。
+    let mut attempts = vec![authority.clone()];
+    if authority != host_header {
+        attempts.push(host_header.clone());
+    }
+    let (response, mut body_tx) = 'req: {
+        for (idx, auth) in attempts.iter().enumerate() {
+            let uri = format!("https://{}{}", auth, path);
+            let req = Request::builder()
+                .method(http::Method::PUT)
+                .uri(uri.as_str())
+                .header(http::header::HOST, HeaderValue::from_str(&host_header).map_err(|_| io_err("h2 host 头非法"))?)
+                .header("user-agent", HeaderValue::from_static("Mozilla/5.0"))
+                .body(())
+                .map_err(|e| io_err(format!("h2 请求构造失败: {}", e)))?;
+            let (resp_fut, body_tx) = send
+                .send_request(req, false)
+                .map_err(|e| io_err(format!("h2 请求发送失败: {}", e)))?;
+            let resp = resp_fut
+                .await
+                .map_err(|e| io_err(format!("h2 响应头失败: {}", e)))?;
+            if resp.status() == 400 && idx + 1 < attempts.len() {
+                crate::logging::info("h2", "带端口的 authority 被 400，改用官方 Host（不加端口）重试".to_string());
+                drop(body_tx);
+                continue;
+            }
+            break 'req (resp, body_tx);
+        }
+        unreachable!()
+    };
 
     let status = response.status();
     if !status.is_success() {

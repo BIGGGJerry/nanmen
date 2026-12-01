@@ -332,6 +332,37 @@ object RuleSetExpander {
  * `FilterEngine::add_line` / `ruleset` 同一套口径重新判定：只认域名类/规则行，
  * 认不出来就是 0 条，调用方据此拒绝替换。
  */
+/**
+ * Rust `regex` crate 与 JVM 正则能力差：前瞻/后顾、反向引用、Python 式
+ * `(?P=name)`、条件组 `(?{`、注释组 `(?#` 这些 JVM 全都接受，内核
+ * `Regex::new` 一律拒绝并 skip。所有入口（导入、换源、日常同步、sing-box
+ * JSON）必须用同一套判定，否则会出现「校验通过、替换成功后内核装入 0 条」。
+ */
+internal object RustRegexCompat {
+    // `\Q…\E` 字面量引用、`\h/\H/\G/\R/\X` 这些 Perl 类，JVM 接受但 Rust regex 拒绝。
+    private val UNSUPPORTED = Regex("""\(\?(?:=|!|<=|<!|P=|\{|#)|\\[1-9]|\\[QEhHGRX]""")
+
+    /** JVM 编得过且 Rust 内核也认。 */
+    fun accepts(pattern: String): Boolean =
+        runCatching { Regex(pattern) }.isSuccess && !UNSUPPORTED.containsMatchIn(pattern)
+}
+
+/**
+ * 内核口径的「能装进 DNS 拦截表的条数」。
+ *
+ * 壳层以前各自手工计数，正则语义（`\Q…\E`）和 `$` 条件（`$third-party`）
+ * 与 Rust 内核不可能完全一致，于是出现「校验通过、替换成功后内核装入 0 条」。
+ * 这里直接让内核解析：`{...}` 走 sing-box source 分支，其余按 add_line 逐行。
+ * 返回 -1 表示 native 不可用，调用方回退 Kotlin 手工计数。
+ */
+internal object KernelRuleCount {
+    fun usable(text: String): Int {
+        if (text.isBlank()) return 0
+        if (!NativeCore.available) return -1
+        return runCatching { NativeCore.nativeCountDnsRules(text) }.getOrDefault(-1)
+    }
+}
+
 internal object RuleContentGuard {
     /** 合法域名：字母数字开头、允许 _ - 与点分层级，允许前导点与前缀通配。 */
     private val DOMAIN_RE = Regex("""^[.*+]?[a-z0-9_-]+(\.[a-z0-9_-]+)+$""", RegexOption.IGNORE_CASE)
@@ -353,6 +384,101 @@ internal object RuleContentGuard {
         if (looksBinaryLike(body)) return 0
         return textCount(body, domainSet = kind == "DOMAIN-SET")
     }
+
+    /**
+     * 统计 DNS 过滤层真正能装进去的条数。
+     *
+     * [count] 会把 IP-CIDR / GEOIP / PORT 这类分流规则也算进去（它们确实是合法规则），
+     * 但 DNS 内核遇到这些类型是整条跳过的。换源若只用 count 校验，
+     * 一份纯 IP-CIDR 列表会「显示成功、装入 0 条」，把原来拦广告域名静默放行。
+     */
+    fun dnsUsableCount(text: String): Int {
+        val body = text.removePrefix("\uFEFF").trim()
+        if (body.isEmpty()) return 0
+        if (body.startsWith("{")) return singBoxCount(body)
+        if (looksBinaryLike(body)) return 0
+        var n = 0
+        for (raw in body.lineSequence()) {
+            var line = raw.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#") || line.startsWith("!") || line.startsWith(";") ||
+                line.startsWith("//") || line.startsWith("[")
+            ) continue
+            if (line.equals("payload:", ignoreCase = true)) continue
+            if (line.startsWith("- ")) line = line.removePrefix("- ").trim()
+
+            // hosts 行必须先判：内核 add_line 认 `0.0.0.0 ads.example`，
+            // 先进 TYPE 分支会把它当成类型 "0.0.0.0" 丢掉，换源被误拒。
+            val fields = line.split(Regex("[ \\t]+")).filter { it.isNotEmpty() }
+            if (fields.size >= 2 && fields[0] in HOSTS_SINKS && isDomainForDns(fields[1])) {
+                n++
+                continue
+            }
+
+            // TYPE,value：只有域名家族且值真能被内核收下才计入。
+            // 这里必须走 RuleLineParser（与内核 split_line 同一套切分），
+            // 正则里的 `{1,3}` 逗号不能当分隔符，否则 `^ad{1,3}s` 会被截成 `^ad{1`。
+            val comma = line.indexOf(',')
+            if (comma > 0) {
+                val head = line.substring(0, comma).trim()
+                val typed = head.isNotEmpty() && head[0].isUpperCase() &&
+                    head.all { it.isUpperCase() || it.isDigit() || it == '-' }
+                if (typed) {
+                    val parsed = RuleLineParser.split(line, requireAction = false)
+                    val value = parsed?.value?.trim().orEmpty()
+                    val kind = (parsed?.type?.trim()?.uppercase()) ?: head.uppercase()
+                    if (kind in DNS_USABLE_TYPES && dnsValueUsable(kind, value)) n++
+                    continue
+                }
+            }
+
+            // 纯域名 / adblock：与内核同口径（@@ 例外、|| 前缀、$ 条件、^ 分隔符）。
+            // 内核只认 `@@`（放行）与 `$important`；`$third-party` 这类条件 DNS
+            // 判断不了，整条 skip —— 这里必须同样不计，否则
+            // `||ads.example^$third-party` 会「校验通过、实际装入 0 条」。
+            val dollar = line.indexOf('$')
+            if (dollar >= 0) {
+                val mods = line.substring(dollar + 1)
+                val important = mods.split(',').any { it.trim() == "important" }
+                if (!line.startsWith("@@") && !important) continue
+            }
+            var probe = line.substringBefore('$')
+            probe = probe.removePrefix("@@").trimStart('|').trimEnd('|')
+            probe = probe.substringBefore('^').substringBefore('/').trim().removePrefix(".")
+            if (probe.isNotEmpty() && probe.none { it.isWhitespace() } && isDomainForDns(probe)) n++
+        }
+        return n
+    }
+
+    /**
+     * 单个值的可用性判定，对齐内核 `add_line` 的 `valid_host`：
+     * `DOMAIN,invalid` 这类不含点的值内核会 skip_invalid，这里也必须算 0 条，
+     * 否则会出现「换源成功、实际装入 0 条」。
+     */
+    private fun dnsValueUsable(head: String, value: String): Boolean = when (head) {
+        "DOMAIN", "DOMAIN-SUFFIX" -> isDomainForDns(value.trimStart('.'))
+        // 关键词只要求非空（内核 keywords 直接收下）
+        "DOMAIN-KEYWORD" -> value.isNotBlank()
+        // 正则必须「JVM 编得过」且「Rust regex 认」：两边能力集不同，
+        // `(?=ads)` 前瞻 JVM 接受、内核 regex crate 直接拒绝，
+        // 只看 JVM 会放行一份内核装 0 条的列表。
+        "DOMAIN-REGEX" -> value.isNotBlank() && RustRegexCompat.accepts(value)
+        "DOMAIN-WILDCARD" -> value.isNotBlank() && value.any { it.isLetterOrDigit() }
+        else -> false
+    }
+
+    /** 内核 `valid_host`：含点、长度合规、字符集只允许字母数字 - _ . */
+    private fun isDomainForDns(s: String): Boolean {
+        val v = s.trim().trim('.')
+        if (v.isEmpty() || !v.contains('.') || v.length > 253) return false
+        if (v.any { it == '/' || it == '?' || it == '*' || it == ':' || it.isWhitespace() }) return false
+        return v.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == '.' }
+    }
+
+    /** DNS 层能表达的规则类型（与内核 engine.rs 的 add_line 分支一致）。 */
+    private val DNS_USABLE_TYPES = setOf(
+        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
+    )
 
     private fun looksBinaryLike(body: String): Boolean {
         if (body.startsWith("SRS")) return true
@@ -376,7 +502,9 @@ internal object RuleContentGuard {
                     val v = arr.optString(j, "").trim()
                     if (v.isEmpty()) continue
                     if (key == "domain_regex") {
-                        if (runCatching { Regex(v) }.isSuccess) n++
+                        // 只做 JVM 编译检查会放过 `(?=ads)` 这类前瞻：
+                        // sing-box JSON 同样要过内核 regex crate 这一关。
+                        if (RustRegexCompat.accepts(v)) n++
                     } else if (v.none { it.isWhitespace() }) {
                         n++
                     }
@@ -429,8 +557,16 @@ internal object RuleContentGuard {
                     continue
                 }
                 if (RULE_TYPES.any { e.startsWith(it, ignoreCase = true) } && ',' in e) {
+                    val kind = e.substringBefore(',').trim().uppercase()
                     val value = e.substringAfter(',').substringBefore(',').trim()
-                    if (value.isNotEmpty()) n++
+                    if (value.isEmpty()) continue
+                    // 域名类的值必须是有效域名：内核 valid_host 会 skip_invalid，
+                    // 这里照收就成了「校验通过、实际装入 0 条」。
+                    if (kind == "DOMAIN" || kind == "DOMAIN-SUFFIX") {
+                        if (isDomainForDns(value.trimStart('.'))) n++
+                    } else {
+                        n++
+                    }
                     continue
                 }
                 // AdGuard：@@ 例外、||/| 锚点、$ 条件、^ 分隔符
@@ -482,6 +618,9 @@ internal object DnsRuleContent {
     fun count(text: String): Int {
         val body = text.removePrefix("\uFEFF")
         if (body.isBlank()) return 0
+        // sing-box source 是内核认的格式：日常同步以前按纯文本数成 0 条，
+        // 于是一份能正常加载的 JSON 被当成「没有可用 DNS 规则」拒绝。
+        if (body.trimStart().startsWith("{")) return RuleContentGuard.count(body)
         var n = 0
         for (raw in body.lineSequence()) {
             val line = raw.trim()
@@ -522,10 +661,12 @@ internal object DnsRuleContent {
                         "DOMAIN-SUFFIX" -> if (validHost(value.trimStart('.').lowercase())) n++
                         // 白名单 keyword/regex 内核不进拦截集（等于放行），不计入拦截条数。
                         "DOMAIN-KEYWORD" -> if (isBlock && value.isNotEmpty()) n++
-                        "DOMAIN-REGEX", "DOMAIN-WILDCARD" ->
-                            if (isBlock && value.isNotEmpty() &&
-                                runCatching { Regex(value) }.isSuccess
-                            ) n++
+                        // 日常同步走这里（不是 RuleContentGuard）：正则同样要过
+                        // Rust 内核这一关，否则只含 `(?=ads)` 的源会把旧规则整表换掉。
+                        "DOMAIN-REGEX" ->
+                            if (isBlock && value.isNotEmpty() && RustRegexCompat.accepts(value)) n++
+                        "DOMAIN-WILDCARD" ->
+                            if (isBlock && value.any { it.isLetterOrDigit() }) n++
                     }
                     continue
                 }

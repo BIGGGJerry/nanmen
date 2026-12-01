@@ -29,6 +29,48 @@ const MAX_DOWN_FRAME: usize = 4 * 1024 * 1024;
 /// 本地双工管道容量（与 ws 同档）。
 const PIPE_CAP: usize = 128 * 1024;
 
+/// Hunk.data 的 varint 长度前缀（proto3 bytes field 1，tag 0x0A）。
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        if v < 0x80 {
+            out.push(v as u8);
+            return;
+        }
+        out.push((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+}
+
+/// 解 gRPC 消息里的 protobuf Hunk{data=1}。Xray 与 sing-box 的 gun
+/// 都用默认 proto codec，消息体是 0x0A + varint 长度 + data，不是裸字节。
+/// 无法按 Hunk 解析时返回 None，调用方按裸数据兼容旧实现。
+fn decode_hunk(msg: &[u8]) -> Option<Bytes> {
+    if msg.first().copied() != Some(0x0A) {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut len = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = *msg.get(i)?;
+        i += 1;
+        len |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+    let len = len as usize;
+    if msg.len() == i + len {
+        Some(Bytes::copy_from_slice(&msg[i..]))
+    } else {
+        None
+    }
+}
+
 /// 建 gRPC 传输：TCP → TLS(ALPN=h2) → h2 → gRPC 双向流。
 /// gRPC 必须跑在 TLS 上（服务端按 h2 提供服务），所以这里自己完成握手，
 /// 不接收外部 stream —— 避免调用方误把已升级的 ws 流塞进来。
@@ -90,32 +132,9 @@ async fn wrap(tls: tokio_rustls::client::TlsStream<BoxStream>, node: &Node, sni:
     let (resp_fut, mut body_tx) = send
         .send_request(req, false)
         .map_err(|e| io_err(format!("gRPC 请求发送失败: {}", e)))?;
-    let response = resp_fut
-        .await
-        .map_err(|e| io_err(format!("gRPC 响应头失败: {}", e)))?;
-
-    let status = response.status();
-    if !status.is_success() {
-        conn_task.abort();
-        return Err(io_err(format!(
-            "gRPC 握手被拒: HTTP {}（检查 serviceName 与传输路径）",
-            status.as_u16()
-        )));
-    }
-    // 服务端声明了 gzip 编码而我们只发 identity：说明对端不认我们的编码协商，
-    // 继续下去会拿到解不开的帧，宁可早失败给出可诊断的错误。
-    if let Some(enc) = response.headers().get("grpc-encoding") {
-        let enc = enc.to_str().unwrap_or("").trim();
-        if !enc.is_empty() && !enc.eq_ignore_ascii_case("identity") {
-            conn_task.abort();
-            return Err(io_err(format!(
-                "gRPC 服务端要求 {} 编码，本实现仅支持 identity",
-                enc
-            )));
-        }
-    }
-
-    let mut body_rx = response.into_body();
+    // 不在建连路径等响应头：gRPC 服务端（grpc-go / sing-box gun / xray）
+    // 要等第一条请求消息才回响应头，而 VLESS 首帧由调用方在我们返回后才写。
+    // 先等响应头会与服务端互相等死。响应校验挪到下行任务里做。
     // 一条 duplex 承载双向：`app_side` 交给调用方，`inner` 拆成上下行两半。
     // 拆成两条独立 duplex 时，下行的另一端无人持有，写第一块就 BrokenPipe。
     let (app_side, inner) = tokio::io::duplex(PIPE_CAP);
@@ -130,10 +149,15 @@ async fn wrap(tls: tokio_rustls::client::TlsStream<BoxStream>, node: &Node, sni:
                 Ok(n) => n,
                 Err(_) => break,
             };
-            let mut frame = Vec::with_capacity(5 + n);
+            // gRPC 消息 = 5 字节帧头 + protobuf Hunk（0x0A + varint len + data）。
+            let mut msg = Vec::with_capacity(n + 6);
+            msg.push(0x0A);
+            put_varint(&mut msg, n as u64);
+            msg.extend_from_slice(&buf[..n]);
+            let mut frame = Vec::with_capacity(5 + msg.len());
             frame.push(0u8);
-            frame.extend_from_slice(&(n as u32).to_be_bytes());
-            frame.extend_from_slice(&buf[..n]);
+            frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&msg);
             // 只做软背压：容量不足时先声明再发，h2 自己会排队，不阻塞应用侧。
             body_tx.reserve_capacity(frame.len());
             if body_tx.send_data(Bytes::from(frame), false).is_err() {
@@ -143,9 +167,36 @@ async fn wrap(tls: tokio_rustls::client::TlsStream<BoxStream>, node: &Node, sni:
         let _ = body_tx.send_data(Bytes::new(), true);
     });
 
-    // 下行：h2 data → 剥帧头 → 应用字节。
+    // 下行：响应头校验 → h2 data → 剥帧头 → 应用字节。
     tokio::spawn(async move {
         let mut net = down_w;
+        let response = match resp_fut.await {
+            Ok(r) => r,
+            Err(e) => {
+                logging::warn("grpc", format!("响应头失败: {}", e));
+                let _ = net.shutdown().await;
+                return;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            logging::warn(
+                "grpc",
+                format!("握手被拒: HTTP {}（检查 serviceName 与传输路径）", status.as_u16()),
+            );
+            let _ = net.shutdown().await;
+            return;
+        }
+        // 服务端声明了 gzip 编码而我们只发 identity：对端不认编码协商时早失败。
+        if let Some(enc) = response.headers().get("grpc-encoding") {
+            let enc = enc.to_str().unwrap_or("").trim();
+            if !enc.is_empty() && !enc.eq_ignore_ascii_case("identity") {
+                logging::warn("grpc", format!("服务端要求 {} 编码，本实现仅支持 identity", enc));
+                let _ = net.shutdown().await;
+                return;
+            }
+        }
+        let mut body_rx = response.into_body();
         let mut pending = BytesMut::new();
         loop {
             match body_rx.data().await {
@@ -176,7 +227,9 @@ async fn wrap(tls: tokio_rustls::client::TlsStream<BoxStream>, node: &Node, sni:
                             break;
                         }
                         pending.advance(5);
-                        let payload = pending.split_to(len);
+                        let msg = pending.split_to(len);
+                        // 剥 protobuf Hunk；不是 Hunk 的按裸数据兼容。
+                        let payload = decode_hunk(&msg).unwrap_or_else(|| msg.freeze());
                         // 压缩帧解不开，直接断：继续转发会破坏上层协议。
                         if compressed & 1 != 0 {
                             logging::warn("grpc", "服务端返回压缩帧，本实现不支持");

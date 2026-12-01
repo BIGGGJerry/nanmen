@@ -362,7 +362,10 @@ fun SubscriptionDialog(
     onManualAdd: () -> Unit,
     onManageSources: (() -> Unit)? = null,
 ) {
-    var text by remember { mutableStateOf(uiSettings.current().subscription) }
+    // 打开时不回填上一次的链接：`settings.subscription` 是「当前活动订阅源」的
+    // 持久化记录（后台刷新要用），填进输入框会让每次打开都挂着旧 URL，
+    // 误点「导入」就又把同一份订阅拉一遍。要改订阅走「管理订阅」。
+    var text by remember { mutableStateOf("") }
     var append by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }

@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.IconButton
 import androidx.compose.material.icons.Icons
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.rounded.Sync
 import com.namu.dns.AppConfig
 import com.namu.dns.App
 import com.namu.dns.MitmManager
@@ -47,6 +49,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -705,22 +709,46 @@ internal fun SyncRuleSourcesAction() {
     val container = LocalAppContainer.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    TextAction(if (busy) "同步中" else "同步", enabled = !busy) {
-        scope.launch {
-            busy = true
-            try {
-                val result = Actions.syncRuleSources()
-                container.messages.show(
-                    "已更新 ${result.updated} 个规则集" +
-                        result.errors.firstOrNull()?.let { " · $it" }.orEmpty(),
-                )
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                container.messages.show(e.message ?: "同步失败")
-            } finally {
-                busy = false
+    // 顶栏右侧只有 44dp 的空间，两字「同步」会被折成竖排；改用图标，
+    // 同步中就地换成小转圈，不再挤动标题。
+    Box(
+        Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .clickable(enabled = !busy) {
+                scope.launch {
+                    busy = true
+                    try {
+                        val result = Actions.syncRuleSources()
+                        container.messages.show(
+                            "已更新 ${result.updated} 个规则集" +
+                                result.errors.firstOrNull()?.let { " · $it" }.orEmpty(),
+                        )
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        container.messages.show(e.message ?: "同步失败")
+                    } finally {
+                        busy = false
+                    }
+                }
             }
+            .semantics { contentDescription = if (busy) "正在同步规则集" else "同步规则集" },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                Modifier.size(19.dp),
+                strokeWidth = 2.dp,
+                color = NamuColors.Blue,
+            )
+        } else {
+            Icon(
+                Icons.Rounded.Sync,
+                contentDescription = null,
+                tint = NamuColors.TextMain,
+                modifier = Modifier.size(22.dp),
+            )
         }
     }
 }
